@@ -1,16 +1,22 @@
 // Local durability, host-log projection and policy gates. Only the host engine replaces messages.
 import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity, sessionBinding, deletedSessionError, sessionIdentityError, imageCursor, imageSourceRow, verifyHash } from './store.js'
 import * as core from './core/index.js'
-import {searchMask} from './search-index.js'
-import {eventImages,imageMeta,imageItem,reliableImageRow} from './image-index.js'
+import {RELAY_ORIGIN_NAMES} from './core/ported/types.js'
+import {spokenText} from './core/ported/history.js'
+import {fold,searchMask,searchParam} from './search-index.js'
+import {eventFileRef,eventImages,imageMeta,imageItem,reliableImageRow} from './image-index.js'
 import {hostRead} from './performance/host-read.js'
-import {estimateEvent,SINGLE} from './performance/event-budget.js'
+import {estimateEvent,SINGLE,CHUNK} from './performance/event-budget.js'
 import { dirname } from 'node:path'
+import {threadId} from 'node:worker_threads'
 import { createHash } from 'node:crypto'
-import { runHandoffWorker, fileIdentity } from './performance/dispatch.js'
+import { runHandoffWorker, runImageVerifyWorker, fileIdentity } from './performance/dispatch.js'
 const {prepareEntry,buildHandoff,readLedger,coverage,decisions}=core
 const cap = (n,def,max) => Number.isInteger(n)? Math.max(1,Math.min(max,n)):def
-const guid = (s,i) => s+'\0'+i
+// A second runtime (hot reload, another panel/store handle) is not a
+// process restart. Never finalize its owner's in-flight durable audit.
+const liveAudits=globalThis[Symbol.for('dsh-ctx-mod.live-audits.v1')]??=new Set()
+const guid=(db,sid,attempt)=>JSON.stringify([fileIdentity(db.location()),sid,attempt])
 const reason = e => (e instanceof Error?e.message:String(e)).slice(0,500)
 const fieldMap = {text:'h.body',input:'h.args',raw:'h.raw',path:'h.path',error:"COALESCE(d.error,'')"}
 const int = n => Number.isSafeInteger(n)&&n>=0
@@ -43,6 +49,12 @@ function assertImageProjection(db,sid,s){
   assertActive(db,sid)
   if(!s||imageCursor(db,sid)!==s.cursor)throw Error('历史图片索引尚未完成原始宿主日志校验，请重试')
 }
+// An image occurrence is immutable and its entire event is committed in one
+// transaction. Once both verified cursors reach the requested boundary,
+// identical last eligible image seq means the same set, even when intervening
+// list calls added text-only log events. Do not cache capabilities, refs or
+// file bytes. Session deletion/identity fences run before and after paging.
+const imageCountCache=new WeakMap()
 function imagePage(db,sid,s,{role,beforeId,beforeIndex,limit=20,cutoff=s.cursor-1}={}){
   assertImageProjection(db,sid,s)
   const where=['sid=?','seq<=?'],args=[sid,Math.min(cutoff,s.cursor-1)]
@@ -51,7 +63,22 @@ function imagePage(db,sid,s,{role,beforeId,beforeIndex,limit=20,cutoff=s.cursor-
     where.push('role=?');args.push(role)
   }
   // Count the selected historical scope, never just the remaining page.
-  const total=sql(db,'SELECT count(*) n FROM image_history WHERE '+where.join(' AND ')).get(...args).n
+  let cache=imageCountCache.get(db)
+  if(!cache){cache=new Map();imageCountCache.set(db,cache)}
+  const scope=where.join(' AND ')
+  const lastSource=sql(db,'SELECT max(seq) n FROM image_history WHERE '+scope).get(...args).n
+  const cacheKey=JSON.stringify([sid,s.birth,role??null,lastSource])
+  let counts=cache.get(cacheKey)
+  if(!counts){
+    const count=lastSource===null?0:sql(db,'SELECT count(*) n FROM image_history WHERE '+scope).get(...args).n
+    // Only native run_code (role=tool) occurrences can forward images.
+    const ignored=count&&(!role||role==='tool')?sql(db,'SELECT count(*) n FROM image_forwarded WHERE sid=? AND seq<=?').get(args[0],args[1]).n:0
+    counts={total:count-ignored,ignored}
+    if(cache.size>=64)cache.delete(cache.keys().next().value)
+    cache.set(cacheKey,counts)
+  }
+  const {total,ignored}=counts
+  if(ignored)where.push('NOT EXISTS (SELECT 1 FROM image_forwarded x WHERE x.sid=image_history.sid AND x.seq=image_history.seq AND x.ordinal=image_history.ordinal)')
   if(beforeIndex!==undefined){
     if(!int(beforeId)||!exactImageIndex(beforeIndex))throw Error('图片分页需要有效 beforeId 和 beforeIndex')
     where.push('(seq,ordinal)<(?,?)');args.push(beforeId,beforeIndex)
@@ -85,14 +112,21 @@ async function verifiedImage(db,session,sid,id,index,birth,signal){
   if(!after||JSON.stringify(after)!==JSON.stringify(row))throw Error('历史图片归档在读取期间改变')
   if(!Array.isArray(events)||events.length!==1||events[0]?.seq!==id)throw Error('历史图片的宿主事件不可读取')
   const event=events[0]
-  if(estimateEvent(event,SINGLE)>=SINGLE)throw Error('历史图片源事件超过归档安全内存预算，未读取图片')
-  verifyHash(db,sid,event)
-  const img=eventImages(event).find(x=>x.index===index),source=imageSourceRow(db,sid,id)
+  const weight=estimateEvent(event,SINGLE)
+  if(weight>=SINGLE)throw Error('历史图片源事件超过归档安全内存预算，未读取图片')
+  let img,workerHash
+  if(weight>=CHUNK){
+    img=await runImageVerifyWorker({file:db.location(),sid,birth,event,index,signal});workerHash=img.hash
+    const currentRow=check()
+    if(!currentRow||JSON.stringify(currentRow)!==JSON.stringify(row))throw Error('历史图片归档在校验期间改变')
+  }else{
+    verifyHash(db,sid,event);img=eventImages(event).find(x=>x.index===index)
+  }
+  const source=imageSourceRow(db,sid,id)
   if(!img||!reliableImageRow(source,img)||row.role!==img.role||row.win!==source.win||JSON.stringify(imageMeta(img.ref))!==row.meta)
     throw Error('历史图片索引与已核验宿主来源不一致')
-  // Bind to immutable event hash and file identity; this witness does not
-  // depend on the session tail remaining static during attachment I/O.
   const hash=sql(db,'SELECT hex(hash) hash FROM event_hash WHERE sid=? AND seq=?').get(sid,id)?.hash
+  if(!hash||workerHash!==undefined&&workerHash!==hash)throw Error('历史图片来源指纹已改变')
   return {id,index,ref:structuredClone(img.ref),witness:{sid,birth,identity:fileIdentity(db.location()),id,index,hash}}
 }
 function snapshot(db,sid,extra={},mode='all',input={}) {
@@ -100,15 +134,21 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
   if(int(extra.throughSeq)){where.push('h.seq<=?');params.push(extra.throughSeq)}
   if(mode==='append'){
     // No need to load unrelated command output just to validate one ledger
-    // entry. Keep file activity, all person/relay requests, cited sources, last row.
+    // entry. Keep explicit references, the latest person and actual relay,
+    // bounded file candidates when needed, and the final source watermark.
     const ids=[input.request_ref,...(Array.isArray(input.evidence)?input.evidence:[])].filter(int).slice(0,101)
-    const sets=["SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user'","SELECT max(seq) FROM history WHERE sid=?"]
-    headArgs=[sid,sid]
+    const sets=["SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=1",
+      "SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=0 AND origin IN ("+RELAY_ORIGIN_NAMES.map(()=>'?').join(',')+")",
+      // Legacy unclassified rows may only be attributable by their original
+      // coordinator wrapper; retain those exceptional candidates for isRelay.
+      "SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=0 AND origin='unclassified' AND door=''",
+      "SELECT max(seq) FROM history WHERE sid=?"]
+    headArgs=[sid,sid,...RELAY_ORIGIN_NAMES,sid,sid]
     if(Array.isArray(input.anchors)&&input.anchors.length){
       sets.push("SELECT seq FROM history INDEXED BY history_tool WHERE sid=? AND tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor')");headArgs.push(sid)
     }
     if(ids.length){sets.push('SELECT seq FROM history WHERE sid=? AND seq IN ('+ids.map(()=>'?').join(',')+')');headArgs.push(sid,...ids)}
-    prefix='WITH selected AS MATERIALIZED ('+sets.join(' UNION ')+') '
+    prefix='WITH selected(seq) AS MATERIALIZED ('+sets.join(' UNION ')+') '
     source='selected i CROSS JOIN history h ON h.sid=? AND h.seq=i.seq LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq'
     headArgs.push(sid)
   } else if(mode==='home')where.push("h.role IN ('user','assistant')")
@@ -127,7 +167,8 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
         (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM ptc_occurrence p WHERE p.sid=h.sid AND p.rootstart=COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
         (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NULL) THEN 1 ELSE 0 END container,
-    CASE WHEN h.role='user' THEN COALESCE((SELECT bytes FROM field_utf16 WHERE sid=h.sid AND seq=h.seq AND field='text'),h.body) WHEN h.role='assistant' THEN substr(h.body,1,2400) ELSE substr(h.body,1,300) END body,
+    CASE WHEN h.role='assistant' THEN (SELECT meta FROM field_sizes WHERE sid=h.sid AND seq=h.seq) END aMeta,
+    CASE WHEN h.role='user' THEN COALESCE((SELECT bytes FROM field_utf16 WHERE sid=h.sid AND seq=h.seq AND field='text'),h.body) WHEN h.role='assistant' THEN substr(h.body,1,2401) ELSE substr(h.body,1,300) END body,
     CASE WHEN h.tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor') THEN substr(h.args,1,32768) ELSE substr(h.args,1,300) END args,
     substr(h.args,1,300) input FROM ${source} WHERE ${where.join(' AND ')} ORDER BY h.seq`)
   // Keep a hard envelope at every session size. A handful of huge human
@@ -136,8 +177,33 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
   let estimated=0
   const weigh=bytes=>{if((estimated+=bytes)>320*1024*1024)throw Error('历史或账本快照超过安全内存预算；未换窗，全部来源保留，请按历史编号或 #L 编号分页读取')}
   const h=[],l=[]
+  let lastAssistant,questionReadBudget=8*1024*1024
   for(const raw of query.iterate(...headArgs,...params)){
     const row=rowShape(raw)
+    if(row.role==='assistant'){
+      const m=raw.aMeta&&JSON.parse(raw.aMeta).text
+      if(!m)throw Error('助手消息缺少已核验的长度 #'+row.seq)
+      const n=m[0]
+      if(n>2400){
+        const head=page(db,sid,row.seq,'text',0,1200).value
+        let tail=page(db,sid,row.seq,'text',n-1200,1200).value
+        if(/^[\uDC00-\uDFFF]/.test(tail))tail=tail.slice(1)
+        row.text=head+'\n……（中间省略，用 ctx_history 读 #'+row.seq+'）……\n'+tail
+        row.dialogueTruncated=true
+      }else if(m[2]||row.text.length!==n)row.text=page(db,sid,row.seq,'text',0,2400).value
+      if(!row.door&&spokenText(row))lastAssistant={row,n}
+    }else if(row.isPerson){
+      // A bounded excerpt cannot establish the meaning of "yes": omitted
+      // material may open a quote, close a fence or withdraw a question.
+      // Inspect the full public message only for a short person's reply.
+      if(row.isPerson&&row.text.length<=128&&lastAssistant?.row.dialogueTruncated&&
+        lastAssistant.n<=32768&&lastAssistant.n<=questionReadBudget){
+        const a=lastAssistant.row,meta=fieldMeta(db,sid,a.seq,'text')
+        a.dialoguePrompt=core.hasReplyPrompt(fieldValue(db,sid,a.seq,fieldMap.text,'text',meta))
+        questionReadBudget-=lastAssistant.n
+      }
+      lastAssistant=undefined
+    }
     weigh(640+2*((row.text?.length??0)+(row.args?.length??0)+(row.input?.length??0)+(row.path?.length??0)+(row.callId?.length??0)))
     h.push(row)
   }
@@ -175,57 +241,29 @@ function page(db,sid,seq,field,start,limit) {
   }
   if(typeof v!=='string')throw Error('历史字段缺失 #'+seq)
   let end=Math.min(v.length,offset+limit)
-  if(end>offset&&start+end-offset<m.n16&&/[\uD800-\uDBFF]/.test(v[end-1]))end=end===offset+1?end+1:end-1
+  if(end>offset&&start+end-offset<m.n16&&/[\uD800-\uDBFF]/.test(v[end-1])&&/[\uDC00-\uDFFF]/.test(v[end]??''))end=end===offset+1?end+1:end-1
   return {value:v.slice(offset,end),end:start+end-offset,total:m.n16}
 }
-function cpTo16(db,sid,seq,field,cp){
-  const col=fieldMap[field]
-  const m=fieldMeta(db,sid,seq,field)
-  if(!m||cp<=0)return 0
-  // Count on a bounded UTF-16 view, not Array.from(entireMultiMiBField).
-  function advance(v,start,count){
-    let i=start
-    while(count-->0&&i<v.length)i+=v.codePointAt(i)>0xffff?2:1
-    return i-start
-  }
-  if(m.n16<=8192)return advance(fieldValue(db,sid,seq,col,field,m),0,cp)
-  const mark=sql(db,'SELECT pos16,cp FROM field_mark WHERE sid=? AND seq=? AND field=? AND cp<=? ORDER BY cp DESC LIMIT 1').get(sid,seq,field,cp)
-  const any=mark||sql(db,'SELECT 1 FROM field_mark WHERE sid=? AND seq=? AND field=? LIMIT 1').get(sid,seq,field)
-  if(!any)return cp
-  const origin=mark??{pos16:0,cp:0}
-  if(m.nul){
-    if(m.binary||m.unpaired){
-      const n=cp-origin.cp,row=sql(db,'SELECT substr(bytes,?,?) bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(origin.pos16*2+1,n*4,sid,seq,field)
-      if(!row)throw Error('精确 UTF-16 字段缺失 #'+seq)
-      return origin.pos16+advance(Buffer.from(row.bytes).toString('utf16le'),0,n)
-    }
-    // Legacy v3 NUL text lacks binary paging. Read it once without allocating
-    // an array per character, and walk only from the nearest stored mark.
-    return origin.pos16+advance(fieldValue(db,sid,seq,col,field,m),origin.pos16,cp-origin.cp)
-  }
-  const v=sql(db,'SELECT substr('+col+',?,?) AS val FROM '+from+' WHERE h.sid=? AND h.seq=?').get(origin.cp+1,cp-origin.cp,sid,seq)?.val
-  return origin.pos16+(v?.length??0)
-}
-async function selectedCutoff(db,sid,selected){
+async function selectedCutoff(db,sid,selected,earliest=false){
   // A later checkpoint/pruned node can precede an earlier unread raw node
   // on the surface. Traverse actual replacement lineage, ignoring adjacent
   // transaction bookkeeping seqs that are not history rows.
-  const queue=[...selected],seen=new Set();let max=-1,tick=performance.now()
+  const queue=[...selected],seen=new Set();let bound=earliest?Infinity:-1,tick=performance.now()
   const lineage=sql(db,'SELECT sources FROM replacement_sources WHERE sid=? AND seq=?')
   const raw=sql(db,'SELECT h.seq,d.transport FROM '+from+' WHERE h.sid=? AND h.seq=?')
   while(queue.length){
     const seq=queue.pop();if(!int(seq)||seen.has(seq))continue;seen.add(seq)
     const derived=lineage.get(sid,seq)
     if(derived){for(const p of JSON.parse(derived.sources))queue.push(p)}
-    else {const row=raw.get(sid,seq);if(row&&row.transport!=='derived')max=Math.max(max,seq)}
+    else {const row=raw.get(sid,seq);if(row&&row.transport!=='derived')bound=earliest?Math.min(bound,seq):Math.max(bound,seq)}
     if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));assertActive(db,sid);tick=performance.now()}
   }
-  return max
+  return bound
 }
 function assertVerifiedView(db,sid,verified){
   assertActive(db,sid)
   const current=state(db,sid)
-  if(!current||!verified||current.birth!==verified.birth||current.cursor!==verified.cursor||current.win!==verified.win)
+  if(!current||!verified||verified.id!==sid||current.birth!==verified.birth||current.cursor!==verified.cursor||current.win!==verified.win)
     throw Error('宿主归档在读取期间已推进；请重试校验后再使用历史')
 }
 function unresolved(db,sid){
@@ -238,7 +276,7 @@ export function handoffRevision(db,sid){
   assertActive(db,sid)
   const r=sql(db,`SELECT s.birth,s.cursor,s.win,s.step,s.barrier,s.issue,
       (SELECT cursor FROM v2_state WHERE sid=s.id) verified,
-      (SELECT cursor FROM image_index_cursor WHERE sid=s.id) imageVerified,
+      (SELECT min(i.cursor,f.cursor) FROM image_index_cursor i JOIN image_forward_cursor f USING(sid) WHERE i.sid=s.id) imageVerified,
       (SELECT hex(hash) FROM event_hash WHERE sid=s.id AND seq=s.cursor-1) tail,
       (SELECT COALESCE(MAX(num),0) FROM ledger WHERE sid=s.id) ledgerTop,
       (SELECT count(*) FROM ledger WHERE sid=s.id) entries,
@@ -251,6 +289,40 @@ export function handoffRevision(db,sid){
     FROM sessions s WHERE s.id=?`).get(sid)
   if(!r||r.verified!==r.cursor||r.imageVerified!==r.cursor||(r.cursor>0&&!r.tail))throw Error('归档版本未完成校验；保留上下文')
   return r
+}
+// A ledger entry can be written after the selected suffix without depending
+// on new work (the assistant may be calling our bookkeeping tool itself).
+// Stop at the first subsequent substantive observation, NOT merely the next
+// human message. Refuse unknown shapes rather than claiming their provenance.
+async function nextRetainedWork(db,sid,cutoff){
+  const names=['ctx_ledger_append','ctx_ledger_read','ctx_history','ctx_context','ctx_decision_revoke','ctx_image']
+  const marks=names.map(()=>'?').join(',')
+  const query=sql(db,`SELECT seq,role,CASE WHEN role='assistant' AND substr(body,1,10)='[tool-call' THEN substr(raw,1,32769) END raw
+    FROM history WHERE sid=? AND seq>? AND NOT (role='tool' AND tool IN (${marks})) ORDER BY seq LIMIT 32`)
+  let at=cutoff
+  for(;;){
+    const rows=query.all(sid,at,...names)
+    for(const r of rows){
+      if(r.role!=='assistant'||!r.raw||r.raw.length>32768)return r.seq
+      let parts;try{parts=JSON.parse(r.raw)}catch{return r.seq}
+      if(!Array.isArray(parts)||!parts.length||!parts.every(b=>{
+        if(b?.type!=='tool-call'||typeof b.id!=='string'||typeof b.arguments!=='string')return false
+        if(ownTool(b.name))return true
+        if(b.name!=='run_code'||typeof b.id!=='string')return false
+        // A PTC bookkeeping request does not add an observation in itself.
+        // Require the exact next invocation in the SAME step, with a known
+        // child and no non-bookkeeping child. Its eventual public root
+        // RESULT, which may contain arbitrary program output, is never exempt.
+        const root=sql(db,'SELECT startseq FROM native_occurrence WHERE sid=? AND callid=? AND step<=? AND startseq>? ORDER BY startseq LIMIT 1').get(sid,b.id,r.seq,r.seq)
+        if(!root)return false
+        const {total,others}=sql(db,`SELECT count(*) total,count(*) FILTER (WHERE name NOT IN (${marks})) others FROM ptc_occurrence WHERE sid=? AND rootstart=?`).get(...names,sid,root.startseq)
+        return total>0&&others===0
+      }))return r.seq
+      at=r.seq
+    }
+    if(rows.length<32)return undefined
+    await new Promise(r=>setImmediate(r));assertActive(db,sid)
+  }
 }
 export async function renderInDb(db,sid,option={}){
   const s=state(db,sid);assertActive(db,sid)
@@ -279,8 +351,14 @@ export async function renderInDb(db,sid,option={}){
   // A ledger after the selected assistant message is valid if there was no
   // retained later human request. Its tool completion itself may be retained.
   if(int(cutoff)){
-    const next=sql(db,"SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND seq>? ORDER BY seq LIMIT 1").get(sid,cutoff)?.seq
+    const next=option.hasRetained?await nextRetainedWork(db,sid,cutoff):sql(db,"SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND seq>? ORDER BY seq LIMIT 1").get(sid,cutoff)?.seq
     snap.throughSeq=next==null?undefined:next-1
+    if(option.hasRetained){
+      // Keep a bookkeeping timestamp after the cut, not *evidence* or a
+      // request reference taken from an occurrence outside the selected cut.
+      snap.ledger=snap.ledger.filter(e=>int(e.through)&&(!int(e.request_ref)||e.request_ref<=cutoff)&&
+        (!Array.isArray(e.evidence)||e.evidence.every(id=>int(id)&&id<=cutoff)))
+    }
     if(next!=null){
       // A retained newer prompt (human, relay or host background) and its
       // derived ledger must not be injected into an earlier checkpoint.
@@ -297,12 +375,86 @@ export async function renderInDb(db,sid,option={}){
   if(!option.emergency&&stale)throw Object.assign(Error('账本未覆盖当前工作：当前窗口最近用户请求之后须有效记账；未记账工具 '+c.steps+' 条，未记账写操作 '+c.unbookedWrites.length+' 项。未批准无摘要换窗。'),{code:'CTX_MOD_LEDGER_STALE'})
   const out=await buildHandoff(snap);assertActive(db,sid);return out
 }
+export async function searchInDb(db,sid,s,input,opts={}){
+  assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted()
+      const clauses=['h.sid=?'],args=[sid],searchFields=['text','input','path','error']
+      // For ordinary needles normalizing a lone surrogate to U+FFFD cannot
+      // affect matches or offsets. Only ambiguous needles require the exact
+      // archived UTF16 blob (SQLite TEXT cannot represent the distinction).
+      const exactCol=(f,needle)=>needle&&(!needle.isWellFormed()||needle.includes('\uFFFD'))
+        ? `coalesce((SELECT bytes FROM field_utf16 WHERE sid=h.sid AND seq=h.seq AND field='${f}'),${fieldMap[f]})`:fieldMap[f]
+      const posExpr=f=>'ctx_literal_pos('+exactCol(f,input.query)+',?)'
+      const needle=input.query?searchParam(fold(input.query)):null
+      if(input.query){
+        const fallback='('+searchFields.map(f=>posExpr(f)+'>0').join(' OR ')+')'
+        if(typeof needle==='string'&&!needle.includes('\uFFFD')){
+          // A large native-fold-safe row can be rejected entirely inside
+          // SQLite, without transcoding megabytes into JS for a miss.
+          const native='('+searchFields.map(f=>'instr(lower('+fieldMap[f]+'),?)>0').join(' OR ')+')'
+          clauses.push(`(CASE WHEN (SELECT sig=x'a5' FROM field_sizes WHERE sid=h.sid AND seq=h.seq) THEN ${native} ELSE ${fallback} END)`)
+          args.push(...searchFields.map(()=>needle))
+        }else clauses.push(fallback)
+        args.push(...searchFields.map(()=>needle))
+      }
+      for(const k of ['role','tool','door']) if(input[k]){clauses.push('h.'+k+'=?');args.push(input[k])}
+      if(!input.door){clauses.push("(h.door IN ('','assistant-attempt',"+RELAY_ORIGIN_NAMES.map(()=>'?').join(',')+") OR d.transport='ptc-unsettled') AND COALESCE(d.transport,'')<>'derived'");args.push(...RELAY_ORIGIN_NAMES)}
+      if(!input.tool)clauses.push("h.tool NOT IN ('ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_decision_revoke','ctx_image')")
+      if(input.path){clauses.push('ctx_path_contains('+exactCol('path',input.path)+',?)=1');args.push(searchParam(fold(input.path.replaceAll('\\','/'))))}
+      if(input.beforeId!==undefined){if(!int(input.beforeId))throw Error('无效 beforeId');clauses.push('h.seq<?');args.push(input.beforeId)}
+      const limit=cap(input.limit,20,100)
+      const mask=searchMask(input.query),indexed=mask&&(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor??0)>=s.cursor
+      // Keep newest-first semantics and a fixed high-water mark, but yield
+      // between bounded scans so concurrent sessions / SSE can stay responsive.
+      const lookup=async(range,vs)=>{
+        const found=[],bounds=sql(db,'SELECT MIN(seq) lo,MAX(seq) hi FROM history h WHERE h.sid=? AND '+range).get(sid,...vs)
+        let hi=Math.min(bounds.hi??-1,s.cursor-1,input.beforeId===undefined?Number.MAX_SAFE_INTEGER:input.beforeId-1),tick=performance.now()
+        const statement=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq BETWEEN ? AND ? ORDER BY h.seq DESC LIMIT ?')
+        while(hi>=(bounds.lo??0)&&found.length<=limit){
+          const lo=Math.max(bounds.lo??0,hi-1023)
+          if(indexed){
+            const candidates=sql(db,'SELECT seq FROM field_sizes WHERE sid=? AND seq>=? AND seq<=? AND (sig IS NULL OR ctx_might_contain(sig,?)=1) ORDER BY seq DESC').all(sid,lo,hi,mask)
+            if(candidates.length&&candidates.length<=128){
+              // The Bloom mask can only reject impossible candidates. Even a
+              // positive candidate must pass the original exact SQL search.
+              const exact=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq IN ('+candidates.map(()=>'?').join(',')+') ORDER BY h.seq DESC LIMIT ?')
+              found.push(...exact.all(...args,...vs,...candidates.map(r=>r.seq),limit+1-found.length))
+            }else if(candidates.length)found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
+          }else found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
+          hi=lo-1
+          if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();tick=performance.now()}
+        }
+        return found
+      }
+      let rows,scope
+      if(input.window!==undefined){if(!int(input.window)||input.window<1)throw Error('无效窗口编号');rows=await lookup('h.win=?',[input.window]);scope='窗口 '+input.window}
+      else if(input.allWindows||input.beforeId!==undefined){rows=await lookup('1',[]);scope='全部窗口 1–'+s.win}
+      else {
+        const lo=Math.max(1,s.win-2);rows=await lookup('h.win>=?',[lo]);scope='窗口 '+lo+'–'+s.win
+        if(!rows.length && lo>1){rows=await lookup('h.win<?',[lo]);scope='全部窗口 1–'+s.win}
+        else if(lo>1)scope+='（可用 allWindows:true 搜索全部）'
+      }
+      const more=rows.length>limit;rows=rows.slice(0,limit)
+      const hit=sql(db,'SELECT '+searchFields.map(f=>posExpr(f)+' AS '+f).join(',')+' FROM '+from+' WHERE h.sid=? AND h.seq=?')
+      const lines=rows.map(r=>{
+        let detail=r.preview,where=''
+        if(input.query){
+          const found=hit.get(...searchFields.map(()=>needle),sid,r.seq),f=searchFields.find(f=>found[f]>0)
+          if(f){const pos=found[f]-1,start=Math.max(0,pos-50)
+            detail=page(db,sid,r.seq,f,start,Math.min(360,Math.max(180,input.query.length+80))).value
+            where=' · '+f+' offset='+pos}
+        }
+        return '#'+r.seq+' w'+r.win+' '+r.role+(r.tool?' '+r.tool:'')+(r.err||r.transport==='ptc-unsettled'?' [错误/未确认]':'')+' '+r.path+where+' '+detail.replace(/\s+/g,' ')
+      })
+      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return scope+'：'+(lines.length?'\n'+lines.join('\n')+(more?'\n更多：beforeId='+rows.at(-1).seq+'；allWindows:true':''):'无匹配')
+}
 export function createRuntime(root) {
   let db
-  const locked=new Map(),bad=new Map(),live=new Set(),deleting=new Set()
+  const locked=new Map(),bad=new Map(),live=new Map(),deleting=new Set(),countCache=new Map()
   const store=()=>{if(db){assertStoreIdentity(db);return db}return db=openStore(root??defaultRoot())}
   async function serial(s,f) {
-    const k=key(s),old=locked.get(k)??Promise.resolve(),job=old.catch(()=>{}).then(()=>{if(deleting.has(k))throw deletedSessionError();return f(store(),k)})
+    const k=key(s),birth=s.header?.createdAt
+    const check=()=>{if(deleting.has(k))throw deletedSessionError();if(s.id!==k||s.header?.createdAt!==birth)throw sessionIdentityError()}
+    const old=locked.get(k)??Promise.resolve(),job=old.catch(()=>{}).then(async()=>{check();const v=await f(store(),k);check();return v})
     locked.set(k,job)
     try{return await job}finally{if(locked.get(k)===job)locked.delete(k)}
   }
@@ -337,22 +489,24 @@ export function createRuntime(root) {
       AND NOT EXISTS(SELECT 1 FROM audit_final b WHERE b.sid=a.sid AND b.attempt=json_extract(a.event,'$.attempt')) ORDER BY id DESC LIMIT 64`).all(sid)
     for(const row of opened) {
       const o=JSON.parse(row.event)
-      if(live.has(guid(sid,o.attempt)))continue
+      if(liveAudits.has(guid(db,sid,o.attempt)))continue
+      if(o.pid===process.pid&&o.thread!==undefined&&o.thread!==threadId)continue
       if(o.pid&&o.pid!==process.pid){try{process.kill(o.pid,0);continue}catch(e){if(e.code!=='ESRCH')continue}}
-      const boundary=o.startCursor
       const linked=sql(db,"SELECT event FROM audit WHERE sid=? AND json_extract(event,'$.attempt')=? AND json_extract(event,'$.phase')='host-start' ORDER BY id DESC LIMIT 1").get(sid,o.attempt)
       const exact=linked?JSON.parse(linked.event).hostCompactionId:o.hostCompactionId
-      const hostId=typeof exact==='string'?exact:int(boundary)?sql(db,'SELECT hostid FROM host_tx WHERE sid=? AND startseq=?').get(sid,boundary)?.hostid:null
-      const h=hostId?committed(db,sid,hostId):null
+      // The next event may belong to another compactor. A matching cursor
+      // alone never links a successful host transaction to this attempt.
+      const h=typeof exact==='string'?committed(db,sid,exact):null
       writeAudit(sid,{attempt:o.attempt,phase:h?'recovered':'interrupted',trigger:o.trigger,
         before:o.before??null,after:null,hostCompactionId:h?h.hostid:undefined,
         reason:h?'宿主日志证实上次检查点已提交；没有伪造压缩后的占用测量。':'上次执行缺少已提交的完整宿主事务；未重放或覆盖任何消息。'})
     }
   }
   async function durableProject(db,session,opts={}){
-    opts.signal?.throwIfAborted()
-    const max=typeof opts.flush==='function'?await opts.flush():opts.maxSeq;opts.signal?.throwIfAborted()
-    const projected=await project(db,session,max,{signal:opts.signal});opts.signal?.throwIfAborted();return projected
+    const id=key(session),birth=session.header?.createdAt
+    const check=()=>{opts.signal?.throwIfAborted();if(session.id!==id||session.header?.createdAt!==birth)throw sessionIdentityError()}
+    check();const max=typeof opts.flush==='function'?await opts.flush():opts.maxSeq;check()
+    const projected=await project(db,session,max,{signal:opts.signal});check();return projected
   }
   async function settleEarlier(db,sid,session,opts,verified){
     // PTC resolves program values before appending settlement log sidework.
@@ -368,8 +522,25 @@ export function createRuntime(root) {
     }
   }
   const api={
-    close(){db?.close();db=undefined;bad.clear();live.clear()},
+    close(){db?.close();db=undefined;bad.clear();countCache.clear();for(const k of live.keys())liveAudits.delete(k);live.clear()},
     sync(session,opts={}){return serial(session,async(db,sid)=>{const s=await durableProject(db,session,opts);recover(db,sid);assertVerifiedView(db,sid,s);return {window:s.win,cursor:s.cursor,issue:s.issue??null,unresolved:unresolved(db,sid).length}})},
+    taskCounts(session,opts={}){return serial(session,async(db,sid)=>{
+      const s=await durableProject(db,session,opts);assertVerifiedView(db,sid,s)
+      const top=sql(db,'SELECT coalesce(max(num),0) top FROM ledger WHERE sid=?').get(sid).top
+      let cached=countCache.get(sid)
+      if(!cached||cached.top!==top||cached.birth!==s.birth){
+        // Compute from one stable ledger prefix. The CTE retains only latest
+        // entry numbers, not task text, anchors, command output or evidence.
+        const {n}=sql(db,`WITH latest AS (SELECT max(num) num FROM ledger
+          WHERE sid=? AND num<=? GROUP BY json_extract(entry,'$.task_id'))
+          SELECT count(*) n FROM latest JOIN ledger l ON l.sid=? AND l.num=latest.num
+          WHERE json_extract(l.entry,'$.status') IN ('in_progress','blocked')`).get(sid,top,sid)
+        cached={top,birth:s.birth,n}
+        if(countCache.size>=64)countCache.delete(countCache.keys().next().value)
+        countCache.set(sid,cached)
+      }
+      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return {window:s.win,activeTasks:cached.n}
+    })},
     confirm(session,hostId,opts={}){return serial(session,async(db,sid)=>{await durableProject(db,session,opts);const h=committed(db,sid,hostId);if(!h)throw Error('宿主压缩事务缺少完整提交证据：'+hostId);return h})},
     async removeSessions(ids){
       const archiveRoot=db?dirname(db.location()):root??defaultRoot()
@@ -382,7 +553,7 @@ export function createRuntime(root) {
           if(e.code!=='CTX_DB_BUSY'||Date.now()>=deadline)throw Error('插件副本待删除；已保存恢复标记，下次打开档案继续处理：'+reason(e),{cause:e})
           await new Promise(r=>setTimeout(r,75))
         }}
-        deleting.delete(sid);bad.delete(sid);for(const k of live)if(k.startsWith(sid+'\0'))live.delete(k)
+        deleting.delete(sid);bad.delete(sid);countCache.delete(sid);for(const [k,owner] of live)if(owner===sid){liveAudits.delete(k);live.delete(k)}
       }
     },
     deleteSession(sid){return api.removeSessions([sid])},
@@ -425,6 +596,7 @@ export function createRuntime(root) {
           const entry=await prepareEntry(input,snap);opts.signal?.throwIfAborted()
           const wrote=tx(db,()=>{
             opts.signal?.throwIfAborted();assertActive(db,sid)
+            if(session.id!==sid||session.header?.createdAt!==s.birth)throw sessionIdentityError()
             const last=sql(db,'SELECT MAX(num) n FROM ledger WHERE sid=?').get(sid).n??0
             if(last!==snap.ledger.length || state(db,sid).win!==snap.window||state(db,sid).cursor!==cursor)return false
             // The live host may append after this associated snapshot. Such
@@ -470,60 +642,44 @@ export function createRuntime(root) {
         return '#'+input.id+' '+field+' ['+start+','+part.end+')/'+part.total+(part.end<part.total?'；下一页 offset='+part.end:'；完')+'\n'+part.value
       }
       if(input.action!=='search')throw Error('action 必须为 search 或 read')
-      const clauses=['h.sid=?'],args=[sid],searchFields=['text','input','path','error']
-      if(input.query){
-        clauses.push('('+searchFields.map(f=>'instr(lower('+fieldMap[f]+'),lower(?))>0').join(' OR ')+')');args.push(...searchFields.map(()=>input.query))
+      const heavy=input.query&&sql(db,'SELECT long_field FROM field_index_cursor WHERE sid=?').get(sid)?.long_field===1
+      let out
+      if(heavy){
+        const {runSearchWorker}=await import('./performance/dispatch.js')
+        out=await runSearchWorker({file:db.location(),sid,birth:s.birth,cursor:s.cursor,input,signal:opts.signal})
+      }else out=await searchInDb(db,sid,s,input,opts)
+      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return out
+    })},
+    // No file index or file bytes. A scoped synchronous presenter receives
+    // only the original, re-fingerprinted human upload, never caller data.
+    fileHandle(session,id,index,present,opts={}){return serial(session,async(db,sid)=>{
+      if(!int(id)||!exactImageIndex(index)||typeof present!=='function')throw Error('file_handle needs an original human event id and one-based file index')
+      const s=await durableProject(db,session,opts)
+      const check=()=>{
+        assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted()
+        if(session.id!==sid||session.header?.createdAt!==s.birth||session.seq<s.cursor)throw sessionIdentityError()
       }
-      for(const k of ['role','tool','door']) if(input[k]){clauses.push('h.'+k+'=?');args.push(input[k])}
-      if(!input.door)clauses.push("(h.door IN ('','agent-message','team-message','assistant-attempt') OR d.transport='ptc-unsettled') AND COALESCE(d.transport,'')<>'derived'")
-      if(!input.tool)clauses.push("h.tool NOT IN ('ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_image')")
-      if(input.path){clauses.push('instr(h.path,?)>0');args.push(input.path)}
-      if(input.beforeId!==undefined){if(!int(input.beforeId))throw Error('无效 beforeId');clauses.push('h.seq<?');args.push(input.beforeId)}
-      const limit=cap(input.limit,20,100)
-      const mask=searchMask(input.query),indexed=mask&&(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor??0)>=s.cursor
-      // Keep newest-first semantics and a fixed high-water mark, but yield
-      // between bounded scans so concurrent sessions / SSE can stay responsive.
-      const lookup=async(range,vs)=>{
-        const found=[],bounds=sql(db,'SELECT MIN(seq) lo,MAX(seq) hi FROM history h WHERE h.sid=? AND '+range).get(sid,...vs)
-        let hi=Math.min(bounds.hi??-1,s.cursor-1,input.beforeId===undefined?Number.MAX_SAFE_INTEGER:input.beforeId-1),tick=performance.now()
-        const statement=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq BETWEEN ? AND ? ORDER BY h.seq DESC LIMIT ?')
-        while(hi>=(bounds.lo??0)&&found.length<=limit){
-          const lo=Math.max(bounds.lo??0,hi-1023)
-          if(indexed){
-            const candidates=sql(db,'SELECT seq FROM field_sizes WHERE sid=? AND seq>=? AND seq<=? AND (sig IS NULL OR ctx_might_contain(sig,?)=1) ORDER BY seq DESC').all(sid,lo,hi,mask)
-            if(candidates.length&&candidates.length<=128){
-              // The Bloom mask can only reject impossible candidates. Even a
-              // positive candidate must pass the original exact SQL search.
-              const exact=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq IN ('+candidates.map(()=>'?').join(',')+') ORDER BY h.seq DESC LIMIT ?')
-              found.push(...exact.all(...args,...vs,...candidates.map(r=>r.seq),limit+1-found.length))
-            }else if(candidates.length)found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
-          }else found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
-          hi=lo-1
-          if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();tick=performance.now()}
-        }
-        return found
+      check()
+      if(id>=s.cursor)throw Error('file_handle: no verified original upload at that event')
+      const ev=await hostRead((a,b)=>session.readEvents(a,b),id,id+1,opts.signal)
+      check()
+      if(!Array.isArray(ev)||ev.length!==1||ev[0]?.seq!==id)throw Error('file_handle: original event unavailable')
+      const event=ev[0],weight=estimateEvent(event,SINGLE)
+      if(weight>=SINGLE)throw Error('file_handle: original event too large')
+      let r
+      if(weight>=CHUNK){
+        const v=await runImageVerifyWorker({file:db.location(),sid,birth:s.birth,event,index,signal:opts.signal,kind:'file'})
+        check()
+        if(v.hash!==sql(db,'SELECT hex(hash) hash FROM event_hash WHERE sid=? AND seq=?').get(sid,id)?.hash)throw Error('file_handle: original event changed')
+        r=v.ref
+      }else{
+        verifyHash(db,sid,event);r=eventFileRef(event,index)
       }
-      let rows,scope
-      if(input.window!==undefined){if(!int(input.window)||input.window<1)throw Error('无效窗口编号');rows=await lookup('h.win=?',[input.window]);scope='窗口 '+input.window}
-      else if(input.allWindows||input.beforeId!==undefined){rows=await lookup('1',[]);scope='全部窗口 1–'+s.win}
-      else {
-        const lo=Math.max(1,s.win-2);rows=await lookup('h.win>=?',[lo]);scope='窗口 '+lo+'–'+s.win
-        if(!rows.length && lo>1){rows=await lookup('h.win<?',[lo]);scope='全部窗口 1–'+s.win}
-        else if(lo>1)scope+='（可用 allWindows:true 搜索全部）'
-      }
-      const more=rows.length>limit;rows=rows.slice(0,limit)
-      const hit=sql(db,'SELECT '+searchFields.map(f=>'instr(lower('+fieldMap[f]+'),lower(?)) AS '+f).join(',')+' FROM '+from+' WHERE h.sid=? AND h.seq=?')
-      const lines=rows.map(r=>{
-        let detail=r.preview,where=''
-        if(input.query){
-          const found=hit.get(...searchFields.map(()=>input.query),sid,r.seq),f=searchFields.find(f=>found[f]>0)
-          if(f){const pos=cpTo16(db,sid,r.seq,f,found[f]-1),start=Math.max(0,pos-50)
-            detail=page(db,sid,r.seq,f,start,Math.min(360,Math.max(180,input.query.length+80))).value
-            where=' · '+f+' offset='+pos}
-        }
-        return '#'+r.seq+' w'+r.win+' '+r.role+(r.tool?' '+r.tool:'')+(r.err||r.transport==='ptc-unsettled'?' [错误/未确认]':'')+' '+r.path+where+' '+detail.replace(/\s+/g,' ')
-      })
-      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return scope+'：'+(lines.length?'\n'+lines.join('\n')+(more?'\n更多：beforeId='+rows.at(-1).seq+'；allWindows:true':''):'无匹配')
+      if(!r)throw Error('file_handle: no valid original human file upload at this index')
+      const out=present(structuredClone(r))
+      check()
+      if(typeof out!=='string'||!out.trim())throw Error('file_handle: Host did not return a file handle')
+      return 'Original human upload #'+id+', file '+index+' (historical evidence only). Host handle; existence and contents not checked.\n'+out
     })},
     images(session,input={},opts={}) {return serial(session,async(db,sid)=>{
       const {action,id,index,beforeId,beforeIndex,limit,role}=input
@@ -558,10 +714,13 @@ export function createRuntime(root) {
       // prompt to have already been answered/booked.
       const selected=options.range?.seqs
       const cutoff=Array.isArray(selected)&&selected.length?await selectedCutoff(db,sid,selected):int(options.range?.end)?await selectedCutoff(db,sid,[options.range.end]):undefined
+      const retained=options.range?.retainedSeqs,hasRetained=Array.isArray(retained)&&retained.length>0
+      if(int(cutoff)&&hasRetained&&await selectedCutoff(db,sid,retained,true)<=cutoff)
+        throw Error('选段与保留节点的原始历史交错，拒绝并入未选来源')
       if(cutoff===-1)throw Error('待替换区间没有可确认的原始历史，保留上下文')
       const option={cwd:options.cwd??session.header?.cwd,budget:options.budget,
         agents:Array.isArray(options.agents)?options.agents.slice(-12).map(a=>({id:a?.id??a?.name,status:a?.status??a?.state})):undefined,
-        isMidTurn:options.isMidTurn,emergency:options.emergency===true,requireStale:options.requireStale===true,trigger:options.trigger,cutoff}
+        isMidTurn:options.isMidTurn,emergency:options.emergency===true,requireStale:options.requireStale===true,trigger:options.trigger,cutoff,hasRetained}
       assertVerifiedView(db,sid,s)
       const revision=handoffRevision(db,sid),liveSeq=session.seq,birth=session.header?.createdAt,identity=fileIdentity(db.location())
       if(revision.cursor!==s.cursor||revision.birth!==s.birth)throw Error('生成交接前归档已推进，请重试校验')
@@ -608,10 +767,10 @@ export function createRuntime(root) {
         throw Error('生成交接后会话、账本或归档身份已改变；未采用旧交接')
       assertActive(db,sid);return true
     })},
-    audit(session,e){const sid=key(session),k=guid(sid,e.attempt)
-      const r=writeAudit(sid,e.phase==='start'?{...e,startCursor:session.seq,pid:process.pid}:e,session)
-      if(e.phase==='start')live.add(k)
-      else if(terminal.has(e.phase))live.delete(k)
+    audit(session,e){const sid=key(session),k=guid(store(),sid,e.attempt)
+      const r=writeAudit(sid,e.phase==='start'?{...e,startCursor:session.seq,pid:process.pid,thread:threadId}:e,session)
+      if(e.phase==='start'){live.set(k,sid);liveAudits.add(k)}
+      else if(terminal.has(e.phase)){live.delete(k);liveAudits.delete(k)}
       return r
     },
     async logs(session,limit=20,opts={}){

@@ -73,8 +73,8 @@ export const validate = (input, context)=>{
     const title = asText(raw.title).trim();
     if (title === '') {
         problems.push('title 不能为空，请用一句话说明这个任务要做什么。');
-    } else if (title.length > MAX_TITLE_CHARS) {
-        problems.push(`title 有 ${title.length} 个字符，最多 ${MAX_TITLE_CHARS} 个，请压缩。`);
+    } else if (raw.title.length > MAX_TITLE_CHARS) {
+        problems.push(`title 有 ${raw.title.length} 个字符，最多 ${MAX_TITLE_CHARS} 个，请压缩。`);
     }
     const status = raw.status;
     if (!STATUSES.includes(status)) {
@@ -135,12 +135,23 @@ export const validate = (input, context)=>{
             problems.push(`evidence 里只能放历史编号（有限整数），有 ${junk.length} 项不是，请把它们去掉。`);
         }
     }
+    if (context.nativeOrder && status !== 'done') {
+        // Progress and blockers may cite a human message or an error result,
+        // but a source number which does not exist is still not evidence.
+        for (const seq of evidence) if(asInt(seq)!==undefined && context.history(seq)===undefined) {
+            problems.push(`evidence #${seq} 在历史里不存在，请换成真实的历史编号。`);
+        }
+    }
     if (status === 'done') {
         const seqs = evidence.filter((item)=>asInt(item) !== undefined);
         if (seqs.length === 0) {
             problems.push('status 是 done，必须给出 evidence：至少一个能证明做完的历史编号。');
         }
         const start = taskStart(taskId, refSeq, context);
+        // Check the same source stamp() will persist. An existing task's
+        // earlier evidence cannot prove completion of a newer implicit
+        // request. The caller can explicitly cite the earlier real request.
+        const stampedRef = context.nativeOrder ? (refSeq ?? defaultRequestSeq(context.latestPersonSeq, context.latestRelaySeq)) : null;
         for (const seq of seqs){
             const record = context.history(seq);
             if (record === undefined) {
@@ -149,7 +160,9 @@ export const validate = (input, context)=>{
                 problems.push(`evidence #${seq} 的 role 是 ${record.role}，不是 tool，完成的证据要是工具结果。`);
             } else if (record.isError === true) {
                 problems.push(`evidence #${seq} 是一次报错的工具结果，不能当作完成的证据，请换成成功的工具结果。`);
-            } else if (start !== null && ((start.afterSeq!==undefined ? seq<=start.afterSeq : record.ts<start.ts) || (context.nativeOrder&&refSeq!==undefined&&seq<=refSeq))) {
+            } else if (stampedRef!=null && seq<=stampedRef) {
+                problems.push(`evidence #${seq} 的编号早于本条记录所指的请求 #${stampedRef}；请使用该请求之后的证据。如果是在结束较早的任务，请明确指定它真正的 request_ref。`);
+            } else if (start !== null && (start.afterSeq!==undefined ? seq<=start.afterSeq : record.ts<start.ts)) {
                 problems.push(`evidence #${seq} 的时间早于这个任务的起点（${start.from}），请换成任务开始之后的工具结果。`);
             }
         }
@@ -285,7 +298,7 @@ export const stamp = (input, meta)=>{
         seq: meta.seq,
         ts: meta.ts,
         window: meta.window,
-        request_ref: asInt(raw.request_ref) ?? defaultRequestSeq(meta.latestPersonSeq, meta.latestRelaySeq) ?? 0
+        request_ref: asInt(raw.request_ref) ?? defaultRequestSeq(meta.latestPersonSeq, meta.latestRelaySeq) ?? (meta.nativeOrder ? null : 0)
     };
     if (typeof raw.next_step === 'string') entry.next_step = raw.next_step;
     if (typeof raw.dead_ends === 'string') entry.dead_ends = raw.dead_ends;

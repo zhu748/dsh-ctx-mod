@@ -89,3 +89,30 @@ test('stock model fallback enabled only for classified fresh-ledger failure, nev
   assert.equal(allowsHostFallback(true,stale,AbortSignal.abort()),false);
   assert.equal(allowsHostFallback(true,stale),true);
 });
+
+test('bounded window counters rearm the request gate across a checkpoint without rescanning transcript',async()=>{
+  const {windowCounterState:def,windowCounters}=await import('../../src/host/policy.js');
+  let v=def.init();const apply=(type,data={},time=25000)=>v=def.apply(v,{type,data,time});
+  const empty=v;apply('tool/result');assert.equal(v,empty);
+  apply('compaction/summary');assert.equal(v.needsSystemRebuild,true);
+  apply('user/message',{source:{kind:'compact-checkpoint'}});assert.equal(v.needsSystemRebuild,true);
+  apply('system/message',{message:{source:{sections:[],reset:true}}});assert.equal(v.needsSystemRebuild,false);
+  for(let i=0;i<30;i++)apply(i%2?'assistant/attempt':'assistant/message');
+  const counts=windowCounters(v,30000);
+  assert.deepEqual([counts.window,counts.settledRequestsSinceSwitch,counts.switchesLastHour],[2,30,1]);
+  const noRead={seq:10000000,readEvents:()=>{throw Error('hot gate must not rescan')}};
+  await checkModelRequest(noRead,()=>{throw Error('no pressure lookup needed')},undefined,30000,counts);
+  for(let i=0;i<90;i++)apply('user/message',{source:{kind:'compact-checkpoint'}});
+  const many=windowCounters(v,30000);assert.ok(v.times.length<=64&&many.switchesLastHourLowerBound);
+  await assert.rejects(checkModelRequest(noRead,null,undefined,30000,many),/上限 4/);
+  assert.equal(windowCounters(v,5000000).switchesLastHourLowerBound,false);
+});
+
+test('live child notes cannot include unrelated or unloaded sessions or misstate side conversations',async()=>{
+  const {liveChildNotes}=await import('../../src/host/policy.js');
+  const parent={id:'parent'},items=['ours','foreign','side','detached','external'].map(id=>({id,name:id,mode:id==='external'?'external':'continuable'}));
+  const ctx={sessionProjections:{getProjections(s,keys){assert.equal(s,parent);assert.deepEqual(keys,['subagentCatalog']);return {values:{subagentCatalog:items}}}},
+    agents:{get(id){return id==='detached'?null:{status:'running',session:{header:{parentSession:id==='foreign'?'other':'parent',origin:id==='side'?'side':'subagent'}}}}}};
+  assert.deepEqual(liveChildNotes(ctx,parent),[{id:'ours',status:'running'}]);
+  assert.deepEqual(liveChildNotes({},parent),[]);
+});

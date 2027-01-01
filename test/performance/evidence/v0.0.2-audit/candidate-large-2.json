@@ -1,0 +1,170 @@
+{
+  "fixture": "synthetic, no provider or real attachments",
+  "profile": "large-event",
+  "node": "v24.24.0",
+  "sqlite": "3.54.1",
+  "platform": "linux",
+  "arch": "x64",
+  "srcSha256": "665609616ad2642762ff00bc25deb42da01c9e01f9891ffc6d532768539d38d5",
+  "packageSha256": "42c8140caa694e14939b6fd78129c6758908afe6d8be43bc56a29f978bff9480",
+  "version": "0.0.2",
+  "rows": [
+    {
+      "name": "cold",
+      "ms": 1312.16,
+      "cpuMs": 1239.2,
+      "p99GapMs": 24.24,
+      "maxGapMs": 58.16,
+      "sampledPeakRssMiB": 226.11,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 6,
+      "hostEventsRead": 35,
+      "maxReadBatch": 12
+    },
+    {
+      "name": "hot.sync-8",
+      "ms": 81.12,
+      "cpuMs": 91.32,
+      "p99GapMs": 81.23,
+      "maxGapMs": 81.23,
+      "sampledPeakRssMiB": 126.84,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 8,
+      "hostEventsRead": 8,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "hot.list-pages-16",
+      "ms": 27.97,
+      "cpuMs": 30.41,
+      "p99GapMs": 28.01,
+      "maxGapMs": 28.01,
+      "sampledPeakRssMiB": 127.21,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 4,
+      "hostEventsRead": 4,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "get-first-assistant",
+      "ms": 444.14,
+      "cpuMs": 466.81,
+      "p99GapMs": 38.22,
+      "maxGapMs": 38.22,
+      "sampledPeakRssMiB": 191.95,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 2,
+      "hostEventsRead": 2,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "validate-first-assistant",
+      "ms": 1285.26,
+      "cpuMs": 1724.91,
+      "p99GapMs": 101.69,
+      "maxGapMs": 101.69,
+      "sampledPeakRssMiB": 184.89,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-old",
+      "ms": 421.07,
+      "cpuMs": 527.54,
+      "p99GapMs": 56.49,
+      "maxGapMs": 56.49,
+      "sampledPeakRssMiB": 155.09,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-miss",
+      "ms": 113.82,
+      "cpuMs": 117.96,
+      "p99GapMs": 11.94,
+      "maxGapMs": 11.94,
+      "sampledPeakRssMiB": 154.44,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "large-source-cancel",
+      "ms": 80.7,
+      "cpuMs": 63.51,
+      "p99GapMs": 23.39,
+      "maxGapMs": 23.39,
+      "sampledPeakRssMiB": 169.08,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 2,
+      "hostEventsRead": 2,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "incremental-four",
+      "ms": 18.1,
+      "cpuMs": 11.44,
+      "p99GapMs": 18.17,
+      "maxGapMs": 18.17,
+      "sampledPeakRssMiB": 150.54,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 5,
+      "maxReadBatch": 5
+    },
+    {
+      "name": "ledger-append",
+      "ms": 7.61,
+      "cpuMs": 5.33,
+      "p99GapMs": 7.68,
+      "maxGapMs": 7.68,
+      "sampledPeakRssMiB": 150.67,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "handoff",
+      "ms": 94.89,
+      "cpuMs": 85.46,
+      "p99GapMs": 103.24,
+      "maxGapMs": 103.24,
+      "sampledPeakRssMiB": 166.04,
+      "cumulativePeakRssMiB": 237.36,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    }
+  ],
+  "hostRead": {
+    "type": "published ArraySessionData",
+    "version": "0.4.1-alpha.2",
+    "entrySha256": "3cf44eaa9a04193d33394d7e7536835757c1bd978ac5c7456fd60fa651abd922"
+  },
+  "events": 12,
+  "images": 9,
+  "refsPerImageEvent": 1,
+  "initialRssMiB": 42.57,
+  "largeTextUtf16": 8400000,
+  "databaseMiB": 30.36,
+  "imageTableMiB": {
+    "image_forward_cursor": 0,
+    "image_forward_sources": 0,
+    "image_forwarded": 0,
+    "image_history": 0,
+    "image_history_role": 0,
+    "image_index_cursor": 0,
+    "image_replay": 0
+  },
+  "countPlan": [
+    "SEARCH image_history USING PRIMARY KEY (sid=? AND seq<?)"
+  ],
+  "largeCancelSettlementMs": 47.92,
+  "success": true
+}

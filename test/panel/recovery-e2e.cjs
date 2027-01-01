@@ -68,14 +68,28 @@ async function withWeb(fn){
  }
 }
 ;(async()=>{
- let upgradeVerified=false
+ const {verifyInstalledPayload}=await import('../real-dsh/installed-payload.mjs')
+ const installed=path.join(profile,'node_modules','dsh-ctx-mod')
+ const oldFiles=verifyInstalledPayload(previousTgz,installed)
+ let upgradeVerified=false,backupRestoreVerified=false,backup,oldRatio,oldAudit
+ const readAudit=()=>{
+   const db=new (require('node:sqlite').DatabaseSync)(path.join(state,'state.sqlite'),{readOnly:true})
+   try{return db.prepare('SELECT id,sid,event FROM audit ORDER BY id').all()}finally{db.close()}
+ }
  if(upgrading){
-   const oldRatio=readRatio()
+   oldRatio=readRatio();oldAudit=readAudit();assert.ok(oldAudit.length>0)
+   backup=fs.mkdtempSync(path.join(lab,'cold-backup-'))
+   for(const [source,name] of [[home,'home'],[state,'state']])fs.cpSync(source,path.join(backup,name),{recursive:true,verbatimSymlinks:true})
+   // Same semver and basename are not a version witness. Remove using the
+   // native manager, then add an immutable tarball at a new absolute path.
+   plugin('remove','dsh-ctx-mod')
    // Update only this previously validated *disposable* Web lab. Confirm old
    // history and persisted settings after the new version loads, before its
    // ordinary uninstall/same-version reinstall test.
    plugin('add',tgz)
    assert.equal(fs.realpathSync(path.resolve(profile,manifest().dependencies['dsh-ctx-mod'].slice(5))),tgz)
+   verifyInstalledPayload(tgz,installed)
+   assert.deepEqual(readAudit(),oldAudit)
    await withWeb(async(page,btn)=>{
      await btn('Plugins').click();await btn('dsh-ctx-mod').click()
      const panel=page.getByRole('region',{name:'Context compaction'})
@@ -100,13 +114,40 @@ async function withWeb(fn){
    plugin('add',tgz)
  }
  assert.ok(manifest().dsh.profile.bundles.includes('dsh-ctx-mod'))
+ const newFiles=verifyInstalledPayload(tgz,installed)
  await withWeb(async(page,btn)=>{
    const prior=await page.getByText('OK',{exact:true}).count()
    await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation after reinstall')
    await btn('Send message').click()
    await page.getByText('OK',{exact:true}).nth(prior).waitFor()
  })
- const value={uninstallBlockedHistoricalResume:true,historyAndSidecarRetained:true,samePackageReinstallRestoresSameSession:true,...(upgrading?{previousPackageUpgradePreservesRatioAndSameSession:upgradeVerified}:{}),provider:'local scripted model'}
+ if(upgrading){
+   // Rehearse an actual rollback while every synthetic host is stopped.
+   // Keep the new installation intact. Restore the cold backup to its
+   // original paths (the host fixture's store paths are absolute), start only
+   // that old build with its old data, then put the upgraded copy back.
+   const saved=fs.mkdtempSync(path.join(lab,'upgraded-'))
+   const roots=[[home,'home'],[state,'state']]
+   for(const [live,name] of roots)fs.renameSync(live,path.join(saved,name))
+   try{
+     for(const [live,name] of roots)fs.cpSync(path.join(backup,name),live,{recursive:true,verbatimSymlinks:true})
+     verifyInstalledPayload(previousTgz,installed)
+     assert.equal(readRatio(),oldRatio);assert.deepEqual(readAudit(),oldAudit)
+     await withWeb(async(page,btn)=>{
+       const prior=await page.getByText('OK',{exact:true}).count()
+       await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation from stopped pre-upgrade backup')
+       await btn('Send message').click();await page.getByText('OK',{exact:true}).nth(prior).waitFor()
+     })
+     backupRestoreVerified=true
+   }finally{
+     for(const [live,name] of roots){
+       if(fs.existsSync(live))fs.renameSync(live,path.join(backup,'restored-'+name))
+       fs.renameSync(path.join(saved,name),live)
+     }
+   }
+   verifyInstalledPayload(tgz,installed)
+ }
+ const value={verifiedInstalledPackageFiles:newFiles,previousPackageFiles:oldFiles,uninstallBlockedHistoricalResume:true,historyAndSidecarRetained:true,samePackageReinstallRestoresSameSession:true,...(upgrading?{previousPackageUpgradePreservesRatioAndSameSession:upgradeVerified,preUpgradeAuditRowsRetained:oldAudit.length,stoppedBackupRestoresOldPackageAndSameSession:backupRestoreVerified}:{}),provider:'local scripted model'}
  fs.writeFileSync(path.join(lab,'web-recovery-evidence.json'),JSON.stringify(value,null,2)+'\n')
  console.log(JSON.stringify(value,null,2))
 })().catch(e=>{console.error(String(e?.message||e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})

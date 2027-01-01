@@ -135,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -153,6 +153,22 @@ const installed=install(tgz,'target')
 
 // Simulate an editor outside DSH changing files between launches. Only
 // observations from subsequent real DSH reads are available to the plugin.
+await test('coreParity',()=>{
+  writeFileSync(join(work,'parity-old.ts'),'PARITY_OLD_LINE\n');
+  const seed=run('coreParitySeed','Inspect the historical source and change the fixture files.');
+  assert.match(sample(seed,'parity-first-anchor'),/已记账 #L1/);
+  assert.equal(readFileSync(join(work,'parity-new.ts'),'utf8'),'NEW_FILE\n','official DSH applied mixed whitespace patch');
+  assert.ok(!readdirSync(work).includes('parity-old.ts'),'old file was actually deleted by the native host');
+  const proof=Number(sample(seed,'parity-result-id').match(/^#(\d+)\b/m)?.[1]);assert.ok(proof>0);
+  const response=run('coreParityAnswer','Yes.',{extra:{proof}});
+  const detail={nativePatchDeletedOldFile:true,proof,
+    staleAnchorRejected:!/已记账 #L/.test(sample(seed,'parity-stale-anchor'))&&/锚点/.test(sample(seed,'parity-stale-anchor')),
+    withdrawnQuestionNotPromoted:/共 0 条/.test(sample(response,'parity-decisions')),
+    olderProofRejected:/早于/.test(sample(response,'parity-premature-done')),
+    auxiliaryCalls:[...seed.rows,...response.rows].filter(x=>x.kind==='request'&&x.purpose!=='conversation').length};
+  assert.ok(detail.staleAnchorRejected&&detail.withdrawnQuestionNotPromoted&&detail.olderProofRejected&&detail.auxiliaryCalls===0,JSON.stringify(detail));return detail;
+})
+
 await test('sourceObservations',()=>{
   const names=['empty-source.js','missing-source.js','long-source.js']
   for(const [i,m] of ['EMPTY_OLD_MARKER','MISSING_OLD_MARKER','LONG_OLD_MARKER'].entries())writeFileSync(join(work,names[i]),m+'\n')
@@ -256,6 +272,99 @@ await test('dynamicReserve',()=>{
   return {configuredReserve:header.config.maxTokens,actualReserve:seen.maxTokens,threshold:before.thresholdTokens,before:before.usedTokens,sent:traceKind(next,'request')[0].pressure}
 })
 
+await test('obsoleteSystemSwitch',()=>{
+  const seeded=run('obsoleteSystemSeed','UTC timestamps are mandatory. Read and book this real diagnostic.',{commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']});
+  assert.match(sample(seeded,'book-result'),/#L1/);
+  const flow=run('obsoleteSystemSwitch','Resume on the small model with the newly installed system prompt.',{model:'medium',allowTurnFailure:true});
+  const m=flow.rows.find(r=>r.kind==='system-rebuilt');
+  assert.equal(final(flow),'SYSTEM_REBUILT',JSON.stringify(flow.reason));
+  assert.ok(m&&!m.hasOld&&m.checkpoint,'DSH rebuild removes obsolete system contribution; structured requirement remains');
+  assert.equal(flow.rows.filter(r=>r.kind==='request').length,1);
+  return {actualInput:traceKind(flow,'request')[0].pressure,removedObsoleteSystem:true,checkpointConfirmed:true};
+})
+
+await test('withdrawAdmission',()=>{
+  run('noBookSeed','Read a large unbooked log to set up pressure.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback on']});
+  const flow=run('withdrawAdmission','This admission is intentionally withdrawn by test middleware.',{commands:['/ctx-mod threshold 7.5%']});
+  assert.equal(traceKind(flow,'request').length,0,'with no admitted input DSH spends neither a conversation nor summary call');
+  assert.ok(!flow.rows.some(r=>r.type==='compaction/start'),'no native transaction should open');
+  return {conversationCalls:0,summaryCalls:0,checkpoints:0};
+})
+
+await test('regionBounds',()=>{
+  run('bookSeed','UTC timestamps are mandatory. Preserve older distinct facts.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']});
+  run('regionNewBook','Track the separate task. '+('The next application record is valid. '.repeat(1000)));
+  const rows=durable(),start=rows.find(e=>e.type==='user/message'&&e.data.content.some(b=>b.text?.startsWith('Track the separate task.')))?.seq,end=rows.findLast(e=>e.type==='assistant/message').seq;
+  assert.ok(Number.isSafeInteger(start)&&end>start);
+  const flow=run('regionBounds','Check the explicit middle range using the official service.',{extra:{start,end}});
+  const observed=flow.rows.find(r=>r.kind==='middle-range');
+  assert.ok(observed&&!observed.accepted&&/已回答历史前缀/.test(observed.reason),'non-prefix handoff cannot claim unrelated older work');
+  assert.ok(!flow.rows.some(r=>r.type==='compaction/start'));
+  return {middleRange:[start,end],surfacePreserved:true,attempted:false};
+})
+
+await test('orderedImagePressure',()=>{
+  const seed=run('orderedImageSeed','UTC timestamps are mandatory. Record the fixture image and next step.',{model:'medium',commands:['/ctx-mod threshold 72%','/ctx-mod fallback off']});
+  assert.match(sample(seed,'image-price-book'),/#L1/);
+  const flow=run('orderedImageNext','This second image changes the ordered visual price.',{model:'medium'});
+  const actual=flow.rows.find(r=>r.kind==='image-price-request');
+  assert.ok(actual&&actual.images===2,'two real normalized image occurrences must reach host adapter unchanged');
+  assert.ok(actual.pressure<28800,'the entire forthcoming surface fits under the configured trigger');
+  assert.ok(!flow.rows.some(r=>r.type==='compaction/start'),'first image no longer has the last occurrence price; no spurious roll');
+  assert.equal(traceKind(flow,'request').length,1);
+  return {actualImages:actual.images,estimated:actual.pressure,threshold:28800,unnecessaryCompactions:0};
+})
+
+await test('liveChildCheckpoint',()=>{
+  const flow=run('liveChildCheckpoint','UTC timestamps are mandatory. Record work while the direct child runs.',{commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']});
+  assert.ok(flow.rows.some(r=>r.kind==='child-started'&&r.parent===sid),'DSH created an actual local child');
+  const observed=flow.rows.find(r=>r.kind==='live-child-checkpoint');
+  assert.ok(observed?.child&&observed.parentReq,'checkpoint includes direct child with observed running status and parent requirement');
+  assert.ok(!observed.leakedTask,'no child transcript placed in parent checkpoint');
+  assert.equal(flow.rows.filter(r=>r.kind==='request'&&r.purpose!=='conversation').length,0);
+  return {realDirectChild:true,liveStatus:true,auxiliaryCalls:0};
+})
+
+await test('lateSwitchControls',()=>{
+  run('lateSwitchSeed','Retain all of this original, answered text. '+('The next application record is valid. '.repeat(1800)),
+    {commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  const oldHeader=durable().findLast(e=>e.type==='request/header').data.header
+  const marker='LATE_SWITCH_UNADMITTED'
+  const flow=run('lateSwitchControls',marker,{model:'medium',allowTurnFailure:true})
+  const events=durable(),newHeader=events.findLast(e=>e.type==='request/header').data.header
+  assert.equal(flow.reason?.error?.code,'MODEL_SWITCH_COMPACTION_FAILED',JSON.stringify(flow.reason))
+  assert.equal(traceKind(flow,'request').length,0,'unsafe late cap must not issue provider calls')
+  assert.deepEqual(newHeader,oldHeader,'previous request header stays authoritative')
+  assert.ok(!events.some(e=>e.type==='user/message'&&JSON.stringify(e.data.content).includes(marker)),
+    'claimed input must not enter the new model surface')
+  const splices=events.filter(e=>e.type==='agent/inbox/spliced'&&e.data.inserted.some(m=>m.content.some(b=>b.text===marker)));
+  assert.equal(splices.length,2,'original prompt durably submitted then restored exactly once');
+  assert.deepEqual(splices[0].data.inserted,splices[1].data.inserted);
+  assert.ok(splices[1].seq>events.findLast(e=>e.type==='step/start').seq,'restore after late reserve, without waking again');
+  return {oldModel:newHeader.config.model,target:'medium',lateCap:30000,providerCalls:0,unadmittedInputPreserved:true}
+})
+
+await test('manualSwitch',()=>{
+  run('noBookSeed','Read the diagnostic log without booking it.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback on']})
+  const blocked=run('report','Inspect attempted model-free manual switch.',{commands:['/ctx-mod switch','/ctx-mod json'],allowCommandFailure:['/ctx-mod switch']})
+  assert.equal(command(blocked,'/ctx-mod switch')?.kind,'error')
+  assert.ok(status(blocked).logs.some(r=>r.trigger==='manual-switch'&&r.phase==='failure'))
+  assert.equal(blocked.rows.filter(r=>r.kind==='request'&&r.purpose!=='conversation').length,0)
+  sid=undefined
+  const a=run('bookSeed','UTC timestamps are mandatory. Read and book this progress.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback on']})
+  assert.match(sample(a,'book-result'),/#L1/)
+  const ok=run('report','Continue after the manual context switch.',{commands:['/ctx-mod switch','/ctx-mod json']})
+  assert.equal(command(ok,'/ctx-mod switch')?.kind,'success')
+  const stats=status(ok);
+  assert.ok(stats.summaryFallback,'per-session setting remains untouched');
+  assert.deepEqual([stats.window,stats.settledRequestsSinceSwitch,stats.switchesLastHour,stats.activeTasks],[2,0,1,1],
+    'current window, post-checkpoint requests, hourly switch count and active task count reflect the committed state');
+  assert.ok(status(ok).logs.some(r=>r.trigger==='manual-switch'&&r.phase==='success'&&r.strategy==='template'))
+  assert.ok(ok.rows.some(r=>r.kind==='request'&&r.checkpoint?.includes('UTC timestamps are mandatory')))
+  assert.equal(ok.rows.filter(r=>r.kind==='request'&&r.purpose!=='conversation').length,0)
+  return {confirmedStrictSwitch:true,unbookedSwitchDenied:true,auxiliaryCalls:0}
+})
+
 await test('lateCap',()=>{
   run('bookSeed','UTC timestamps are mandatory; read and book diagnostic work.',{model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
   const next=run('lateCap','Use the late middleware-requested large completion cap.',{model:'medium',commands:['/ctx-mod json'],allowTurnFailure:true})
@@ -327,6 +436,16 @@ await test('overflow',()=>{
   const log=status(report).logs.filter(x=>x.strategy==='tool-result-prune'&&x.trigger==='context-overflow'&&x.phase==='success')
   assert.ok(log.length>=2&&log.every(x=>x.surfaceChanged&&x.after<x.before))
   return {prunes:flow.rows.filter(x=>x.type==='compaction/prune').length,providerOverflows:traceKind(flow,'provider-overflow').length,audit:log.map(x=>({before:x.before,after:x.after}))}
+})
+
+await test('peerRouteRevoke',()=>{
+  run('noBookSeed','Read the build log with no ledger on the first model.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']});
+  const blocked=run('peerRouteRevoke','Change routes.',{model:'small',commands:['/ctx-mod fallback on','/ctx-mod threshold 12%'],allowTurnFailure:true});
+  const summary=traceKind(blocked,'request').filter(x=>x.purpose==='compaction');
+  assert.ok(blocked.rows.some(r=>r.kind==='peer-revoked'),'independent process changed the policy successfully');
+  assert.deepEqual(summary.map(x=>x.model),['large'],'never send history to another summary route after external revocation');
+  assert.ok(!blocked.rows.some(r=>r.type==='compaction/summary'));
+  return {auxiliaryRoutes:summary.map(r=>r.model),afterRevocation:0,checkpointCommitted:false};
 })
 
 await test('routeRevoke',()=>{

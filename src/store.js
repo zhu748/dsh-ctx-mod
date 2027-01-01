@@ -7,10 +7,10 @@ import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileIdentity } from './performance/dispatch.js'
 import { isMainThread } from 'node:worker_threads'
-import { estimateEvent, HOST_BATCH, ROUTE_BYTES } from './performance/event-budget.js'
+import { estimateEvent, HOST_BATCH, ROUTE_BYTES, CHUNK } from './performance/event-budget.js'
 import { hostRead } from './performance/host-read.js'
-import { signature, mightContain } from './search-index.js'
-import { IMAGE_SCHEMA, eventImages, imageMeta, reliableImageRow } from './image-index.js'
+import { rowSignature, mightContain, literalPosition, pathContains } from './search-index.js'
+import { IMAGE_SCHEMA, IMAGE_FORWARD_SCHEMA, eventImages, imageMeta, reliableImageRow } from './image-index.js'
 // An open SQLite handle keeps its original inode even if a backup restore or
 // rename places a different archive at the pathname. Never read/write an old
 // detached handle: it may predate a newer deletion tombstone.
@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS field_mark (sid TEXT NOT NULL,seq INTEGER NOT NULL,fi
 CREATE INDEX IF NOT EXISTS field_mark_cp ON field_mark(sid,seq,field,cp);
 CREATE TABLE IF NOT EXISTS field_sizes (sid TEXT NOT NULL,seq INTEGER NOT NULL,meta TEXT NOT NULL,sig BLOB,PRIMARY KEY(sid,seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS field_utf16 (sid TEXT NOT NULL,seq INTEGER NOT NULL,field TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(sid,seq,field)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS field_index_cursor (sid TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS field_index_cursor (sid TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0,fold2 INTEGER NOT NULL DEFAULT 0,long_field INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS fallback_epoch (sid TEXT PRIMARY KEY,epoch INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS native_occurrence (sid TEXT NOT NULL,startseq INTEGER NOT NULL,callid TEXT NOT NULL,step INTEGER NOT NULL,resultseq INTEGER,PRIMARY KEY(sid,startseq));
 CREATE INDEX IF NOT EXISTS native_occurrence_result ON native_occurrence(sid,resultseq);
@@ -142,6 +142,11 @@ function pending(db,sid){
   try{privateDir(dir);lstatSync(join(dir,markerName(sid)));return true}
   catch(e){if(e.code==='ENOENT')return false;throw e}
 }
+export function registerSearchFunctions(db){
+    db.function('ctx_might_contain',{deterministic:true,directOnly:true},mightContain)
+    db.function('ctx_literal_pos',{deterministic:true,directOnly:true},literalPosition)
+    db.function('ctx_path_contains',{deterministic:true,directOnly:true},pathContains)
+}
 export function openStore(root) {
   privateDir(root,true)
   const file=join(root,'state.sqlite')
@@ -153,7 +158,7 @@ export function openStore(root) {
     bindStoreIdentity(db,identity)
     db.exec('PRAGMA busy_timeout=100; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;')
     const {user_version:v}=sql(db,'PRAGMA user_version').get()
-    db.function('ctx_might_contain',{deterministic:true,directOnly:true},mightContain)
+    registerSearchFunctions(db)
     if(![0,1,2,3,4].includes(v)) throw Error('不支持的插件数据库版本：'+v)
     if(v!==4) tx(db,()=>{
       if(v<3){
@@ -170,8 +175,14 @@ export function openStore(root) {
         LEFT JOIN ptc_closed c ON c.sid=p.sid AND c.subcall=p.subcall;
         `)
       }
-      db.exec(IMAGE_SCHEMA+'PRAGMA user_version=4;')
+      db.exec(IMAGE_SCHEMA+IMAGE_FORWARD_SCHEMA+'PRAGMA user_version=4;')
     })
+    if(v===4&&!sql(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_forward_cursor'").get())tx(db,()=>db.exec(IMAGE_FORWARD_SCHEMA))
+    // The already-distributed 0.0.2 schema-v4 archive has neither cursor
+    // extension. Old writers name their columns and continue to work; their
+    // untagged signatures are never allowed to reject new Unicode matches.
+    const hasFold=()=>sql(db,'PRAGMA table_info(field_index_cursor)').all().some(c=>c.name==='fold2')
+    if(!hasFold())tx(db,()=>{if(!hasFold())db.exec('ALTER TABLE field_index_cursor ADD COLUMN fold2 INTEGER NOT NULL DEFAULT 0; ALTER TABLE field_index_cursor ADD COLUMN long_field INTEGER NOT NULL DEFAULT 0')})
     replayPending(db,root);return db
   } catch(e) {db.close();throw e}
 }
@@ -205,12 +216,16 @@ export function sessionBinding(db,sid,birth,create=false){
 function active(db,sid){if(!validSid(sid))throw Error('缺少有效会话 ID');assertStoreIdentity(db);if(pending(db,sid)||sql(db,'SELECT 1 FROM tombstone WHERE sid=?').get(sid))throw deletedSessionError()}
 export function eraseSession(db,sid) {
   if(!validSid(sid))throw Error('缺少有效会话 ID')
-  return tx(db,()=>{
-    sql(db,'INSERT OR IGNORE INTO tombstone VALUES(?,?)').run(sid,Date.now())
-    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence','image_history','image_index_cursor','image_replay']){
+  assertStoreIdentity(db)
+  tx(db,()=>{
+    assertStoreIdentity(db);sql(db,'INSERT OR IGNORE INTO tombstone VALUES(?,?)').run(sid,Date.now())
+    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence','image_history','image_index_cursor','image_replay','image_forward_cursor','image_forward_sources','image_forwarded']){
       sql(db,'DELETE FROM '+t+' WHERE '+(t==='sessions'?'id':'sid')+'=?').run(sid)
     }
   })
+  // Keep the durable pending marker if a restore replaced the archive while
+  // SQLite was locked/committing. A detached inode is not a deletion receipt.
+  assertStoreIdentity(db)
 }
 export function assertActive(db,sid){active(db,sid)}
 function texts(blocks) {return blocks.map(b=>b.type==='text'?b.text:b.type==='tool-call'?'[tool-call '+b.name+']':'['+b.type+']').join('\n')}
@@ -232,7 +247,12 @@ function exactIds(e){
   let invalid
   switch(e.type){
     case 'tool/call':invalid=bad(d?.callId);break
-    case 'tool/result':invalid=bad(d?.message?.toolCallId)||bad(d?.message?.source?.callId);break
+    case 'tool/result':{
+      const m=d?.message
+      if(m?.toolCallId!==undefined&&m?.source?.callId!==undefined&&m.toolCallId!==m.source.callId)
+        throw Error('宿主结果编号与来源调用编号不一致 #'+e.seq+'；拒绝混用调用证据')
+      invalid=bad(m?.toolCallId)||bad(m?.source?.callId);break
+    }
     case 'tool/ptc-dispatch-start':case 'tool/ptc-dispatch':
       invalid=bad(d?.rootCallId)||bad(d?.parentCallId)||bad(d?.subCallId);break
     case 'compaction/start':case 'compaction/summary':case 'compaction/end':invalid=bad(d?.compactionId);break
@@ -244,6 +264,7 @@ export function verifyHash(db,sid,e) {
   exactIds(e)
   const found=sql(db,'SELECT hash FROM event_hash WHERE sid=? AND seq=?').get(sid,e.seq)
   if(!found || !Buffer.from(found.hash).equals(jsonHash(e)))throw Error('宿主历史前缀分叉 #'+e.seq+'；保留原档案，拒绝恢复旧账本')
+  return found.hash
 }
 function fieldMarks(db,sid,seq,field,v){
   if(typeof v!=='string')return
@@ -271,7 +292,9 @@ function putFieldSizes(db,sid,seq,fields,{existingMarks=false,rawAlias=false}={}
     if(unusual||binary)sql(db,'INSERT OR REPLACE INTO field_utf16 VALUES(?,?,?,?)').run(sid,seq,field,Buffer.from(v,'utf16le'))
     if(!existingMarks&&!(field==='raw'&&rawAlias))fieldMarks(db,sid,seq,field,unusual?v.toWellFormed():v)
   }
-  sql(db,'INSERT OR REPLACE INTO field_sizes VALUES(?,?,?,?)').run(sid,seq,JSON.stringify(meta),signature([fields.text,fields.input,fields.path,fields.error]))
+  const searchable=[fields.text,fields.input,fields.path,fields.error]
+  if(searchable.some(v=>v.length>=131072))sql(db,'UPDATE field_index_cursor SET long_field=1 WHERE sid=? AND long_field=0').run(sid)
+  sql(db,'INSERT OR REPLACE INTO field_sizes VALUES(?,?,?,?)').run(sid,seq,JSON.stringify(meta),rowSignature(searchable))
 }
 export const RAW_TEXT_ALIAS='!ctx-raw-single-text-v3'
 function simpleText(blocks){const b=blocks[0];return blocks.length===1&&b?.type==='text'&&typeof b.text==='string'&&b.text.length<=65536&&b.text.isWellFormed()&&Object.keys(b).join(',')==='type,text'}
@@ -468,7 +491,7 @@ function localProject(db, s, e) {
   putHistory(db,s,[sid,seq,s.win,time,role,person,origin,role==='user'&&!person?origin:'',c?.name??'',argPath(args),args,m.isError?1:0,texts(blocks),JSON.stringify(blocks),toolCallId],
     {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
 }
-export function imageCursor(db,sid){return sql(db,'SELECT cursor FROM image_index_cursor WHERE sid=?').get(sid)?.cursor??0}
+export function imageCursor(db,sid){return sql(db,'SELECT min(i.cursor,f.cursor) cursor FROM image_index_cursor i JOIN image_forward_cursor f USING(sid) WHERE i.sid=?').get(sid)?.cursor??0}
 export function imageSourceRow(db,sid,seq){
   return sql(db,'SELECT h.role,h.win,h.tool,d.transport FROM history h JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.seq=?').get(sid,seq)
 }
@@ -476,20 +499,35 @@ function indexImages(db,sid,e){
   const imgs=eventImages(e)
   if(!imgs.length)return
   const row=imageSourceRow(db,sid,e.seq)
-  const digest=img=>createHash('sha256').update(img.ref.attachmentId).digest('hex')
+  // Compare complete verified references, not just a filename or byte
+  // digest (different coordinate spaces are meaningful to an image caller).
+  const digest=({ref:r})=>createHash('sha256').update(JSON.stringify([r.attachmentId,r.mediaType,r.bytes,r.width,r.height,r.name,
+    r.coordinateSpace?.width,r.coordinateSpace?.height,r.originalDimensions?.width,r.originalDimensions?.height])).digest('hex')
+  const remember=sql(db,'INSERT OR IGNORE INTO image_forward_sources VALUES (?,?,?)')
+  const known=sql(db,'SELECT 1 FROM image_forward_sources WHERE sid=? AND rootstart=? AND digest=?')
   if(row?.tool==='ctx_image'){
     if(row.transport==='ptc'||row.transport==='native')for(const img of imgs){
-      sql(db,'INSERT OR IGNORE INTO image_replay VALUES (?,?)').run(sid,digest(img))
+      // Keep v4 open connections compatible; the revised scan has its own
+      // ordered marker set (old v4 markers can be from a later event).
+      sql(db,'INSERT OR IGNORE INTO image_replay VALUES (?,?)').run(sid,createHash('sha256').update(img.ref.attachmentId).digest('hex'))
+      remember.run(sid,-1,digest(img))
     }
     return
   }
+  const nested=e.type==='tool/ptc-dispatch'&&row?.transport==='ptc'
+  const outer=e.type==='tool/result'&&row?.tool==='run_code'
+  const invocation=nested?sql(db,'SELECT rootstart n FROM ptc_occurrence WHERE sid=? AND settledseq=?').get(sid,e.seq)?.n:
+    outer?sql(db,'SELECT startseq n FROM native_occurrence WHERE sid=? AND resultseq=?').get(sid,e.seq)?.n:null
   for(const img of imgs)if(reliableImageRow(row,img)){
-    // PTC inspect() can echo an image recalled earlier, even in another
-    // root invocation (REPL variables persist). Do not mint another source
-    // for those ambiguous run_code copies. Independent nested image tools
-    // and normal native tool/user/assistant occurrences remain indexed.
-    if(e.type==='tool/result'&&row.tool==='run_code'&&sql(db,'SELECT 1 FROM image_replay WHERE sid=? AND digest=?').get(sid,digest(img)))continue
-    sql(db,'INSERT INTO image_history VALUES (?,?,?,?,?,?)').run(sid,e.seq,img.index,row.role,row.win,JSON.stringify(imageMeta(img.ref)))
+    const hash=nested||outer?digest(img):null
+    if(outer&&known.get(sid,-1,hash))continue // a previous ctx_image read, including a retained REPL value
+    if(nested&&Number.isSafeInteger(invocation)&&invocation>=0)remember.run(sid,invocation,hash)
+    if(outer&&Number.isSafeInteger(invocation)&&known.get(sid,invocation,hash)){
+      // Keep the public v4 tuple readable; hide only the redundant root
+      // occurrence from discovery/counts. Nested originals remain distinct.
+      sql(db,'INSERT OR IGNORE INTO image_forwarded VALUES (?,?,?)').run(sid,e.seq,img.index)
+    }
+    sql(db,'INSERT OR IGNORE INTO image_history VALUES (?,?,?,?,?,?)').run(sid,e.seq,img.index,row.role,row.win,JSON.stringify(imageMeta(img.ref)))
   }
 }
 // One transaction guards every cursor advance. Verified batch callers may
@@ -498,7 +536,7 @@ function indexVerifiedImages(db,sid,start,events){
   const at=imageCursor(db,sid),stop=start+events.length
   if(at<start||at>=stop)return
   for(let i=at-start;i<events.length;i++)indexImages(db,sid,events[i])
-  sql(db,'UPDATE image_index_cursor SET cursor=? WHERE sid=? AND cursor=?').run(stop,sid,at)
+  for(const table of ['image_index_cursor','image_forward_cursor'])sql(db,'UPDATE '+table+' SET cursor=? WHERE sid=? AND cursor<?').run(stop,sid,stop)
 }
 const seen=new WeakMap()
 export async function projectInline(db, session, maxSeq, trust, opts={}){
@@ -515,7 +553,7 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
     return rows
   }
   const write=async fn=>{for(let i=0;;i++){opts.check?.();try{return tx(db,()=>{const value=fn();opts.check?.();return value})}catch(e){if(e.code!=='CTX_DB_BUSY'||i>=3)throw e;await new Promise(r=>setTimeout(r,30*(i+1)))}}}
-  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM image_index_cursor WHERE sid=?').get(sid)) await write(()=>{sessionBinding(db,sid,birth,true);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid);sql(db,'INSERT OR IGNORE INTO image_index_cursor(sid) VALUES(?)').run(sid)})
+  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM image_index_cursor i JOIN image_forward_cursor f USING(sid) WHERE i.sid=?').get(sid)) await write(()=>{sessionBinding(db,sid,birth,true);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid);sql(db,'INSERT OR IGNORE INTO image_index_cursor(sid) VALUES(?)').run(sid);sql(db,'INSERT OR IGNORE INTO image_forward_cursor(sid) VALUES(?)').run(sid)})
   if(maxSeq!==undefined&&(!Number.isSafeInteger(maxSeq)||maxSeq<0||maxSeq>session.seq))throw Error('无效宿主持久化边界')
   const end=maxSeq??session.seq,initial=state(db,sid)
   if(initial.birth!==birth)throw sessionIdentityError()
@@ -532,20 +570,34 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
   if(verified>session.seq)throw Error('宿主日志短于已校验游标；保留原档案')
   const verifyRange=async(first,last)=>{
     for(let start=first;start<last;){
-      const stop=Math.min(last,start+128),events=await read(start,stop)
-      for(let i=0;i<events.length;i++){if(events[i].seq!==start+i)throw Error('宿主日志编号不连续');verifyHash(db,sid,events[i])}
+      const events=await read(start,Math.min(last,start+HOST_BATCH)),indexAt=imageCursor(db,sid)
+      const indexBatch=indexAt>=start&&indexAt<start+events.length
+      // Commit the first repair chunk promptly. For a long migration only,
+      // combine subsequent small transport chunks in the worker before the
+      // write lock. Never hold the lock across a host read or gather beyond
+      // four bounded chunks; a large event travels alone or ends the group.
+      if(!isMainThread&&indexBatch&&start>first&&events.length===HOST_BATCH&&start+events.length<last){
+        let weight=0
+        for(const e of events)weight+=estimateEvent(e,CHUNK)
+        for(let n=1;n<4&&weight<CHUNK&&start+events.length<last;n++){
+          const begin=start+events.length,batch=await read(begin,Math.min(last,begin+HOST_BATCH))
+          for(const e of batch){events.push(e);weight+=estimateEvent(e,CHUNK)}
+          if(batch.length<HOST_BATCH)break
+        }
+      }
+      for(let i=0;i<events.length;i++)if(events[i].seq!==start+i)throw Error('宿主日志编号不连续')
       // Legacy repair is rare; already-normal rows and current-format
       // calls do not need a write transaction on reopen.
       const exceptional=events.filter(e=>e.type==='tool/call'&&typeof e.data?.arguments==='string'&&
         !e.data.arguments.isWellFormed()&&!utf16Slot(db,sid,e.seq,'native-input'))
-      const indexAt=imageCursor(db,sid),indexBatch=indexAt>=start&&indexAt<start+events.length
       if(exceptional.length||indexBatch)await write(()=>{
-        active(db,sid);for(const e of exceptional){verifyHash(db,sid,e);repairCallArgs(db,sid,e)}
+        active(db,sid);for(const e of events)verifyHash(db,sid,e)
+        for(const e of exceptional)repairCallArgs(db,sid,e)
         // The same fingerprinted events used to verify the immutable
         // prefix supply missing image metadata; old SQLite raw only had
         // [image] placeholders and is never used as evidence of a ref.
-        if(indexBatch){for(const e of events)verifyHash(db,sid,e);indexVerifiedImages(db,sid,start,events)}
-      })
+        if(indexBatch)indexVerifiedImages(db,sid,start,events)
+      });else for(const e of events)verifyHash(db,sid,e)
       start+=events.length;await yieldIfNeeded()
     }
   }
@@ -573,14 +625,34 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
       // Additive v2 migration: derive the compact search index from the
       // already verified original fields. Resume a partially built index.
       for(;;){
-        const at=sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor??0
+        const mark=sql(db,'SELECT cursor,fold2 FROM field_index_cursor WHERE sid=?').get(sid)
+        const at=Math.min(mark.cursor,mark.fold2)
         if(at>=verifiedThrough)break
         const stop=Math.min(verifiedThrough,at+128)
         await write(()=>{
-          active(db,sid);if(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor!==at)return
-          const rows=sql(db,"SELECT h.seq,h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq LEFT JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq>=? AND h.seq<? AND f.seq IS NULL").all(sid,at,stop)
-          for(const row of rows)putFieldSizes(db,sid,row.seq,existingFields(row,db,sid),{existingMarks:true,rawAlias:row.raw===RAW_TEXT_ALIAS})
-          sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=?').run(stop,sid)
+          active(db,sid)
+          const current=sql(db,'SELECT cursor,fold2 FROM field_index_cursor WHERE sid=?').get(sid)
+          if(current.cursor!==mark.cursor||current.fold2!==mark.fold2)return
+          if(mark.cursor<stop){
+            const rows=sql(db,"SELECT h.seq,h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq LEFT JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq>=? AND h.seq<? AND f.seq IS NULL").all(sid,mark.cursor,stop)
+            for(const row of rows)putFieldSizes(db,sid,row.seq,existingFields(row,db,sid),{existingMarks:true,rawAlias:row.raw===RAW_TEXT_ALIAS})
+          }
+          if(mark.fold2<stop){
+            // Rebuild compact derived signatures only AFTER verifying the
+            // original host prefix. Read at most one large text row at once;
+            // raw blocks and ledger data are neither read nor rewritten.
+            const ids=sql(db,'SELECT seq FROM field_sizes WHERE sid=? AND seq>=? AND seq<? AND (sig IS NULL OR length(sig)=128) ORDER BY seq').all(sid,mark.fold2,stop)
+            const get=sql(db,"SELECT h.body,h.args,h.path,coalesce(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.seq=?")
+            let long=false
+            for(const {seq} of ids){
+              const row=get.get(sid,seq)
+              if(!row)throw Error('搜索索引缺少已核验的原字段 #'+seq)
+              const fields=[row.body,row.args,row.path,row.error];long ||= fields.some(v=>v.length>=131072)
+              sql(db,'UPDATE field_sizes SET sig=? WHERE sid=? AND seq=?').run(rowSignature(fields),sid,seq)
+            }
+            if(long)sql(db,'UPDATE field_index_cursor SET long_field=1 WHERE sid=?').run(sid)
+          }
+          sql(db,'UPDATE field_index_cursor SET cursor=max(cursor,?),fold2=max(fold2,?) WHERE sid=?').run(stop,stop,sid)
         });await yieldIfNeeded()
       }
       // A retained trusted prefix can be newer than the image index
@@ -617,7 +689,7 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
       }
       indexVerifiedImages(db,sid,begin,evs)
       sql(db,'UPDATE v2_state SET cursor=?,win=?,step=?,issue=? WHERE sid=?').run(stop,s.win,s.step,s.issue,sid)
-      sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=? AND cursor=?').run(stop,sid,begin)
+      sql(db,'UPDATE field_index_cursor SET cursor=?,fold2=CASE WHEN fold2=? THEN ? ELSE fold2 END WHERE sid=? AND cursor=?').run(stop,begin,stop,sid,begin)
       if(stop>=initial.cursor)sql(db,'UPDATE sessions SET cursor=?,win=?,step=?,issue=? WHERE id=?').run(stop,s.win,s.step,s.issue,sid)
       return true
     });if(wrote)verifiedThrough=stop;await yieldIfNeeded()

@@ -85,14 +85,14 @@ test('concurrent appends allocate distinct ledger numbers',async t=>{
 test('restart reconciles audit with actual host checkpoint or labels unresolved attempt, never invents measurements',async t=>{
  const {r,dir}=setup(t),s=Session();s.user('x')
  r.audit(s,{attempt:'a',phase:'start',trigger:'pressure',before:4000});assert.equal((await r.logs(s)).length,1)
- s.add('compaction/start',{compactionId:'abc'})
+ s.add('compaction/start',{compactionId:'abc'});r.audit(s,{attempt:'a',phase:'host-start',hostCompactionId:'abc'})
  s.add('compaction/summary',{compactionId:'abc',shadowedSeqs:[0]})
  s.add('user/message',{role:'user',source:{kind:'compact-checkpoint',compactionId:'abc'},content:[{type:'text',text:'x'}]})
  s.add('compaction/end',{compactionId:'abc'})
- const r2=createRuntime(dir);try{
+ r.close();const r2=createRuntime(dir);try{
  let logs=await r2.logs(s);assert.equal(logs[0].phase,'recovered');assert.equal(logs[0].after,null);assert.equal(logs[0].hostCompactionId,'abc')
- r.audit(s,{attempt:'b',phase:'start',trigger:'manual'});logs=await r2.logs(s);assert.equal(logs[0].phase,'interrupted')
- assert.equal((await r2.logs(s)).length,4)
+ r.audit(s,{attempt:'b',phase:'start',trigger:'manual'});r.close();logs=await r2.logs(s);assert.equal(logs[0].phase,'interrupted')
+ assert.equal((await r2.logs(s)).length,5)
  }finally{r2.close()}
 })
 test('corrupt database is never replaced; symlink db will not be followed on POSIX',t=>{
@@ -269,24 +269,23 @@ test('long stale worker error is fenced after concurrent ledger mutation (no fal
  for(let i=1;i<8200;i++)s.add('step/start',{})
  await r.sync(s)
  const cross=new DatabaseSync(join(dir,'state.sqlite'))
- const result=r.handoff(s,{trigger:'pressure',budget:1200})
- // Host session lock is per process; this append represents another writer
- // changing the durable ledger revision while the read-only worker runs.
- const mutation=new Promise((resolve,reject)=>setImmediate(()=>{
+ // Worker creation is after the handoff captured its revision. A plain
+ // setImmediate can instead run DURING projection on a loaded CI machine,
+ // when accepting the *new* ledger is correct and no worker race occurred.
+ let mutationError,mutated=false
+ const mutate=()=>{
    try{
      cross.prepare('INSERT INTO ledger VALUES (?,?,?)').run(s.id,1,JSON.stringify({...entry,seq:1,ts:Date.now(),window:1,request_ref:0,through:0}))
-     resolve()
-   }catch(e){reject(e)}
- }))
+     mutated=true
+   }catch(e){mutationError=e}
+ }
+ process.once('worker',mutate)
  try{
-   await assert.rejects(result,e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/改变|更改|变更/.test(e.message))
-   await mutation
-   assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+   await assert.rejects(r.handoff(s,{trigger:'pressure',budget:1200}),e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/改变|更改|变更/.test(e.message))
+   if(mutationError)throw mutationError
+   assert.equal(mutated,true);assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
  }finally{
-   // The setup hook removes the directory before later after hooks run.
-   // Windows cannot unlink the SQLite database while this second handle is open.
-   await Promise.allSettled([result,mutation])
-   cross.close()
+   process.off('worker',mutate);cross.close()
  }
 })
 test('concurrent writer cannot advance an unrelated same-length host prefix without verification',async t=>{
@@ -615,4 +614,104 @@ test('short event logs containing long user text also render in a readonly worke
   assert.match(out,/#L1/)
   assert.match(await r.history(s,{action:'read',id:0,offset:140000}),/LONG_REQ/)
  }finally{process.off('worker',inspect)}
+})
+
+test('history follows Unicode case and path separator matching while reporting the original UTF16 offset',async t=>{
+ const {r,dir}=setup(t),s=Session(),path='Z:\\DÉMO\\Source.JS',body='İ😃\0İ heading: ÉCOLE ΣΟΣ KelvKİn'
+ const id=s.tool('read',{path},body)
+ const school=await r.history(s,{action:'search',query:'école',path:'z:/démo/source.js'})
+ assert.match(school,new RegExp('#'+id+' .*text offset='+body.indexOf('ÉCOLE')+' '))
+ const k=await r.history(s,{action:'search',query:'kelvki'})
+ assert.match(k,new RegExp('#'+id+' .*text offset='+body.indexOf('Kelv')+' '))
+ // Old unversioned v3/v4 signatures cannot reject Unicode-compatible hits.
+ r.close();const db=new DatabaseSync(join(dir,'state.sqlite'))
+ try{db.prepare('UPDATE field_sizes SET sig=zeroblob(128) WHERE sid=?').run(s.id)}finally{db.close()}
+ assert.match(await r.history(s,{action:'search',query:'école'}),new RegExp('#'+id+' '))
+ const own=s.tool('ctx_decision_revoke',{},'MOD_ONLY_MARKER')
+ assert.doesNotMatch(await r.history(s,{action:'search',query:'MOD_ONLY_MARKER'}),/#\d+ /)
+ assert.match(await r.history(s,{action:'search',query:'MOD_ONLY_MARKER',tool:'ctx_decision_revoke'}),new RegExp('#'+own+' '))
+})
+test('search never aliases isolated UTF16 units or replacement characters in text and path',async t=>{
+ const {r}=setup(t),s=Session(),lone=s.tool('read',{path:'x\uD800z'},'a\uD800b'),replacement=s.tool('read',{path:'x\uFFFDz'},'a\uFFFDb')
+ for(const [q,y,n] of [['a\uD800b',lone,replacement],['a\uFFFDb',replacement,lone]]){
+   const out=await r.history(s,{action:'search',query:q});assert.match(out,new RegExp('#'+y+' '));assert.doesNotMatch(out,new RegExp('#'+n+' '))
+ }
+ assert.doesNotMatch(await r.history(s,{action:'search',path:'x\uD800z'}),new RegExp('#'+replacement+' '))
+})
+test('clipped assistant previews keep both ends, mark omissions, and a short response uses the verified full closing question',async t=>{
+ const {r}=setup(t),s=Session()
+ s.user('Prepare scope');const text='ASSISTANT_HEAD '+('inside story. '.repeat(530))+'\nShould I enable LATE_SUFFIX_SETTING?'
+ const a=s.add('assistant/message',{message:{content:[{type:'text',text}]}})
+ const y=s.user('yes')
+ await r.ledgerAppend(s,entry)
+ const cp=await r.handoff(s,{budget:5500})
+ assert.match(cp,/ASSISTANT_HEAD/);assert.match(cp,/LATE_SUFFIX_SETTING/);assert.match(cp,/中间省略/)
+ const ds=await r.ledgerRead(s,{view:'decisions'})
+ assert.match(ds,new RegExp('D'+y+'-'));assert.match(ds,new RegExp('回应助手 #'+a))
+ const q=Session('quoted-long');q.user('show example')
+ q.add('assistant/message',{message:{content:[{type:'text',text:'Opening story. '.repeat(220)+'\n```txt\n'+'middle line. '.repeat(240)+'\nShould I apply THIS_QUOTED_QUESTION?'}]}})
+ const no=q.user('yes');assert.doesNotMatch(await r.ledgerRead(q,{view:'decisions'}),new RegExp('D'+no+'-'))
+})
+test('a second active runtime cannot close another runtime’s audit or claim an unrelated same-boundary compaction',async t=>{
+ const {r,dir}=setup(t),s=Session(),observer=createRuntime(dir);t.after(()=>observer.close())
+ s.user('original');r.audit(s,{attempt:'a',phase:'start',trigger:'manual'})
+ assert.deepEqual((await observer.logs(s)).map(e=>e.phase),['start'])
+ s.add('compaction/start',{compactionId:'unrelated'});s.add('compaction/summary',{compactionId:'unrelated'})
+ s.add('user/message',{source:{kind:'compact-checkpoint',compactionId:'unrelated'},content:[{type:'text',text:'other policy'}]})
+ s.add('compaction/end',{compactionId:'unrelated'});r.close()
+ const rows=await observer.logs(s)
+ assert.equal(rows[0].phase,'interrupted');assert.equal(rows[0].hostCompactionId,undefined)
+})
+test('task status counts only the latest status per task, scoped through verified host and archive identity',async t=>{
+ const {r,dir}=setup(t),writer=createRuntime(dir),s=Session(),other=Session('other');t.after(()=>writer.close())
+ s.user('do the work')
+ const get=()=>r.taskCounts(s,{maxSeq:s.seq})
+ assert.deepEqual(await get(),{window:1,activeTasks:0})
+ await writer.ledgerAppend(s,entry)
+ await writer.ledgerAppend(s,{...entry,task_id:'second',status:'blocked'})
+ assert.deepEqual(await get(),{window:1,activeTasks:2})
+ const evidence=s.tool('bash',{command:'unit-test'},'all pass');s.e[evidence].time=Date.now()+10
+ await writer.ledgerAppend(s,{...entry,status:'done',evidence:[evidence]})
+ assert.equal((await get()).activeTasks,1)
+ assert.equal((await r.taskCounts(other)).activeTasks,0)
+ await assert.rejects(r.taskCounts(Session(s.id,s.header.createdAt+1)),{code:'CTX_SESSION_IDENTITY_CHANGED'})
+ await writer.deleteSession(s.id);await assert.rejects(get(),{code:'CTX_SESSION_DELETED'})
+})
+test('optimized append still resolves all official relay origins and explicit older human refs without reading every human body',async t=>{
+ const {r}=setup(t),s=Session(),first=s.user('original')
+ for(let i=0;i<30;i++)s.user('normal prompt '+i)
+ const relay=s.user('delegated search','projects-relay')
+ await r.ledgerAppend(s,{...entry,task_id:'implicit'})
+ await r.ledgerAppend(s,{...entry,task_id:'explicit',request_ref:first})
+ assert.match(await r.ledgerRead(s,{query:'#L1'}),new RegExp('"request_ref":'+relay+'\\b'))
+ assert.match(await r.ledgerRead(s,{query:'#L2'}),new RegExp('"request_ref":'+first+'\\b'))
+ assert.match(await r.history(s,{action:'search',query:'delegated search'}),new RegExp('#'+relay+' '))
+})
+test('session id replacement during flush cannot return another same-birth same-length session or write its events',async t=>{
+ const {r}=setup(t),s=Session('A');s.user('A-private');const other=Session('B');other.user('B-private')
+ await r.sync(s);await r.sync(other)
+ const bad=Session('A');bad.user('B-private')
+ await assert.rejects(r.history(bad,{action:'read',id:0},{flush:()=>{bad.id='B';return bad.seq}}),{code:'CTX_SESSION_IDENTITY_CHANGED'})
+})
+test('inconsistent native result and source call ids are not completion evidence',async t=>{
+ const {r}=setup(t),s=Session()
+ s.add('tool/call',{name:'write',callId:'first',arguments:'{}'});s.add('tool/call',{name:'read',callId:'second',arguments:'{}'})
+ s.add('tool/result',{message:{toolCallId:'first',source:{kind:'tool',callId:'second'},content:[{type:'text',text:'other result'}]}})
+ await assert.rejects(r.history(s,{action:'search',query:'other result'}),/编号不一致/)
+})
+test('partial handoff cannot quote later tool or spoken assistant facts even without a newer human, but pure ledger bookkeeping remains eligible',async t=>{
+ const {r}=setup(t)
+ for(const kind of ['tool','assistant','bookkeeping']){
+  const s=Session(kind),start=s.user('older request')
+  const end=s.add('assistant/message',{message:{content:[{type:'text',text:'answered before retained work'}]}})
+  await r.ledgerAppend(s,{...entry,text:'VERIFIED_EARLIER_PROGRESS'})
+  let retained
+  if(kind==='tool')retained=s.tool('bash',{command:'new observation'},'NEW_EXECUTION_OUTPUT')
+  else if(kind==='assistant')retained=s.add('assistant/message',{message:{content:[{type:'text',text:'NEW_ASSISTANT_OBSERVATION'}]}})
+  else retained=s.add('assistant/message',{message:{content:[{type:'tool-call',id:'admin',name:'ctx_ledger_append',arguments:'{}'}]}})
+  await r.ledgerAppend(s,{...entry,text:kind==='bookkeeping'?'BOOKING_SCOPED_WORK':'DERIVED_FROM_RETAINED_FACT'})
+  const cp=await r.handoff(s,{trigger:'manual',budget:3000,range:{seqs:[start,end],retainedSeqs:[retained]}})
+  if(kind==='bookkeeping')assert.match(cp,/BOOKING_SCOPED_WORK/)
+  else {assert.match(cp,/VERIFIED_EARLIER_PROGRESS/);assert.doesNotMatch(cp,/DERIVED_FROM_RETAINED_FACT|NEW_EXECUTION_OUTPUT|NEW_ASSISTANT_OBSERVATION|#L2\b/)}
+ }
 })

@@ -33,7 +33,7 @@ export const parseJsonl = (text)=>{
     }
     return rows;
 };
-const RELAY_ORIGINS = new Set([
+export const RELAY_ORIGIN_NAMES = Object.freeze([
     'agent-message', 'team-message',
     'coordinator',
     'projects-relay',
@@ -41,6 +41,7 @@ const RELAY_ORIGINS = new Set([
     'channel',
     'slack-ping'
 ]);
+const RELAY_ORIGINS=new Set(RELAY_ORIGIN_NAMES);
 const COORDINATOR_RELAY = /^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>)*\s*<relay\b[^>]*\bfrom="coordinator"/;
 export const isRelay = (row)=>{
     if (row.role !== 'user' || row.isPerson === true) return false;

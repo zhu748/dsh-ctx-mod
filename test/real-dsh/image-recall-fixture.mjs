@@ -2,11 +2,11 @@
 // through the host attachment service; the production plugin is not patched.
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
-import {appendFileSync} from 'node:fs'
+import {appendFileSync,readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
 const req=createRequire(process.env.E2E_DSH_BIN)
-const {LlmAdapter}=await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-llm')))
+const {LlmAdapter,LlmError,IMAGE_OFFLOAD_REQUIRED_CODE,projectOffloadedImages,offloadedImageText}=await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-llm')))
 export const name='ctx-image-recall-fixture'
 export const inject=['llm','attachments']
 const plan=JSON.parse(process.env.E2E_IMAGE_PLAN)
@@ -14,7 +14,7 @@ const trace=o=>appendFileSync(process.env.E2E_TRACE,JSON.stringify({host:plan.ho
 const text=m=>m?.content?.filter(b=>b.type==='text').map(b=>b.text).join('\n')||''
 const refs=m=>m?.content?.filter(b=>b.type==='image').map(b=>b.attachment)||[]
 const sha=data=>createHash('sha256').update(data).digest('hex')
-let agent,phase,step=0,listed,chosen,active
+let agent,phase,step=0,listed,chosen,active,budgetRetry=false
 function* output(value){yield {type:'block-start',index:0,blockType:'text'};yield {type:'text-delta',index:0,text:value};yield {type:'block-end',index:0,block:{type:'text',text:value}};yield {type:'finish',reason:{kind:'stop'}}}
 function* tool(name,args){
   const id='image-fixture-'+plan.host+'-'+phase+'-'+step,argument=JSON.stringify(args)
@@ -62,7 +62,13 @@ function checkPage(page,expected){
 class Adapter extends LlmAdapter{
   constructor(ctx){super();this.ctx=ctx}
   async listModels(provider){return [await this.resolveModel(provider,'vision'),await this.resolveModel(provider,'text')]}
-  async resolveModel(provider,id){return {provider,id,name:id,context:{contextWindow:200000},defaultMaxTokens:1000,inputModalities:id==='text'?['text']:['text','image']}}
+  async resolveModel(provider,id){
+    if(['seed','native-seed'].includes(plan.host)){
+      this.fileUpload??=this.ctx.attachments.saveFile({name:'uploaded-coding-notes.txt',data:new TextEncoder().encode('ONLY_IN_ORIGINAL_FILE_c3e1')})
+        .then(ref=>trace({kind:'saved-file',ref}))
+      await this.fileUpload
+    }
+    return {provider,id,name:id,context:{contextWindow:200000},defaultMaxTokens:1000,inputModalities:id==='text'?['text']:['text','image']}}
   async originals(message){
     const out=[]
     for(const ref of refs(message)){
@@ -76,6 +82,9 @@ class Adapter extends LlmAdapter{
   async *stream(options){
     trace({kind:'model-call',purpose:options.purpose??'conversation',model:options.model})
     assert.ok(!options.purpose,'unexpected auxiliary/model summary call: '+options.purpose)
+    // Mirror a provider's documented image/offload serialization before
+    // inspecting what the local model would see; never read omitted images.
+    options={...options,messages:projectOffloadedImages(options.messages,ref=>offloadedImageText(ref))}
     const last=options.messages.findLast(m=>m.role==='tool'),users=options.messages.filter(m=>m.role==='user'&&m.source?.kind==='user')
     const turn=users.findLast(m=>/\[PHASE:[a-zA-Z0-9_-]+\]/.test(text(m))),current=/\[PHASE:([a-zA-Z0-9_-]+)\]/.exec(text(turn))?.[1]
     assert.ok(current,'no scripted current user turn')
@@ -90,10 +99,19 @@ class Adapter extends LlmAdapter{
       if(step===1){
         const expect=phase==='seedA'?2:phase==='seedB'?1:0
         const seen=await this.originals(turn)
+        if(phase==='seedA'&&budgetRetry){
+          assert.equal(seen.length,1,'one omitted occurrence must be text only on the retried route')
+          trace({kind:'verified-offload-retry',remaining:seen.map(x=>x.digest)})
+          yield*call('read_image',{file_path:'comparison.png'});return
+        }
         assert.equal(seen.length,expect)
         const e=(await agent.session.readEvents(0,agent.session.seq)).findLast(e=>e.type==='user/message'&&JSON.stringify(e.data.content).includes('[PHASE:'+phase+']'))
         assert.ok(e)
         trace({kind:'source-upload',phase,id:e.seq,images:seen.map((x,i)=>({...x,index:i+1,id:e.seq})),sessionId:agent.session.id})
+        if(phase==='seedA'){
+          budgetRetry=true;step=0
+          throw new LlmError('test fixture image budget',IMAGE_OFFLOAD_REQUIRED_CODE,{offloadImages:1})
+        }
         if(phase==='seedB'){yield*call('ctx_ledger_append',book());return}
         yield*call('read_image',{file_path:'comparison.png'});return
       }
@@ -111,9 +129,60 @@ class Adapter extends LlmAdapter{
       }
       assert.ok(text(last).includes('#L'),'ledger seed failed: '+text(last))
       trace({kind:'booked',phase,text:text(last)})
+      if(phase==='seedNative'){
+        // A scripted generator, not a claim that public text-only output
+        // adapters generate images. The store supplies the actual typed ref.
+        const ref=await this.ctx.attachments.saveImage({data:readFileSync('generated-test.png'),mediaType:'image/png',name:'generated-test.png'})
+        const {data}=await this.ctx.attachments.readImage(ref)
+        trace({kind:'generated-source',ref,digest:sha(data)})
+        for(const chunk of output('IMAGE_SEED_DONE '+phase))if(chunk.type!=='finish')yield chunk
+        yield {type:'block-start',index:1,blockType:'image'}
+        yield {type:'block-end',index:1,block:{type:'image',attachment:ref}}
+        yield {type:'finish',reason:{kind:'stop'}};return
+      }
       yield*output('IMAGE_SEED_DONE '+phase);return
     }
     const originals=plan.originals??[],source=plan.control
+    if(phase==='oldV4Mismatch'){
+      if(step===1){yield*call('ctx_image',{action:'list',role:'tool'},'json');return}
+      if(step===2){
+        const v=jsonResult(last);assert.deepEqual(sourceKeys(v.items).sort(),plan.controlEvents.map(e=>e.id+':1').sort())
+        assert.equal(v.total,2,'frozen v4 duplicates the same PTC image')
+        trace({kind:'old-v4-double-count',total:v.total})
+        yield*call('ctx_image',{action:'list',role:'user'},'json');return
+      }
+      const v=jsonResult(last);assert.equal(v.total,2,'frozen v4 loses the third host-admitted image with truncated display name')
+      trace({kind:'old-v4-missing-upload',total:v.total});yield*output('OLD_V4_MISMATCH');return
+    }
+    if(phase==='assistantRecall'||phase==='forwardAlias'){
+      const generated=phase==='assistantRecall',expected=generated?plan.generated:plan.forwarded
+      if(step===1){
+        if(generated){yield*call('ctx_image',{action:'list',role:'assistant'},'json');return}
+        yield*call('ctx_image',{action:'read',id:expected.id,index:expected.index},'image');return
+      }
+      if(generated&&step===2){
+        const result=jsonResult(last);assert.deepEqual(sourceKeys(result.items),[expected.id+':1'])
+        yield*call('ctx_image',{action:'read',id:expected.id,index:1},'image');return
+      }
+      assertImage(observed,expected,generated?'assistant-generated normalized raster':'old v4 forwarding tuple still readable')
+      yield*output('EXTRA_RECALL_DONE');return
+    }
+    if(phase==='fileRecall'){
+      if(step===1){
+        assert.ok(ck,'require actual compaction')
+        yield*call('ctx_history',{action:'search',query:'[file]',role:'user',allWindows:true});return
+      }
+      if(step===2){
+        assert.ok(text(last).includes('#'+plan.file.id),'original upload event must be discoverable')
+        yield*call('ctx_history',{action:'file_handle',id:plan.file.id,index:1});return
+      }
+      const body=text(last),expected=this.ctx.llm.fileRequestText(plan.file.ref)
+      assert.ok(expected.includes('read-only copy saved at'),'fixture must expose an actual host-mapped file')
+      assert.ok(body.includes(expected)&&body.includes('existence and contents not checked'),body)
+      assert.ok(!body.includes('ONLY_IN_ORIGINAL_FILE_c3e1')&&!observed.length)
+      trace({kind:'restored-file-handle',phase,id:plan.file.id,name:plan.file.ref.name})
+      yield*output('FILE_HANDLE_RECOVERY_DONE');return
+    }
     if(phase==='recover'){
       const queries=[
         {action:'list',role:'user',limit:1},
@@ -155,7 +224,7 @@ class Adapter extends LlmAdapter{
         yield*call('ctx_image',{action:'list',role:'tool'},'json');return
       }
       if(step===9){
-        const list=jsonResult(last),expected=plan.controlEvents.map(e=>e.id+':1').sort()
+        const list=jsonResult(last),expected=plan.canonicalControlEvents.map(e=>e.id+':1').sort()
         assert.deepEqual(sourceKeys(list.items).sort(),expected,'do not re-index ctx_image recovery echoes')
         yield*call('ctx_ledger_append',book({text:'Recovered multiple original user images and the real tool result.'}));return
       }
@@ -170,7 +239,7 @@ class Adapter extends LlmAdapter{
       }
       if(step===2){
         const list=jsonResult(last)
-        assert.deepEqual(sourceKeys(list.items).sort(),plan.controlEvents.map(e=>e.id+':1').sort())
+        assert.deepEqual(sourceKeys(list.items).sort(),plan.canonicalControlEvents.map(e=>e.id+':1').sort())
         yield*call('ctx_image',{action:'read',id:source.id,index:source.index},'image');return
       }
       if(step===3){

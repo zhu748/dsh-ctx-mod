@@ -6,21 +6,39 @@ import {renderPrompt} from '@deepseek-ai/dsh-system-prompt';
 import {createUserMessage,LlmError,CONTEXT_WINDOW_EXCEEDED_CODE} from '@deepseek-ai/dsh-llm';
 import {runtime} from '../runtime.js';
 import {estimateTokens} from '../core/index.js';
-import {answeredSpan,explicitRange,readSurfaceEvents,pressureThreshold,causeText,proposalHeader,parseThreshold,checkModelRequest,allowsHostFallback,fallbackKey,failedAttempt,canRetryRecovery,requireHumanCommand,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed} from './policy.js';
+import {answeredSpan,explicitRange,readSurfaceEvents,pressureThreshold,causeText,proposalHeader,parseThreshold,checkModelRequest,allowsHostFallback,fallbackKey,failedAttempt,canRetryRecovery,requireHumanCommand,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed,windowCounterState,windowCounters,liveChildNotes} from './policy.js';
 import {capturePresentation,nextPressure} from './pressure.js';
 import {registerTools} from './tools.js';
 import {panelText,logList} from './presentation.js';
 
 const scope=new AsyncLocalStorage();
-const routeKey=s=>s?.provider&&s?.model?s.provider+'/'+s.model:null;
-const usage='/ctx-mod | /ctx-mod threshold 80% | /ctx-mod logs | /ctx-mod compact | /ctx-mod fallback on|off | /ctx-mod emergency confirm | /ctx-mod revoke <decision-id> <correction-seq>';
+const routeKey=s=>s?.provider&&s?.model?JSON.stringify([s.provider,s.model]):null;
+const usage='/ctx-mod | /ctx-mod threshold 80% | /ctx-mod logs | /ctx-mod compact | /ctx-mod switch | /ctx-mod fallback on|off | /ctx-mod emergency confirm | /ctx-mod revoke <decision-id> <correction-seq>';
 const sentence='The last compaction did not complete. Read ctx_ledger_read, verify current work, and record missing evidence with ctx_ledger_append. The old context was not deliberately discarded.';
 const why=e=>causeText(e);
 
+// The host summarizer can internally try another route. A separate owner
+// process can revoke consent without signaling this process's controller.
+// Fence each of *our* native summary dispatches, not conversation streams
+// or other plugins' LLM work. Root + scoped engine registrations coalesce.
+export function installSummaryFence(ctx){
+  ctx.on('llm/stream',(options,next)=>{
+    const st=scope.getStore();
+    if(options.purpose!=='compaction'||options.sessionId!==st?.agent?.session.id||!st?.authorizeStream||st.checkedStreams.has(options))return next();
+    return (async function*(){
+      await st.authorizeStream();
+      st.checkedStreams.add(options);
+      yield* next();
+    })();
+  },{prepend:true});
+}
+
 export default class CtxModEngine extends BasicCompactionEngine {
-  static inject=[...BasicCompactionEngine.inject,'commands','tools','agents'];
+  static inject=[...BasicCompactionEngine.inject,'commands','tools','agents','sessionData'];
   constructor(ctx){
     super(ctx,{auto:false,quoteTokens:0,headroomTokens:0,maxTokens:2048,minSummaryTokens:128,maxSummaryOmissions:0});
+    this.windowCounter=this.ctx.sessionData.register(windowCounterState);
+    installSummaryFence(this.ctx);
     this.freshSessions=new WeakSet();
     this.warned=new WeakMap();this.retried=new WeakMap();this.overflowAgents=new WeakMap();this.lastInspection=new WeakMap();
     this.queue=new WeakSet();this.ledgerWrites=new WeakMap();this.lastModelRequest=new WeakMap();
@@ -42,6 +60,9 @@ export default class CtxModEngine extends BasicCompactionEngine {
     this.ctx.on('agent/pre-step',async({agent,signal,modelSelection,messages,turn,step},next)=>{
       const decision=await next();
       if(signal.aborted||decision.kind!=='enter')return decision;
+      // DSH spends no call on an empty first/withdrawn admission. Never
+      // compact, charge fallback, or create a new turn just to send a reminder.
+      if(!decision.messages.length&&step===1)return decision;
       const session=agent.session,old=session.requestHeader()?.config;
       const switched=!!routeKey(old)&&!!routeKey(modelSelection)&&routeKey(old)!==routeKey(modelSelection);
       const queued=this.queue.delete(session),planned=this.captured.get(session);
@@ -69,9 +90,9 @@ export default class CtxModEngine extends BasicCompactionEngine {
           source:{kind:'ctx-mod-reminder',form:'snapshot',sections:[{name:'ctx-mod-reminder',text:note}]}})]};
       }
       this.requestPlans.set(session,{turn,step,route:modelSelection,admission:admitted.messages,planned,
-        preview:this.lastInspection.get(session),failed});
+        preview:this.lastInspection.get(session),failed,switched,claimed:messages??[]});
       return admitted;
-    });
+    },{prepend:true});
 
     // The official request waterfall runs after step/start but *before*
     // prepareCall and system/user admissions. Re-evaluate once when a later
@@ -88,10 +109,20 @@ export default class CtxModEngine extends BasicCompactionEngine {
         (prev?.adapterOutput===false&&prev.reserve>0);
       if(!changed)return config;
       try{
-        await this.automatic(agent,'request-controls',signal,config,
+        await this.automatic(agent,plan.switched?'model-switch':'request-controls',signal,config,
           {admission:plan.admission,planned:plan.planned,requestConfig:config,skipTemplate:plan.failed});
       }catch(e){
         signal.throwIfAborted();
+        if(plan.switched){
+          // step/start has settled DSH's pre-step claim, but this waterfall
+          // still precedes user admission. Return the original approved
+          // inbox messages using the host's own durable, non-waking splice;
+          // don't queue middleware context, a reminder, or a duplicate.
+          const ids=new Set(plan.admission.map(m=>m.id)),queued=new Set([...agent.inbox.nextTurn,...agent.inbox.nextStep].map(m=>m.id));
+          const restore=plan.claimed.filter(m=>ids.has(m.id)&&!queued.has(m.id));
+          if(restore.length)agent.inbox.splice('next-turn',0,0,restore);
+          throw new LlmError('切换模型的实际请求预留无法安全满足；未提交待处理输入：'+why(e),'MODEL_SWITCH_COMPACTION_FAILED',{cause:e});
+        }
         this.ctx.logger.warn('dsh-ctx-mod：实际请求输出预留改变后检查失败：'+why(e));
       }
       return config;
@@ -162,19 +193,26 @@ export default class CtxModEngine extends BasicCompactionEngine {
       witness=this.reduction.get(s),durable=witness?.generation===generationAfter;
     return canRetryRecovery({before,after,generationBefore,generationAfter,durable,aborted:signal.aborted})?witness:null;
   }
-  async prunable(agent){
+  async prunable(agent,signal){
     const s=agent.session,pruner=agent.ctx?.get('toolResultPruner')??this.ctx.get('toolResultPruner');
     if(!pruner)return null;
-    const gen=s.surface.replaceGeneration,nodes=[...s.surface.nodes],events=await readSurfaceEvents(s,nodes);
+    const gen=s.surface.replaceGeneration,nodes=[...s.surface.nodes],events=await readSurfaceEvents(s,nodes,signal);
     const hasCandidate=nodes.some(seq=>{
-      const e=events.get(seq);return e?.type==='tool/result'&&pruner.measureContent(s.deriveEventMessage(e)?.content??[])>pruner.config.thresholdChars;
+      const e=events.get(seq);
+      if(e?.type!=='tool/result')return false;
+      const message=s.deriveEventMessage(e);
+      if(!message||pruner.measureContent(message.content)<=pruner.config.thresholdChars)return false;
+      // A few removed characters need not remove a whole heuristic token.
+      // Do not sacrifice a fitted partial answer for a zero-token prune.
+      const content=pruner.pruneContent(message.content);
+      return !!content&&this.ctx.tokenMeter.estimateMessage({...message,content})<this.ctx.tokenMeter.estimateMessage(message);
     });
     return hasCandidate?{pruner,nodes,gen}:null;
   }
   async preflightClipped(agent,signal){
     const s=agent.session,info=await this.inspect(agent,signal,s.requestHeader()?.config);
-    if(await this.prunable(agent)){await this.archive(s,signal);return {eligible:true,info};}
-    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true);
+    if(await this.prunable(agent,signal)){await this.archive(s,signal);return {eligible:true,info};}
+    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true,signal);
     if(!span)return {eligible:false,info,reason:'没有已回答的可安全替换范围'};
     const maxSeq=await this.archive(s,signal),budget=Math.max(128,Math.min(5000,Math.floor(span.tokens*.32)));
     const text=await runtime.handoff(s,{budget,signal,maxSeq,isMidTurn:true,trigger:'clipped-output',range:span,cwd:s.header.cwd});
@@ -202,19 +240,29 @@ export default class CtxModEngine extends BasicCompactionEngine {
       }catch(e){signal?.throwIfAborted();reason='宿主无法解析模型容量：'+why(e);}
       if(!reason&&!capacity)reason='宿主未声明 contextWindow；不猜测容量，手动压缩仍可用';
     }
-    const projected=await nextPressure(this.ctx,agent,base,projection.admission,planned);
+    const projected=await this.priceNext(agent,base,projection.admission,planned,signal);
     const reserve=projected.header?.config.maxTokens??0;
     const thresholdTokens=pressureThreshold(capacity,thresholdRatio,reserve);
     if(capacity&&thresholdTokens===null&&!reason)reason='宿主输出预留无效或不小于模型容量';
     this.lastInspection.set(session,{provider:route.provider,model:route.model,reserve,capacity,adapterOutput:projected.header?.adapterDefaults?.maxTokens===true});
     const publicState={version:1,measuredAt:Date.now(),thresholdRatio,summaryFallback,provider:route.provider??null,model:route.model??null,
       windowTokens:capacity,reservedOutputTokens:reserve,thresholdTokens,usedTokens:projected.measure.totalTokens,
-      projectedTokens:projected.projectedTokens,admissionTokens:projected.admissionTokens,
+      projectedTokens:projected.projectedTokens,admissionTokens:projected.admissionTokens,imageRepriceTokens:projected.imageRepriceTokens,
       systemDeltaTokens:projected.systemDeltaTokens,measurement:'host-estimate',
       projectionSource:projection.admission?projected.projectionSource:'current-surface',reason};
     return {...projected,public:publicState,projection:{admission:projection.admission??[],planned}};
   }
-  status(agent,signal){return this.inspect(agent,signal).then(x=>x.public);}
+  async counters(session,now){return windowCounters((await this.windowCounter).stateOf(session),now);}
+  async status(agent,signal){
+    const p=(await this.inspect(agent,signal)).public;
+    const counts=await this.counters(agent.session);
+    // The archive can be unavailable even while native pressure is readable.
+    // A status observation must never mask the panel's explicit integrity notice.
+    let activeTasks=null;
+    try{const maxSeq=await this.durability(agent.session);activeTasks=(await runtime.taskCounts(agent.session,{maxSeq,signal})).activeTasks;}
+    catch{signal?.throwIfAborted();}
+    return {...p,...counts,activeTasks};
+  }
   async logs(agent,n=20,signal){signal?.throwIfAborted();const maxSeq=await this.durability(agent.session);signal?.throwIfAborted();return runtime.logs(agent.session,n,{maxSeq,signal});}
   async ctxModPanelLogs(agent,beforeId,limit=20,signal){
     signal?.throwIfAborted();
@@ -235,9 +283,10 @@ export default class CtxModEngine extends BasicCompactionEngine {
     }
     if(action==='new'){
       const s=agent.session,last=this.lastModelRequest.get(s),entry=this.ledgerWrites.get(s);
+      if(this.queue.has(s))return '已排队，将在下一步安全检查。';
       if(!entry||(last&&entry<=last.entry))throw Error('请先为当前任务有效记账，再申请换窗');
       const now=Date.now();
-      await checkModelRequest(s,()=>this.status(agent,signal),signal,now);
+      await checkModelRequest(s,()=>this.inspect(agent,signal).then(x=>x.public),signal,now,await this.counters(s,now));
       signal?.throwIfAborted();
       if(this.queue.has(s))return '已排队，将在下一步安全检查。';
       this.queue.add(s);this.lastModelRequest.set(s,{entry,at:now});
@@ -263,12 +312,16 @@ export default class CtxModEngine extends BasicCompactionEngine {
     const p=info.public;
     return {attempt,trigger,strategy,measurement:'host-estimate',
       before:p.usedTokens,projectedBefore:p.projectedTokens??p.usedTokens,
-      admissionTokens:p.admissionTokens??0,systemDeltaTokens:p.systemDeltaTokens??0,projectionSource:p.projectionSource??'current-surface',
+      admissionTokens:p.admissionTokens??0,imageRepriceTokens:p.imageRepriceTokens??0,systemDeltaTokens:p.systemDeltaTokens??0,projectionSource:p.projectionSource??'current-surface',
       configuredRatio:p.thresholdRatio,thresholdTokens:p.thresholdTokens,reservedOutputTokens:p.reservedOutputTokens,summaryFallback:p.summaryFallback===true,
       windowTokens:p.windowTokens,provider:p.provider,model:p.model};
   }
+  async priceNext(agent,header,admission,planned,signal){
+    const rebuild=planned&&(await this.windowCounter).stateOf(agent.session).needsSystemRebuild;
+    return nextPressure(this.ctx,agent,header,admission,planned,signal,rebuild);
+  }
   async measureAfter(agent,info){
-    const m=await nextPressure(this.ctx,agent,info.header,info.projection?.admission,info.projection?.planned);
+    const m=await this.priceNext(agent,info.header,info.projection?.admission,info.projection?.planned);
     return {after:m.measure.totalTokens,projectedAfter:m.projectedTokens};
   }
 
@@ -317,17 +370,17 @@ export default class CtxModEngine extends BasicCompactionEngine {
   // host data durably before calling it; then independently verify its
   // replacement events, flush, and index again before allowing a retry.
   async prune(agent,trigger,info,signal){
-    const s=agent.session,plan=await this.prunable(agent);
+    const s=agent.session,plan=await this.prunable(agent,signal);
     if(!plan)return false;
     const {pruner,nodes,gen}=plan,base=this.baseAudit(info,trigger,'tool-result-prune',randomUUID());
     await this.audit(s,{...base,phase:'start',reason:'准备原生无模型工具输出裁剪；先确认原文已归档'});
     try{
       await this.archive(s,signal);
       if(s.surface.replaceGeneration!==gen||nodes.length!==s.surface.nodes.length||nodes.some((seq,i)=>s.surface.nodes[i]!==seq))throw Error('归档后 surface 发生变化；拒绝裁剪');
+      signal?.throwIfAborted();
       const r=pruner.pruneSession(s),changed=s.surface.replaceGeneration!==gen;
       if(r.pruned.length){
-        const maxSeq=await this.durability(s);
-        await runtime.sync(s,{maxSeq});
+        await this.archive(s); // a landed prune must be reconciled even after cancellation
         const observed=await readSurfaceEvents(s,r.pruned.flatMap(p=>[p.originalSeq,p.replacementSeq,p.replacementSeq-1]));
         for(const item of r.pruned){
           const witness=observed.get(item.replacementSeq-1),replacement=observed.get(item.replacementSeq);
@@ -417,7 +470,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
       if(p.windowTokens!=null&&p.projectedTokens>=p.windowTokens-p.reservedOutputTokens)await this.prune(agent,trigger,info,signal);
       return null; // pre-step already failed this same step: don't duplicate.
     }
-    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true);
+    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true,signal);
     // Do not throw away a large tool result merely to manufacture a useful
     // range; optionally reduce it using the host pruner, with the whole raw
     // source already archived, if the next actual request won't fit.
@@ -425,7 +478,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
       pruned=await this.prune(agent,trigger,info,signal);
       if(pruned){info=await this.inspect(agent,signal,selected,projection);p=info.public;}
     }
-    let result=null;
+    let result=null;const beforeGeneration=s.surface.replaceGeneration;
     try{
       if(span&&!pruned)result=await this.attempt(agent,trigger,info,signal,()=>super.compactRegion(span.start,span.end,agent,signal),span);
       else if(!pruned&&!span){
@@ -436,6 +489,18 @@ export default class CtxModEngine extends BasicCompactionEngine {
     }catch(e){
       this.failures.set(s,failedAttempt(backoff,key));
       const hard=p.windowTokens!=null&&p.projectedTokens>=p.windowTokens-p.reservedOutputTokens;
+      // The user's ratio is a soft trigger, not the model's hard limit.
+      // A recently rolled window can lack a new ledger entry even though
+      // all original input comfortably fits the selected route unchanged.
+      if(trigger==='model-switch'&&!hard&&p.windowTokens!=null&&!signal.aborted&&
+        e?.code==='CTX_MOD_LEDGER_STALE'&&s.surface.replaceGeneration===beforeGeneration){
+        const aft=await this.measureAfter(agent,info);
+        if(aft.projectedAfter<p.windowTokens-p.reservedOutputTokens){
+          await this.audit(s,{...this.baseAudit(info,trigger,'policy',randomUUID()),phase:'skipped',...aft,
+            durability:'unchanged',surfaceChanged:false,reason:'已达自定义软阈值，但账本不足；保留完整上下文，实际估算仍适合目标模型'});
+          return null;
+        }
+      }
       if(hard&&trigger!=='model-switch'&&trigger!=='context-overflow'&&await this.prune(agent,trigger,info,signal))return null;
       throw e;
     }
@@ -450,9 +515,20 @@ export default class CtxModEngine extends BasicCompactionEngine {
   async compactRegion(start,end,agent,signal){
     const info=await this.inspect(agent,signal,agent.session.requestHeader()?.config),
       span=explicitRange(agent.session,info.measure,start,end);
+    const answered=await answeredSpan(agent.session,info.measure,toolPairingBalancedAfter,true,signal);
+    // The ledger renderer proves a prefix cutoff, not a lower bound or a
+    // noncontiguous set. A middle range would import earlier, still-visible
+    // ledger facts; an unread tail could discard a pending prompt or tool.
+    if(!answered||answered.start!==start||!answered.seqs.includes(end))
+      throw Error('仅支持从首个非系统节点起的已回答历史前缀；未改动选段或未回答的输入');
+    if(end!==answered.end){
+      const ev=(await readSurfaceEvents(agent.session,[end],signal)).get(end);
+      if(ev.type!=='tool/result'&&!(ev.type==='assistant/message'&&agent.session.deriveEventMessage(ev)!==null))
+        throw Error('明确选区须结束于已回答的边界，未替换输入');
+    }
     return this.attempt(agent,'explicit-region',info,signal,()=>super.compactRegion(start,end,agent,signal),span);
   }
-  compactNow(agent,signal,commandId,emergency=false,expectedFallback){
+  compactNow(agent,signal,commandId,emergency=false,expectedFallback,switchOnly=false){
     const session=agent.session,durable=session.requestHeader(),saved=session.requestContext(),
       route=agent.model?.current?.()??durable?.config??agent.options??{};
     const known=this.lastInspection.get(session),matches=routeKey(known)===routeKey(route);
@@ -464,7 +540,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
     if(expectedFallback!==undefined&&summaryFallback!==expectedFallback)throw Error('回退授权在另一客户端已改变；请刷新并重新确认手动压缩');
     const p={usedTokens:before,projectedTokens:before,thresholdRatio,summaryFallback,windowTokens:win,reservedOutputTokens:reserve,
       thresholdTokens:reserve===null?null:pressureThreshold(win,thresholdRatio,reserve),provider:route.provider??null,model:route.model??null,projectionSource:'idle-surface'};
-    return this.attempt(agent,emergency?'emergency':'manual',{public:p,header:hdr},signal,()=>super.compactNow(agent,signal,commandId),null,emergency);
+    return this.attempt(agent,emergency?'emergency':switchOnly?'manual-switch':'manual',{public:p,header:hdr},signal,()=>super.compactNow(agent,signal,commandId),null,emergency);
   }
   async summarize(input,agent,signal){
     signal?.throwIfAborted();
@@ -473,20 +549,21 @@ export default class CtxModEngine extends BasicCompactionEngine {
     // Native manual compaction reserves maintenance and selects its range
     // internally. Its 0-retain keepUnread algorithm is mirrored by answeredSpan
     // solely to recover the provenance/cutoff, never to mutate or reselect.
-    const requested=st?.range??await answeredSpan(s,this.ctx.tokenMeter.measure(s),toolPairingBalancedAfter,true);
+    const requested=st?.range??await answeredSpan(s,this.ctx.tokenMeter.measure(s),toolPairingBalancedAfter,true,signal);
     const range=requested?{...requested,retainedSeqs:[...s.surface.nodes].slice(s.surface.nodes.indexOf(requested.end)+1)}:null;
     if(!range)throw Error('无法确定宿主待替换区间，保留历史');
     const maxSeq=await this.archive(s,signal);
     if(st)st.checkStart();
     const budget=Math.max(128,Math.min(5000,Math.floor(range.tokens*.32)));
-    const args={input,budget,signal,maxSeq,isMidTurn:st?.trigger!=='manual'&&st?.trigger!=='emergency',
-      trigger:st?.trigger??'explicit-region',range,cwd:s.header.cwd};
+    const args={input,budget,signal,maxSeq,isMidTurn:!['manual','manual-switch','emergency'].includes(st?.trigger),
+      agents:st?.trigger==='explicit-region'?undefined:liveChildNotes(this.ctx,s),
+      trigger:st?.trigger==='manual-switch'?'manual':st?.trigger??'explicit-region',range,cwd:s.header.cwd};
     let value;
     try{
       value=await runtime.handoff(s,{...args,emergency:st?.emergency===true});
     }catch(error){
       signal?.throwIfAborted();
-      if(st?.emergency||['model-request','clipped-output'].includes(st?.trigger)||st?.base.summaryFallback!==true||!allowsHostFallback(runtime.getSettings(s).summaryFallback,error,signal))throw error;
+      if(st?.emergency||['model-request','clipped-output','manual-switch'].includes(st?.trigger)||st?.base.summaryFallback!==true||!allowsHostFallback(runtime.getSettings(s).summaryFallback,error,signal))throw error;
       // An opt-in summary is informational only; retain an independently
       // generated minimum index and provenance first, then budget model text.
       const indexed=await runtime.handoff(s,{...args,budget:Math.max(128,Math.floor(budget*.64)),emergency:true,requireStale:true,returnWitness:true});
@@ -497,6 +574,15 @@ export default class CtxModEngine extends BasicCompactionEngine {
       const revoke=new AbortController(),effectiveSignal=signal?AbortSignal.any([signal,revoke.signal]):revoke.signal;
       if(this.activeFallback.has(s))throw Error('同会话已有宿主摘要请求');
       this.activeFallback.set(s,revoke);
+      if(st){
+        st.checkedStreams=new WeakSet();
+        st.authorizeStream=async()=>{
+          effectiveSignal.throwIfAborted();
+          await runtime.validateWitness(s,witness);
+          effectiveSignal.throwIfAborted();
+          if(runtime.getSettings(s).summaryFallback!==true)throw Error('本会话已关闭模型回退，未向宿主摘要模型派发');
+        };
+      }
       let model;try{model=await guardedModelFallback({signal:effectiveSignal,validate:()=>runtime.validateWitness(s,witness),
         enabled:()=>runtime.getSettings(s).summaryFallback===true,invoke:()=>{
           // Persist the attempt only after the pre-dispatch fence permits it.
@@ -513,7 +599,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
           if(runtime.getSettings(s).summaryFallback!==true)throw Error('本会话已关闭模型回退，未开始额外摘要');
           if(st)st.fallback=true;
           return super.summarize(input,agent,effectiveSignal);
-        }});}finally{if(this.activeFallback.get(s)===revoke)this.activeFallback.delete(s);}
+        }});}finally{if(st)delete st.authorizeStream;if(this.activeFallback.get(s)===revoke)this.activeFallback.delete(s);}
       const body=model.summary.filter(b=>b.type==='text').map(b=>b.text).join('\n');
       let kept=body;while(kept.length&&estimateTokens(kept)>room)kept=kept.slice(0,Math.floor(kept.length*.8));
       const extra='\n\n## 模型回退补充摘要（待核实的参考，不能覆盖真人决定）\n'+kept+(kept.length<body.length?'\n（摘要超预算，已裁剪；原历史仍可检索）':'');
@@ -527,7 +613,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
   async command(inv){
     const argv=inv.rawInput.trim().split(/\s+/u).filter(Boolean);
     try{
-      if(['fallback','threshold','emergency','revoke','compact'].includes(argv[0]))await requireHumanCommand(inv);
+      if(['fallback','threshold','emergency','revoke','compact','switch'].includes(argv[0]))await requireHumanCommand(inv);
       if(argv[0]==='fallback'&&(argv.length===2||argv.length===4&&argv[2]==='if'&&['on','off'].includes(argv[3]))&&['on','off'].includes(argv[1])){
         const session=inv.agent.session,before=runtime.getSettings(session).summaryFallback;
         const result=await runtime.setSettings({summaryFallback:argv[1]==='on',...(argv.length===4?{expectedSummaryFallback:argv[3]==='on'}:{})},session);
@@ -546,8 +632,8 @@ export default class CtxModEngine extends BasicCompactionEngine {
       }
       if(argv[0]==='emergency'&&!(argv.length===2&&argv[1]==='confirm'))return {kind:'error',text:'保底换窗可能缺少最新进展，需要重新按历史索引核查。只有确定要执行时输入 /ctx-mod emergency confirm；不会额外调用模型。'};
       const compactCas=argv.length===4&&argv[0]==='compact'&&argv[1]==='if'&&argv[2]==='fallback'&&['on','off'].includes(argv[3]);
-      if((argv.length===1&&argv[0]==='compact')||compactCas||(argv.length===2&&argv[0]==='emergency'&&argv[1]==='confirm')){
-        const emergency=argv[0]==='emergency',r=await this.compactNow(inv.agent,inv.signal,inv.commandId,emergency,compactCas?argv[3]==='on':undefined);
+      if((argv.length===1&&['compact','switch'].includes(argv[0]))||compactCas||(argv.length===2&&argv[0]==='emergency'&&argv[1]==='confirm')){
+        const emergency=argv[0]==='emergency',r=await this.compactNow(inv.agent,inv.signal,inv.commandId,emergency,compactCas?argv[3]==='on':undefined,argv[0]==='switch');
         return {kind:'success',text:r?(emergency?'已完成用户确认的保底换窗，先核对索引。':'已压缩 '+r.shadowedSeqs.length+' 个上下文节点。'):'当前没有可安全压缩的历史。',
           ...(r?{sourceEventSeq:r.summarySeq}:{})};
       }

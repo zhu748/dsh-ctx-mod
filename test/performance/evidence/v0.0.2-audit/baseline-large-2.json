@@ -1,0 +1,154 @@
+{
+  "fixture": "synthetic, no provider or real attachments",
+  "profile": "large-event",
+  "node": "v24.24.0",
+  "sqlite": "3.54.1",
+  "platform": "linux",
+  "arch": "x64",
+  "srcSha256": "c61d598eec8fb61b708ec95e5eda76883d1200a117805746fb746cea55451349",
+  "packageSha256": "e7ed8afdecf2c06dac69c9dfa89d7b20fb44e85af8a86a8fd46d8e82cea57e9d",
+  "version": "0.0.2",
+  "rows": [
+    {
+      "name": "cold",
+      "ms": 978.03,
+      "cpuMs": 873.13,
+      "p99GapMs": 26.94,
+      "maxGapMs": 26.94,
+      "sampledPeakRssMiB": 231.02,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 6,
+      "hostEventsRead": 35,
+      "maxReadBatch": 12
+    },
+    {
+      "name": "hot.sync-8",
+      "ms": 9.06,
+      "cpuMs": 10.22,
+      "p99GapMs": 9.12,
+      "maxGapMs": 9.12,
+      "sampledPeakRssMiB": 126.34,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 8,
+      "hostEventsRead": 8,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "hot.list-pages-16",
+      "ms": 12.59,
+      "cpuMs": 11.28,
+      "p99GapMs": 12.65,
+      "maxGapMs": 12.65,
+      "sampledPeakRssMiB": 126.59,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 4,
+      "hostEventsRead": 4,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "get-first-assistant",
+      "ms": 129.01,
+      "cpuMs": 102.57,
+      "p99GapMs": 129.09,
+      "maxGapMs": 129.09,
+      "sampledPeakRssMiB": 172.73,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 2,
+      "hostEventsRead": 2,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "validate-first-assistant",
+      "ms": 116.09,
+      "cpuMs": 117.17,
+      "p99GapMs": 116.21,
+      "maxGapMs": 116.21,
+      "sampledPeakRssMiB": 173.1,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-old",
+      "ms": 63.68,
+      "cpuMs": 64.04,
+      "p99GapMs": 63.75,
+      "maxGapMs": 63.75,
+      "sampledPeakRssMiB": 185.98,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-miss",
+      "ms": 45.66,
+      "cpuMs": 45.82,
+      "p99GapMs": 45.72,
+      "maxGapMs": 45.72,
+      "sampledPeakRssMiB": 185.98,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "incremental-four",
+      "ms": 52.46,
+      "cpuMs": 23.02,
+      "p99GapMs": 52.53,
+      "maxGapMs": 52.53,
+      "sampledPeakRssMiB": 185.98,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 5,
+      "maxReadBatch": 5
+    },
+    {
+      "name": "ledger-append",
+      "ms": 113.41,
+      "cpuMs": 96.99,
+      "p99GapMs": 113.47,
+      "maxGapMs": 113.47,
+      "sampledPeakRssMiB": 185.98,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "handoff",
+      "ms": 288.54,
+      "cpuMs": 254.17,
+      "p99GapMs": 289.34,
+      "maxGapMs": 289.34,
+      "sampledPeakRssMiB": 186.48,
+      "cumulativePeakRssMiB": 236.98,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    }
+  ],
+  "hostRead": {
+    "type": "published ArraySessionData",
+    "version": "0.4.1-alpha.2",
+    "entrySha256": "3cf44eaa9a04193d33394d7e7536835757c1bd978ac5c7456fd60fa651abd922"
+  },
+  "events": 12,
+  "images": 9,
+  "refsPerImageEvent": 1,
+  "initialRssMiB": 42.23,
+  "largeTextUtf16": 8400000,
+  "databaseMiB": 30.34,
+  "imageTableMiB": {
+    "image_history": 0,
+    "image_history_role": 0,
+    "image_index_cursor": 0,
+    "image_replay": 0
+  },
+  "countPlan": [
+    "SEARCH image_history USING PRIMARY KEY (sid=? AND seq<?)"
+  ],
+  "success": true
+}

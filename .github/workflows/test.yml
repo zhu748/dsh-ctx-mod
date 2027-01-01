@@ -31,16 +31,39 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [24.22.3, 24.24.0, 26.13.1]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Keep all nine OS/Node combinations but provision only one runner per
+      # OS. Previously independent macOS jobs timed out in the runner queue.
+      # Each Node version still gives a separate visible pass/fail step.
+      - name: Setup Node 24.22.3
+        id: node24_22
+        uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
-      # Package has only host peer dependencies. Unit/component tests use built-ins.
-      - run: npm test
+          node-version: 24.22.3
+      - name: Test Node 24.22.3
+        if: ${{ !cancelled() && steps.node24_22.outcome == 'success' }}
+        run: npm test
+      - name: Setup Node 24.24.0
+        id: node24_24
+        if: ${{ !cancelled() && always() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.24.0
+      - name: Test Node 24.24.0
+        if: ${{ !cancelled() && always() && steps.node24_24.outcome == 'success' }}
+        run: npm test
+      - name: Setup Node 26.13.1
+        id: node26_13
+        if: ${{ !cancelled() && always() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - name: Test Node 26.13.1
+        if: ${{ !cancelled() && always() && steps.node26_13.outcome == 'success' }}
+        run: npm test
   acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -69,6 +92,10 @@ jobs:
           git archive 8cdb9d69163a0f4ae7c51ac7594eafcdcca92fe1 | tar -xC "$RUNNER_TEMP/image-old-ctx"
           image_old=$(cd "$RUNNER_TEMP/image-old-ctx" && npm pack --json --pack-destination "$RUNNER_TEMP/image-old-pack" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
           echo "DSH_TEST_IMAGE_OLD_TARBALL=$RUNNER_TEMP/image-old-pack/$image_old" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/review-old-ctx" "$RUNNER_TEMP/review-old-pack"
+          git archive a74d85a61226153a628b8f3dfaf9aa7b381cb37c | tar -xC "$RUNNER_TEMP/review-old-ctx"
+          review_old=$(cd "$RUNNER_TEMP/review-old-ctx" && npm pack --json --pack-destination "$RUNNER_TEMP/review-old-pack" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
+          echo "DSH_TEST_REVIEW_OLD_TARBALL=$RUNNER_TEMP/review-old-pack/$review_old" >> "$GITHUB_ENV"
           for version in 0.2.0 0.3.0; do
             mkdir "$RUNNER_TEMP/ctx-$version" "$RUNNER_TEMP/pack-$version"
             case "$version" in
@@ -103,6 +130,9 @@ jobs:
         run: CASES=parallelLarge DSH_TEST_PREVIOUS_TARBALL="$DSH_TEST_V02_TARBALL" node test/real-dsh/regressions.mjs
       - name: Historical image recall in official DSH session
         run: node test/real-dsh/image-recall.mjs
+      - name: Historical media recovery after earlier 0.0.2 same-version upgrade
+        shell: bash
+        run: DSH_TEST_IMAGE_OLD_TARBALL="$DSH_TEST_REVIEW_OLD_TARBALL" node test/real-dsh/image-recall.mjs
       - run: node test/panel/profile-e2e.cjs
       - name: Native Typert owner-only and archive identity boundaries
         run: node test/panel/remote-host.cjs
@@ -120,6 +150,16 @@ jobs:
           lab=$(sed -n 's/^Discardable evidence: //p' "$RUNNER_TEMP/web.txt" | tail -1)
           test -n "$lab"
           DSH_WEB_EVIDENCE_LAB="$lab" node test/panel/recovery-e2e.cjs
+      - name: Real Web upgrade from earlier v0.0.2 and cold backup rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show a74d85a61226153a628b8f3dfaf9aa7b381cb37c:test/panel/web-e2e.cjs > test/panel/.previous-web-e2e.cjs
+          trap 'rm -f test/panel/.previous-web-e2e.cjs' EXIT
+          DSH_TEST_TARBALL="$DSH_TEST_REVIEW_OLD_TARBALL" node test/panel/.previous-web-e2e.cjs | tee "$RUNNER_TEMP/prior-web.txt"
+          lab=$(sed -n 's/^Discardable evidence: //p' "$RUNNER_TEMP/prior-web.txt" | tail -1)
+          test -n "$lab"
+          DSH_WEB_EVIDENCE_LAB="$lab" DSH_WEB_UPGRADE_TARBALL="$DSH_TEST_TARBALL" node test/panel/recovery-e2e.cjs
       - uses: actions/upload-artifact@v4
         with:
           name: installable-plugin

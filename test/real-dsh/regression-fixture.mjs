@@ -1,6 +1,7 @@
 // Test-only scripted adapter. Actual official DSH host, native/PTC tool dispatch,
 // command control plane and persistence; never contacts a provider.
 import {createRequire} from 'node:module'
+import {execFileSync} from 'node:child_process'
 import {appendFileSync,readFileSync,existsSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
@@ -19,6 +20,7 @@ const req='UTC timestamps are mandatory', next='Continue parser in original orde
 const overflowMarker='CENTER_ONLY_α_EXIT_19: preserve  both  spaces'
 const textOf=m=>m?.content?.filter(b=>b.type==='text').map(b=>b.text).join('\n')||''
 let agent,calls=0,normal=0,idleControls,readSeq,pruneSeq,checkpointEnded=false,overflowStage=0,inCompaction=false,workerThreads=0,fixtureSettled=0
+const childRelease=Promise.withResolvers()
 const workerMarker='WORKER_ORIGINAL_α: preserve  both  spaces'
 const unicodeSample='ALIAS_MARKER|astral=😀|high=\ud800|low=\udc00|nul=\u0000|  spaces  |END'
 const crashLine="export const interruptedWrite = 'PTC_CRASH_ACTUAL_WRITE';"
@@ -51,14 +53,35 @@ const idOf=s=>Number(s.match(/^#(\d+)\b/m)?.[1])
 const cap=id=>id==='tiny'?12000:id==='medium'?40000:id==='small'||id==='wide-but-rejects'?100000:200000
 class Adapter extends LlmAdapter{
   constructor(ctx){super();this.ctx=ctx}
+  imageRequestPricing(){
+    if(!plan.phase.startsWith('orderedImage'))return undefined;
+    return {priceImages:images=>images.map((b,i)=>({visualTokens:b.offloaded||i!==images.length-1?0:14000,text:'[image reference]'}))};
+  }
   async resolveModel(provider,id){return {provider,id,name:id,context:{contextWindow:cap(id)},defaultMaxTokens:id==='medium'&&plan.phase==='dynamicReserve'?25000:id==='tiny'||id==='medium'||id==='wide-but-rejects'?1000:20000}}
   async *stream(options){
+    if(plan.phase==='liveChildCheckpoint'&&options.sessionId&&options.sessionId!==agent.id){
+      const timeout=AbortSignal.timeout(25000);
+      if(!timeout.aborted)await Promise.race([childRelease.promise,new Promise(resolve=>timeout.addEventListener('abort',resolve,{once:true}))]);
+      yield* out('CHILD_PRIVATE_REPLY');return
+    }
     const last=options.messages.findLast(m=>m.role==='tool')
     const checkpoint=options.messages.filter(m=>m.source?.kind==='compact-checkpoint').map(textOf).join('\n')
     const pressure=this.ctx.tokenMeter.measure(agent.session).totalTokens
     ++calls
     trace({kind:'request',purpose:options.purpose||'conversation',calls,pressure,model:options.model,maxTokens:options.maxTokens,checkpoint:checkpoint.slice(0,26000),lastToolLength:textOf(last).length,toolNames:calls===1?options.tools?.map(t=>t.name):undefined})
     if(options.purpose==='compaction'){
+      if(plan.phase==='peerRouteRevoke'){
+        if(options.model==='large'){
+          // An independent owner-policy writer sharing the archive; it
+          // cannot signal this DSH Agent's in-memory AbortController.
+          const runtime=pathToFileURL(join(process.env.DSH_HOME,'profiles/headless/node_modules/dsh-ctx-mod/src/runtime.js')).href;
+          const session=JSON.stringify({id:agent.session.id,header:{createdAt:agent.session.header.createdAt}});
+          const script='const {runtime}=await import(process.argv[1]);runtime.setSettings({summaryFallback:false},JSON.parse(process.argv[2]));runtime.close()';
+          execFileSync(process.execPath,['--input-type=module','-e',script,runtime,session],{timeout:15000});
+          trace({kind:'peer-revoked'});yield* fail('BAD_REQUEST','Former summary model refuses after independent revocation');return
+        }
+        yield* out('SECOND_ROUTE_MUST_NOT_RECEIVE_SUMMARY');return
+      }
       if(plan.phase==='routeRevoke'){
         if(options.model==='large'){
           await command(this.ctx,'/ctx-mod fallback off')
@@ -79,6 +102,28 @@ class Adapter extends LlmAdapter{
     if(idleControls)await idleControls
     ++normal
     if(normal>(plan.phase==='gateBoundary'?32:25))throw Error('Unexpected model loop')
+    if(plan.phase==='orderedImageSeed'){
+      if(normal===1){yield* tool('ctx_ledger_append',book());return}
+      result('image-price-book',last);yield* out('IMAGE_SEED_BOOKED');return
+    }
+    if(plan.phase==='orderedImageNext'){
+      trace({kind:'image-price-request',images:options.messages.flatMap(m=>m.content.filter(b=>b.type==='image')).length,pressure});
+      yield* out('PRICE_OK');return
+    }
+    if(plan.phase==='obsoleteSystemSwitch'){
+      trace({kind:'system-rebuilt',hasOld:options.messages.some(m=>m.role==='system'&&textOf(m).includes('OLD_SYSTEM_NEEDS_REBUILD')),checkpoint:checkpoint.includes(req)});
+      yield* out('SYSTEM_REBUILT');return
+    }
+    if(plan.phase==='liveChildCheckpoint'){
+      if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
+      if(normal===2){yield* tool('ctx_ledger_append',book());return}
+      if(normal===3){
+        await command(this.ctx,'/ctx-mod threshold 8%');
+        yield* tool('subagent',{name:'reviewer',description:'Check fixture',prompt:'Wait for the local fixture'});return
+      }
+      trace({kind:'live-child-checkpoint',child:checkpoint.includes('reviewer · running'),parentReq:checkpoint.includes(req),leakedTask:checkpoint.includes('CHILD_PRIVATE_REPLY'),result:textOf(last).slice(0,250)});
+      childRelease.resolve();yield* out('LIVE_CHILD_DONE');return
+    }
     if(plan.phase==='regionProbe'){
       const retained=options.messages.filter(m=>m.source?.kind!=='compact-checkpoint')
       trace({kind:'range-retained-visible',person:retained.some(m=>m.role==='user'&&textOf(m).includes('Track the separate task')),answer:retained.some(m=>m.role==='assistant'&&textOf(m).includes('RETAINED_ANSWER'))})
@@ -87,6 +132,20 @@ class Adapter extends LlmAdapter{
     if(plan.phase==='regionNewBook'){
       if(normal===1){yield* tool('ctx_ledger_append',book({task_id:'retained-task',title:'RETAINED_TASK_TITLE',text:'RETAINED_LEDGER_TEXT_V4',next_step:'RETAINED_NEXT_STEP_V4'}));return}
       result('region-new-book',last);yield* out('RETAINED_ANSWER');return
+    }
+    if(plan.phase==='coreParitySeed'){
+      const path='parity-old.ts',match='PARITY_OLD_LINE',anchored=book({anchors:[{path,match}]});
+      if(normal===1){yield* tool('read',{file_path:path});return}
+      if(normal===2){yield* tool('ctx_ledger_append',anchored);return}
+      if(normal===3){result('parity-first-anchor',last);yield* tool('apply_patch',{input:'*** Begin Patch\r\n  *** Delete File: '+path+'\u0085\r\n*** Add File: parity-new.ts\r\n+NEW_FILE\r\n*** End Patch'});return}
+      if(normal===4){result('parity-patch',last);yield* tool('ctx_ledger_append',anchored);return}
+      if(normal===5){result('parity-stale-anchor',last);yield* tool('ctx_history',{action:'search',tool:'apply_patch',query:'parity-new.ts'});return}
+      result('parity-result-id',last);yield* out('Should I deploy? Never mind, this is not a request to deploy.');return
+    }
+    if(plan.phase==='coreParityAnswer'){
+      if(normal===1){yield* tool('ctx_ledger_read',{view:'decisions'});return}
+      if(normal===2){result('parity-decisions',last);yield* tool('ctx_ledger_append',book({status:'done',evidence:[plan.proof]}));return}
+      result('parity-premature-done',last);yield* out('CORE_PARITY_DONE');return
     }
     if(plan.phase==='sourceSeed'){
       if(normal===1){yield* ptc('for(const file_path of ["empty-source.js","missing-source.js","long-source.js"]) await tools.read({file_path});');return}
@@ -117,7 +176,7 @@ class Adapter extends LlmAdapter{
       result('gate-accepted',last);trace({kind:'gate-resume',req:checkpoint.includes(req),next:checkpoint.includes(next)})
       yield* out('GATE_CONTINUED');return
     }
-    if(plan.phase==='bookSeed'){
+    if(['bookSeed','obsoleteSystemSeed'].includes(plan.phase)){
       if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
       if(normal===2){yield* tool('ctx_ledger_append',book());return}
       result('book-result',last);yield* out('BOOKED');return
@@ -354,6 +413,31 @@ class Adapter extends LlmAdapter{
 }
 export function apply(ctx){
   ctx.llm.registerAdapter(['ctx-regression'],new Adapter(ctx))
+  if(plan.phase.startsWith('orderedImage')){
+    let first=true;
+    ctx.on('agent/pre-step',async(_event,next)=>{
+      const decision=await next();
+      if(!first||decision.kind!=='enter')return decision;
+      first=false;
+      const attachment=await ctx.get('attachments').saveImage({name:'real-pressure-fixture.png',mediaType:'image/png',
+        data:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoMF4EAAKMAVbSH4I3AAAAAElFTkSuQmCC','base64')});
+      return {...decision,messages:decision.messages.map(m=>m.source.kind==='user'?{...m,content:[...m.content,{type:'image',attachment}]}:m)};
+    });
+  }
+  if(plan.phase==='obsoleteSystemSeed')ctx.get('systemPrompt').section({name:'fixture-obsolete',order:499,interpolate:false,
+    text:'OLD_SYSTEM_NEEDS_REBUILD '+('Past test instruction that was provided by an earlier session-only setup. '.repeat(2400))});
+  if(plan.phase==='withdrawAdmission')ctx.on('agent/pre-step',async(_payload,next)=>({...await next(),kind:'enter',messages:[]}));
+  if(plan.phase==='regionBounds'){
+    let checked=false;
+    ctx.on('agent/pre-step',async({agent,signal},next)=>{
+      if(!checked){
+        checked=true;
+        try{await ctx.get('compaction').compactRegion(plan.start,plan.end,agent,signal);trace({kind:'middle-range',accepted:true})}
+        catch(e){trace({kind:'middle-range',accepted:false,reason:String(e.message)})}
+      }
+      return next();
+    });
+  }
   if(plan.phase==='regionProbe'){
     let done=false
     ctx.on('agent/pre-step',async({agent,signal},next)=>{
@@ -365,6 +449,7 @@ export function apply(ctx){
       return next()
     })
   }
+  if(plan.phase==='lateSwitchControls')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:30000}))
   if(plan.phase==='priorExplicitCap')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:28000}))
   if(plan.phase==='lateCap'){
     // Real DSH late per-request override, after pre-step projection but before
@@ -410,6 +495,9 @@ export function apply(ctx){
     hook.enable();ctx.effect(()=>()=>hook.disable(),'observe test handoff worker')
   }
   ctx.on('agent/created',async({agent:a})=>{
+    if(plan.phase==='liveChildCheckpoint'&&a.session.header.origin==='subagent'){
+      trace({kind:'child-started',id:a.id,parent:a.session.header.parentSession});return
+    }
     agent=a
     // Align the agent-created INITIALIZATION maintenance, not the subsequent
     // idle callback: waiting after that callback would let headless's queued
@@ -424,7 +512,7 @@ export function apply(ctx){
       trace({kind:'parallel-barrier'})
     }
     const control=async()=>{for(const line of plan.commands||[])await command(ctx,line)}
-    if((plan.commands||[]).some(x=>x==='/compact'||x==='/ctx-mod compact'||x==='/ctx-mod emergency confirm')){
+    if((plan.commands||[]).some(x=>x==='/compact'||x==='/ctx-mod switch'||x==='/ctx-mod compact'||x==='/ctx-mod emergency confirm')){
       idleControls=agent.whenIdle().then(control);void idleControls.catch(()=>{});return
     }
     await control()

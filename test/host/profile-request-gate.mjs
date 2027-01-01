@@ -20,10 +20,18 @@ const now=Date.now(),session={seq:count,readEvents:async(a,b)=>{
   return Array.from({length:b-a},(_,i)=>({seq:a+i,time:now-1,type:(a+i)%8?'tool/result':'assistant/message',data:{text:'fixture command result '+(a+i)}}));
 }};
 const engine={ledgerWrites:new WeakMap([[session,5]]),lastModelRequest:new WeakMap(),queue:new WeakSet(),
-  status:async()=>({thresholdTokens:180000,usedTokens:940})};
+  status:async()=>({thresholdTokens:180000,usedTokens:940}),inspect:async()=>({public:{thresholdTokens:180000,usedTokens:940}})};
+let counterBuildMs=null;
+if(Engine.prototype.counters){
+  const {windowCounterState:fold}=await import(pathToFileURL(resolve(target,'src/host/policy.js')));
+  let state=fold.init();const t=performance.now();
+  for(let seq=0;seq<count;seq++)state=fold.apply(state,{seq,time:now-1,type:seq%8?'tool/result':'assistant/message'});
+  counterBuildMs=+(performance.now()-t).toFixed(2);
+  engine.windowCounter=Promise.resolve({stateOf:()=>state});engine.counters=Engine.prototype.counters;
+}
 global.gc?.();
 const initial=process.memoryUsage().heapUsed,t=performance.now();
 const result=await Engine.prototype.contextTool.call(engine,{session},{action:'new'},new AbortController().signal);
 sample();assert.ok(engine.queue.has(session)&&result.includes('已申请换窗'));
 console.log(JSON.stringify({kind:'synthetic model-request gate; actual engine method, lazy generated event pages',node:process.version,
-  count,reads,wallMs:Math.round(performance.now()-t),observedHeapGrowthMiB:+((peak-initial)/2**20).toFixed(1)}));
+  count,reads,counterBuildMs,wallMs:Math.round(performance.now()-t),observedHeapGrowthMiB:+((peak-initial)/2**20).toFixed(1)}));

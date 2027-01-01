@@ -2,6 +2,7 @@
 // attachment service. No filesystem paths, provider uploads, data URLs or
 // serialized image bytes enter the tool's JSON result.
 import {isDeepStrictEqual} from 'node:util';
+import {serviceIdentity,ownerFence,interruptible} from './attachment-access.js';
 
 const text=(description,required=false)=>({type:'string',description,...(required?{required:true}:{})});
 const integer=(description,required=false)=>({type:'integer',description,...(required?{required:true}:{})});
@@ -40,21 +41,18 @@ export const imageOutput={
   }
 };
 
-// Cordis returns a new traceable facade for each service lookup. The
-// documented symbols.original unwraps identity (see Host AgentRegistry's
-// factory binding); invoke methods via the context-bound facade, never raw.
-const originalKey=Symbol.for('cordis.original');
-const serviceIdentity=service=>service?.[originalKey]??service;
 const routeOf=route=>route?.provider&&route?.model?{provider:route.provider,model:route.model}:null;
 const positive=(n,min=1)=>Number.isSafeInteger(n)&&n>=min;
 // Bound across concurrent sessions as well as per-agent tool scheduling.
 // Slots cover only still-running attachment I/O, even after cancellation.
 const MAX_ACTIVE_IMAGE_READS=4;
 let activeImageReads=0;
+const MAX_ROUTE_LOOKUPS=16;
+let activeRouteLookups=0;
 
 function checkReadBudget(ref,attachments){
   const limits=attachments.imageLimits;
-  if(!limits||!['maxImageBytes','maxMessageImageBytes','maxImageDimension','maxImagePixels'].every(k=>positive(limits[k]))||
+  if(!limits||!['maxImageBytes','maxImagesPerMessage','maxMessageImageBytes','maxImageDimension','maxImagePixels'].every(k=>positive(limits[k]))||
      !Array.isArray(limits.mediaTypes))throw Error('ctx_image: current Host image limits are unavailable.');
   if(!positive(ref.bytes)||ref.bytes>Math.min(limits.maxImageBytes,limits.maxMessageImageBytes))
     throw Error('ctx_image: original image exceeds the current Host image byte limit.');
@@ -95,20 +93,13 @@ export function createImageTool(ctx,runtime,prepare){
     async execute(args,exec){
       validateInput(args);
       const {agent,signal}=exec;
-      const session=agent?.session,id=session?.id,birth=session?.header?.createdAt;
-      if(!session||typeof id!=='string'||!Number.isSafeInteger(birth))throw Error('ctx_image requires a live owning session.');
-      const owners=ctx.get('agents'),ownerRegistry=serviceIdentity(owners);
-      const fence=()=>{
-        signal?.throwIfAborted();
-        const liveOwners=ctx.get('agents');
-        if(!liveOwners||serviceIdentity(liveOwners)!==ownerRegistry||agent.id!==id||liveOwners.get(agent.id)!==agent||agent.session!==session||session.id!==id||session.header?.createdAt!==birth)
-          throw Error('ctx_image owning session changed or closed; retry in the original active session.');
-      };
-      fence();
+      const session=agent?.session,fence=ownerFence(ctx,agent,signal,'ctx_image');
+      const wait=fn=>interruptible(fn,signal);
+      const hostSignal=()=>signal?AbortSignal.any([signal,AbortSignal.timeout(120_000)]):AbortSignal.timeout(120_000);
       if(args.action==='list'){
         if(typeof prepare!=='function')throw Error('ctx_image requires a durable host history barrier.');
-        const opts=await prepare(agent,signal);fence();
-        const result=await runtime.images(session,{action:'list',role:args.role,beforeId:args.beforeId,beforeIndex:args.beforeIndex,limit:args.limit},opts);
+        const opts=await wait(()=>prepare(agent,signal));fence();
+        const result=await wait(()=>runtime.images(session,{action:'list',role:args.role,beforeId:args.beforeId,beforeIndex:args.beforeIndex,limit:args.limit},opts));
         fence();return {action:'list',...result};
       }
 
@@ -125,7 +116,13 @@ export function createImageTool(ctx,runtime,prepare){
       const capability=async()=>{
         routeFence();
         if(typeof llm?.resolveModelInfo!=='function')throw Error('ctx_image: current model route could not be resolved.');
-        const info=await llm.resolveModelInfo(route.provider,route.model,signal);
+        const scoped=hostSignal();
+        const info=await interruptible(async()=>{
+          if(activeRouteLookups>=MAX_ROUTE_LOOKUPS)throw Error('ctx_image: model capability checks are busy; retry later.');
+          activeRouteLookups++;
+          try{return await llm.resolveModelInfo(route.provider,route.model,scoped)}
+          finally{activeRouteLookups--}
+        },scoped);
         routeFence();
         if(!Array.isArray(info?.inputModalities)||!info.inputModalities.includes('image'))
           throw Error('ctx_image: current model '+route.model+' does not declare image input; list metadata or switch to an image-capable model.');
@@ -133,8 +130,8 @@ export function createImageTool(ctx,runtime,prepare){
       // No original binary reads occur on a route whose capability is unknown.
       await capability();
       if(typeof prepare!=='function')throw Error('ctx_image requires a durable host history barrier.');
-      const opts=await prepare(agent,signal);routeFence();
-      const found=await runtime.images(session,{action:'get',id:args.id,index:args.index},opts);
+      const opts=await wait(()=>prepare(agent,signal));routeFence();
+      const found=await wait(()=>runtime.images(session,{action:'get',id:args.id,index:args.index},opts));
       routeFence();
       if(found?.id!==args.id||found?.index!==args.index||!found.witness||!found.ref)
         throw Error('ctx_image: original image could not be verified.');
@@ -143,11 +140,11 @@ export function createImageTool(ctx,runtime,prepare){
       // the actual saved normalized bytes against this reference.
       const ref=structuredClone(found.ref);
       checkReadBudget(ref,attachments);
-      const verifyBytes=async()=>{
+      const verifyBytes=async(scoped)=>{
         if(activeImageReads>=MAX_ACTIVE_IMAGE_READS)throw Error('ctx_image: historical image readers are busy; retry after a current read completes.');
         activeImageReads++;
         try{
-          const stored=await attachments.readImage(structuredClone(ref),signal);
+          const stored=await attachments.readImage(structuredClone(ref),scoped);
           routeFence();
           if(!(stored?.data instanceof Uint8Array)||stored.data.byteLength!==ref.bytes||!isDeepStrictEqual(stored.ref,ref))
             throw Error('attachment verification mismatch');
@@ -158,11 +155,12 @@ export function createImageTool(ctx,runtime,prepare){
           throw Error('ctx_image: cannot verify original image #'+args.id+' image '+args.index+detail);
         }finally{activeImageReads--}
       };
-      await verifyBytes();
+      const scoped=hostSignal();
+      await interruptible(()=>verifyBytes(scoped),scoped);
       // Route capabilities can be replaced at runtime, and the owning
       // archive or Session can be retired while Host I/O is in flight.
       await capability();
-      if(await runtime.validateImageWitness(session,found.witness,{signal})!==true)throw Error('ctx_image: original image witness was not confirmed.');
+      if(await wait(()=>runtime.validateImageWitness(session,found.witness,{signal}))!==true)throw Error('ctx_image: original image witness was not confirmed.');
       routeFence();checkReadBudget(ref,attachments);
       return {action:'read',id:found.id,index:found.index,image:{type:'image',attachment:ref}};
     }

@@ -74,8 +74,63 @@ async function sdkRun(profile,between){
  } finally {rl.close();child.kill('SIGTERM')}
 }
 ;(async()=>{
+ const {verifyInstalledPayload}=await import('../real-dsh/installed-payload.mjs')
  install('headless')
+ const headlessPayloadFiles=verifyInstalledPayload(tgz,path.join(home,'profiles','headless','node_modules','dsh-ctx-mod'))
  setPatch('headless',basePatch);assert.equal(headless('/ctx-mod json').result.kind,'success')
+ // Test what a person actually types, not a fixture calling a service at
+ // agent/created. Bare Headless treats even slash-prefixed text as a model
+ // prompt. Only the explicit one-shot overlay sends a native human command.
+ const controlOverlay=path.join(home,'profiles','headless','node_modules','dsh-ctx-mod','src','panel','headless-control.patch.yml')
+ const cliEnv={E2E_PLAN:'{"phase":"smoke"}'}
+ const logRoot=path.join(lab,'control-sessions')
+ const logPatch='- id: session-persistence-jsonl\n  config:\n    root: '+JSON.stringify(logRoot)+'\n    compression: none\n'
+ setPatch('headless',basePatch+logPatch)
+ const ordinary=exec(process.execPath,[bin,'--profile','headless','--json','/ctx-mod fallback on'],{env:cliEnv})
+ const lines=ordinary.stdout.trim().split('\n').map(s=>JSON.parse(s))
+ const sid=lines.find(e=>e.type==='session')?.sessionId
+ assert.ok(sid);assert.equal(lines.at(-1).reason.kind,'completed')
+ const countStreams=()=>fs.readFileSync(trace,'utf8').trim().split('\n').map(s=>JSON.parse(s)).filter(e=>e.kind==='stream').length
+ const eventFile=id=>path.join(logRoot,fs.readdirSync(logRoot,{recursive:true}).find(n=>n.endsWith(path.join(id,'session.v4.jsonl'))))
+ const modelEvents=()=>fs.readFileSync(eventFile(sid),'utf8').trim().split('\n').map(JSON.parse).filter(e=>['request/header','model/selection','turn/start'].includes(e.type))
+ const priorModelEvents=modelEvents();assert.ok(priorModelEvents.some(e=>e.type==='request/header'))
+ // The CLI would normally adopt a new default route on resume; status must
+ // retain the actual durable route, without adding model/selection or turns.
+ setPatch('headless',basePatch.replace('model: large','model: small')+logPatch)
+ const streams=countStreams(),snapshot=fs.readFileSync(path.join(home,'profiles','headless','cordis.patch.yml'),'utf8')
+ const control=(line,{id=sid,cwd=work,expect=true}={})=>{
+   const result=cp.spawnSync(process.execPath,[bin,'--profile','headless','--patch',controlOverlay,...(id?['--session-id',id]:[]),line],
+     {env:{...env,...cliEnv},cwd,encoding:'utf8',timeout:40000,maxBuffer:1024*1024})
+   if(result.error)throw result.error
+   assert.equal(result.status,expect?0:1,line+'\n'+result.stderr+'\n'+result.stdout)
+   return expect?result.stdout:result.stderr
+ }
+ const initialStatus=JSON.parse(control('/ctx-mod json'))
+ assert.equal(initialStatus.summaryFallback,false);assert.equal(initialStatus.model,'large')
+ assert.match(control('/ctx-mod threshold 73%'),/73%/);assert.match(control('/ctx-mod fallback on'),/开启/)
+ assert.equal(JSON.parse(control('/ctx-mod json')).thresholdRatio,.73)
+ assert.match(control('/ctx-mod compact',{expect:false}),/回退/)
+ assert.match(control('/ctx-mod fallback off'),/关闭/)
+ assert.equal(JSON.parse(control('/ctx-mod json')).summaryFallback,false)
+ assert.match(control('/ctx-mod logs'),/记录|manual/)
+ assert.match(control('normal model prompt',{expect:false}),/not a model prompt/)
+ assert.match(control('/ctx-mod json',{id:'',expect:false}),/--session-id is required/)
+ assert.match(control('/ctx-mod json',{id:'no-such-control-session',expect:false}),/not found|does not exist/)
+ assert.match(control('/ctx-mod json',{cwd:lab,expect:false}),/original working directory/)
+ assert.deepEqual(modelEvents(),priorModelEvents,'controls do not change Session model selection or start a new turn')
+ // Park authentic, unconsumed user input in an isolated Session and exit
+ // after the real host flush, before the ordinary runner submits anything.
+ const parkedFile=path.join(lab,'parked-session-id'),parkedPatch=path.join(lab,'test-parked.yml')
+ const helper=pathToFileURL(path.join(repo,'test/panel/park-input-fixture.mjs')).href
+ fs.writeFileSync(parkedPatch,'- insert:\n    - id: test-park-input\n      name: '+JSON.stringify(helper)+'\n')
+ const park=cp.spawnSync(process.execPath,[bin,'--profile','headless','--patch',parkedPatch,'prepare synthetic pending input'],
+   {env:{...env,...cliEnv,CTX_TEST_PARKED_SESSION:parkedFile},cwd:work,encoding:'utf8',timeout:40000})
+ assert.equal(park.status,73,park.stderr);const parked=fs.readFileSync(parkedFile,'utf8')
+ const parkedBytes=fs.readFileSync(eventFile(parked))
+ assert.match(control('/ctx-mod json',{id:parked,expect:false}),/pending or interrupted work/)
+ assert.ok(parkedBytes.equals(fs.readFileSync(eventFile(parked))),'a refused control leaves the authentic pending Session log byte-identical')
+ assert.equal(countStreams(),streams,'controls and rejections must not request a model')
+ assert.equal(fs.readFileSync(path.join(home,'profiles','headless','cordis.patch.yml'),'utf8'),snapshot)
  setPatch('headless',basePatch+'- id: dsh-ctx-mod\n  disabled: true\n')
  const stock=headless('/compact');assert.equal(stock.result.kind,'success','stock manual compact restored on component disable')
  setPatch('headless',basePatch);assert.equal(headless('/ctx-mod json').result.kind,'success')
@@ -96,6 +151,7 @@ async function sdkRun(profile,between){
  // SDK-preset has no picker. Select an explicit CTX default for *new* Sessions
  // and verify the derived tree actually retains a user's disabled tool row.
  install('sdk-preset')
+ const sdkPayloadFiles=verifyInstalledPayload(tgz,path.join(home,'profiles','sdk-preset','node_modules','dsh-ctx-mod'))
  const presetDir=path.dirname(createRequire(bin).resolve('@deepseek-ai/dsh-sdk-preset/package.json'))
  const original=fs.readFileSync(path.join(presetDir,'presets','ptc.patch.yml'),'utf8')
  const sourceOverride=original.slice(original.indexOf('- insert:\n')+'- insert:\n'.length).replace(/^    /gm,'')
@@ -125,6 +181,6 @@ async function sdkRun(profile,between){
  assert.match(doc.yaml,/id: tool-web\s+name: [^\n]*dsh-tool-web[^\n]*\n\s+disabled: true/)
  const status=commands().at(-1);assert.equal(status.line,'/ctx-mod json')
  assert.equal(JSON.parse(status.result.text).model,'large')
- console.log(JSON.stringify({host:host('headless','--version').stdout.trim(),headlessComponentDisableRestoresStock:true,reEnableCtx:true,removeRestoresStock:true,customStockPolicyPreserved:true,dynamicallyDisabledPresetPreservesFlatEngine:true,
-  sdkPresetExplicitSelection:true,customPresetBashRemainsDisabled:true,customPresetHmrDisablesWebForNewSession:true,lab},null,2))
+ console.log(JSON.stringify({headlessPayloadFiles,sdkPayloadFiles,host:host('headless','--version').stdout.trim(),headlessComponentDisableRestoresStock:true,reEnableCtx:true,removeRestoresStock:true,customStockPolicyPreserved:true,dynamicallyDisabledPresetPreservesFlatEngine:true,
+  publicHeadlessControlOverlay:true,ordinarySlashTextIsOnlyPrompt:true,controlNoModelCalls:true,controlRequiresExistingIdAndCwd:true,pendingInputRefusedWithoutModifyingLog:true,storedModelUnchangedUnderDifferentProfileDefault:true,sdkPresetExplicitSelection:true,customPresetBashRemainsDisabled:true,customPresetHmrDisablesWebForNewSession:true,lab},null,2))
 })().catch(e=>{console.error(e);process.exit(1)})

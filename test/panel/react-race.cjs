@@ -29,14 +29,14 @@ async function main(){
  const byId={s1:{displayTitle:'A',retainedBy:{mainView:1}},s2:{displayTitle:'B',retainedBy:{mainView:0}}}
  const sessionList={ids:['s1','s2'],byId}
  let ratio=.8,saver,records=[],logs=[],malformed=false,denied=false,archiveFault=false,olderFault=false,hasMore=false,allowed=true, fallback={s1:false,s2:false}
- let oldRows=[],integrity=null,holdSnapshot,releaseSnapshot
+ let oldRows=[],integrity=null,holdSnapshot,releaseSnapshot,extraStatus={}
  const auditPage=(rows,hasMore=false)=>({rows,hasMore,nextBeforeId:hasMore?rows.at(-1)?.auditId:null,integrityNotice:integrity})
  const props={view:'page',t:k=>dict[k],modelSource:id=>source,useSessions:select=>select(sessionList),useSessionAccess:()=>allowed,
   read:async(id)=>{
     records.push('read:'+id+':'+ratio+':'+sel.next.model)
     if(denied)throw Object.assign(Error('Owner access denied'),{code:'ctxModPanel/owner-only'})
     if(archiveFault)throw Object.assign(Error('Changed archive'),{code:archiveFault===true?'ctxModPanel/archive-changed':archiveFault})
-    const captured=JSON.stringify({version:1,thresholdRatio:ratio,model:sel.next.model,provider:'test',summaryFallback:fallback[id],
+    const captured=JSON.stringify({version:1,thresholdRatio:ratio,model:sel.next.model,provider:'test',...extraStatus,summaryFallback:fallback[id],
       windowTokens:sel.next.model==='large'?200000:100000,thresholdTokens:Math.floor((sel.next.model==='large'?200000:100000)*ratio),
       usedTokens:0,measurement:'host-estimate',projectionSource:'current-surface',auditPage:auditPage(malformed?[null]:logs,hasMore)})
     if(holdSnapshot)await new Promise(ok=>{releaseSnapshot=ok})
@@ -89,6 +89,15 @@ async function main(){
  // Invalid schema must not crash or keep dangerous stale controls enabled.
  malformed=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
  assert.ok(input().props.disabled);assert.match(JSON.stringify(r.toJSON()),/Missing or unsupported host status/)
+ // Starting a retry after a failed read is not a fresh, successful read.
+ // Stale rows may be inspected with a warning, not exported as current.
+ assert.ok(button('Download displayed audit events').props.disabled)
+ holdSnapshot=true;malformed=false
+ await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ assert.ok(button('Download displayed audit events').props.disabled)
+ assert.match(JSON.stringify(r.toJSON()),/Missing or unsupported host status/)
+ await act(async()=>{holdSnapshot=false;releaseSnapshot();await tick()})
+ assert.equal(button('Download displayed audit events').props.disabled,false)
  // Authoritative owner rejection wipes previously cached owner-only data,
  // even if an integrator's generic useSessionAccess hook stays permissive.
  malformed=false;denied=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
@@ -144,7 +153,39 @@ async function main(){
    assert.equal(r.root.findAllByType('input').length,0)
    assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/);assert.match(JSON.stringify(r.toJSON()),/cached settings and logs were cleared/)
  }
+ // Optional public counters are absent on compatible older hosts. When
+ // present use the host's lower-bound/unknown semantics, not invented zeroes.
+ olderFault=archiveFault=false;extraStatus={window:3,settledRequestsSinceSwitch:7,switchesLastHour:4,switchesLastHourLowerBound:true,activeTasks:null}
+ await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ const countField=key=>r.root.findAllByType('dt').find(x=>x.props.children===key).parent.findByType('dd').props.children
+ assert.equal(countField('Current window'),'3');assert.equal(countField('Window switches in the last hour'),'At least 4')
+ assert.equal(countField('Active tasks'),'Not reported')
+ extraStatus={window:'three'};await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ assert.ok(input().props.disabled);assert.match(JSON.stringify(r.toJSON()),/Missing or unsupported/)
+ extraStatus={}
+ // A peer's model switch is a fresh observation, not permission to
+ // silently discard or rebase a local unsaved ratio. If the global value
+ // changed too, keep the draft, reveal the conflict, and require refresh.
+ olderFault=archiveFault=false;await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ await act(async()=>{input().props.onChange({target:{value:'70'}});await tick()})
+ await act(async()=>{sel={next:{provider:'test',model:'large'}};for(const f of listeners)f();await tick();await tick()})
+ assert.equal(input().props.value,'70');assert.equal(button('Save ratio').props.disabled,false)
+ await act(async()=>{ratio=.67;switchModel();await tick();await tick()})
+ assert.equal(input().props.value,'70');assert.equal(button('Save ratio').props.disabled,true)
+ assert.match(JSON.stringify(r.toJSON()),/Another client changed the ratio while you were editing/)
+ await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ assert.equal(input().props.value,'67');assert.equal(button('Save ratio').props.disabled,true)
+ // Explicitly picked s2 disappears while its compaction confirmation is open.
+ // Never point those controls at the surviving s1 without another choice.
+ await act(async()=>{button('Compact now').props.onClick();await tick()})
+ sessionList.ids=['s1'];await act(async()=>{r.update(h(component,{...props}));await tick()})
+ assert.equal(r.root.findAllByType('input').length,0);assert.equal(button('Confirm'),undefined)
+ assert.match(JSON.stringify(r.toJSON()),/selected Session is no longer available/)
+ sessionList.ids=['s1','s2'];await act(async()=>{r.update(h(component,{...props}));await tick()})
+ assert.equal(r.root.findAllByType('input').length,0,'a reappearing or reused id still needs an explicit selection')
+ await act(async()=>{r.root.findByType('select').props.onChange({target:{value:'s1'}});await tick()})
+ assert.equal(input().props.value,'67')
  await act(async()=>r.unmount())
- console.log(JSON.stringify({modelSwitchDuringWrite:true,postMutationRatio:0.63,highPrecisionCliRatio:ratio,immediateFailureLog:true,sessionFallback:true,highPrecisionCliRatioNotDirty:true,malformedSchemaRejected:true,authoritativeDenialClearsCache:true,archiveIdentityDriftClearsBothReads:true,deletionAndReusedIdClearCachedData:true,lateSnapshotCannotReviveCache:true,olderPageDownloadMatchesVerifiedView:true,records},null,2))
+ console.log(JSON.stringify({modelSwitchPreservesUnsavedDraft:true,changedRatioDoesNotSilentlyRebaseDraft:true,removedExplicitSessionNeverRetargetsControls:true,modelSwitchDuringWrite:true,postMutationRatio:0.63,highPrecisionCliRatio:.63123456789,immediateFailureLog:true,sessionFallback:true,highPrecisionCliRatioNotDirty:true,malformedSchemaRejected:true,authoritativeDenialClearsCache:true,archiveIdentityDriftClearsBothReads:true,deletionAndReusedIdClearCachedData:true,lateSnapshotCannotReviveCache:true,olderPageDownloadMatchesVerifiedView:true,records},null,2))
 }
 main().catch(e=>{console.error(e);process.exit(1)})

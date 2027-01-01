@@ -1,0 +1,183 @@
+{
+  "fixture": "synthetic, no provider or real attachments",
+  "profile": "sparse-million",
+  "node": "v24.24.0",
+  "sqlite": "3.54.1",
+  "platform": "linux",
+  "arch": "x64",
+  "srcSha256": "4265623d96823bd83815feebd387eb22bdcef54ae37391484a161157bec57690",
+  "packageSha256": "ab3070bec07636268fbd36a131242ad16fedbd43edf6459591c44938a36964b6",
+  "version": "0.0.2",
+  "rows": [
+    {
+      "name": "cold",
+      "ms": 174732.81,
+      "cpuMs": 81595.76,
+      "p99GapMs": 60.41,
+      "maxGapMs": 387.65,
+      "sampledPeakRssMiB": 364.86,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 7813,
+      "hostEventsRead": 1000000,
+      "maxReadBatch": 128
+    },
+    {
+      "name": "hot.sync-8",
+      "ms": 97.84,
+      "cpuMs": 56.58,
+      "p99GapMs": 97.91,
+      "maxGapMs": 97.91,
+      "sampledPeakRssMiB": 248.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 8,
+      "hostEventsRead": 8,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "hot.list-pages-16",
+      "ms": 232.7,
+      "cpuMs": 182.08,
+      "p99GapMs": 232.8,
+      "maxGapMs": 232.8,
+      "sampledPeakRssMiB": 248.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 16,
+      "hostEventsRead": 16,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "get-first-assistant",
+      "ms": 11.19,
+      "cpuMs": 5.43,
+      "p99GapMs": 11.37,
+      "maxGapMs": 11.37,
+      "sampledPeakRssMiB": 248.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 2,
+      "hostEventsRead": 2,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "validate-first-assistant",
+      "ms": 15.45,
+      "cpuMs": 14.88,
+      "p99GapMs": 15.59,
+      "maxGapMs": 15.59,
+      "sampledPeakRssMiB": 248.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-old",
+      "ms": 287.45,
+      "cpuMs": 262.12,
+      "p99GapMs": 37.99,
+      "maxGapMs": 37.99,
+      "sampledPeakRssMiB": 250.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "search-miss",
+      "ms": 283.96,
+      "cpuMs": 249.38,
+      "p99GapMs": 42.14,
+      "maxGapMs": 42.14,
+      "sampledPeakRssMiB": 251.87,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "incremental-four",
+      "ms": 23.19,
+      "cpuMs": 55.4,
+      "p99GapMs": 23.25,
+      "maxGapMs": 23.25,
+      "sampledPeakRssMiB": 263.11,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 1,
+      "hostEventsRead": 5,
+      "maxReadBatch": 5
+    },
+    {
+      "name": "ledger-append",
+      "ms": 438.31,
+      "cpuMs": 653.4,
+      "p99GapMs": 438.4,
+      "maxGapMs": 438.4,
+      "sampledPeakRssMiB": 263.11,
+      "cumulativePeakRssMiB": 364.86,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "handoff",
+      "ms": 2022.6,
+      "cpuMs": 2223.4,
+      "p99GapMs": 35.59,
+      "maxGapMs": 40.76,
+      "sampledPeakRssMiB": 366.13,
+      "cumulativePeakRssMiB": 366.13,
+      "hostReads": 1,
+      "hostEventsRead": 1,
+      "maxReadBatch": 1
+    },
+    {
+      "name": "v3-backfill-cancel-after-1024",
+      "ms": 281.85,
+      "cpuMs": 181.56,
+      "p99GapMs": 44.65,
+      "maxGapMs": 44.65,
+      "sampledPeakRssMiB": 357.21,
+      "cumulativePeakRssMiB": 366.13,
+      "hostReads": 9,
+      "hostEventsRead": 1152,
+      "maxReadBatch": 128
+    },
+    {
+      "name": "v3-backfill-resume",
+      "ms": 122355.87,
+      "cpuMs": 70880.99,
+      "p99GapMs": 68.04,
+      "maxGapMs": 297.1,
+      "sampledPeakRssMiB": 357.21,
+      "cumulativePeakRssMiB": 366.13,
+      "hostReads": 7813,
+      "hostEventsRead": 1000004,
+      "maxReadBatch": 128
+    }
+  ],
+  "hostRead": {
+    "type": "published ArraySessionData",
+    "version": "0.4.1-alpha.2",
+    "entrySha256": "3cf44eaa9a04193d33394d7e7536835757c1bd978ac5c7456fd60fa651abd922"
+  },
+  "events": 1000000,
+  "images": 46875,
+  "refsPerImageEvent": 1,
+  "initialRssMiB": 302.54,
+  "largeTextUtf16": 0,
+  "databaseMiB": 98.09,
+  "imageTableMiB": {
+    "image_forward_cursor": 0,
+    "image_forward_sources": 0,
+    "image_forwarded": 0,
+    "image_history": 5.75,
+    "image_history_role": 1.42,
+    "image_index_cursor": 0,
+    "image_replay": 0
+  },
+  "countPlan": [
+    "SEARCH image_history USING PRIMARY KEY (sid=? AND seq<?)"
+  ],
+  "cancelSettlementMs": 27.62,
+  "backfillCommittedAtCancel": 640,
+  "success": true
+}

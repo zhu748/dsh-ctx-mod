@@ -1,5 +1,5 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
-import { repliesAnswered } from './history.js';
+import { repliesAnswered, spokenText } from './history.js';
 import { MOD_NOTE_HEADS } from './types.js';
 import { createHash } from 'node:crypto';
 export const MAX_DECISION_CHARS = 300;
@@ -176,7 +176,18 @@ const clipAnswered = (text)=>{
 const isQuestion = (sentence)=>/^(?:should|would|can|could|may|do|does|did|is|are|was|were|will|how|why|what|which)\b/i.test(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
 export const ownProse=proseOf;
 export const userSentences=sentencesOf;
-const questionContext = reply => !!reply && /[?？]|(?:请(?:确认|选择|批准)|(?:能否|是否|要不要|可不可以)|\b(?:choose|approve|confirm|which option)\b)/i.test(maskQuoted(proseOf(reply.text)));
+// Only a current, genuine question or request for input can give a short
+// "yes/no" decision authority. A question in an earlier sentence may have
+// been answered or withdrawn by the assistant itself. Never infer the
+// context from a head/tail preview; the store may verify the full original.
+export const hasReplyPrompt=text=>{
+  const end=sentencesOf(spokenText({text})).at(-1);
+  if(!end)return false;
+  const own=maskQuoted(end).trim();
+  return /[?？]$/u.test(own)||/^(?:(?:please|kindly)\s+)?(?:choose|approve|confirm|select|pick)\b/i.test(own)||
+    /^(?:请(?:你)?(?:确认|选择|批准)|(?:能否|是否|要不要|可不可以))/.test(own);
+};
+const questionContext=reply=>!!reply&&(reply.dialogueTruncated?reply.dialoguePrompt===true:hasReplyPrompt(reply.text));
 const decisionOf = (sentence, reply)=>{
     const text=sentence.trim().replace(LIST_PREFIX,'');
     const own=maskQuoted(text).trim().replace(/^\*{1,2}|^_{1,2}/,'').replace(/(?:\*{1,2}|_{1,2})(?=\s|$)/g,''), bare=own.replace(/[。．.!！?？,，、；;：:\s]/g,'');
@@ -184,7 +195,7 @@ const decisionOf = (sentence, reply)=>{
     // Reporting somebody else's request is evidence about them, not a user mandate.
     if(/^(?:据[\s\S]{0,25}说|(?:我复制的|以下是|下面是|这是)?(?:文档原文|日志内容|报错原文|问题原文|quoted text|copied text|log output)(?:[：:]|\s)|(?:他|她|文档|日志|助手|模型|系统|客户|对方|README)[\s\S]{0,14}(?:说|写|要求|提示|提到|建议)|(?:the\s+)?(?:document|readme|log|assistant|model|code|message|customer)\b.{0,30}\b(?:says?|suggests?|requires?|reports?|mentions?))/iu.test(own)) return undefined;
     const constrained=CONSTRAINT_MARKERS.some(m=>m.test(own));
-    const answered=REPLY_MARKERS.some(m=>m.test(own))&&text.length<=REPLY_MAX_CHARS;
+    const answered=!/[?？]$/u.test(own)&&REPLY_MARKERS.some(m=>m.test(own))&&text.length<=REPLY_MAX_CHARS;
     if(answered && questionContext(reply))return {text,answered:reply};
     if(!constrained || bare.length<2 || BARE_ANSWER.test(own) || NEGATIVE_REPLY.test(own))return undefined;
     return {text};

@@ -1,6 +1,6 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
 import { estimateTokens, isRelay } from './types.js';
-import { isOwnRow } from './history.js';
+import { isOwnRow, spokenText } from './history.js';
 const REPLY_TOKENS = 700;
 const SAID_TOKENS = 500;
 const MIN_TOKENS = 200;
@@ -79,7 +79,7 @@ const itemOf = (row, input)=>{
     }
     const isReply = row.role === 'assistant' && row.door === undefined;
     const who = isReply ? '助手' : row.isPerson === true ? '用户' : isRelay(row) ? '转交' : null;
-    const text = row.text.trim();
+    const text = isReply ? spokenText(row) : row.text.trim();
     if (who === null || text === '') return null;
     const elsewhere = input.shownElsewhere.get(row.seq);
     if (elsewhere !== undefined) return item(false, said(who, row.seq, `（原文见${elsewhere}）`));

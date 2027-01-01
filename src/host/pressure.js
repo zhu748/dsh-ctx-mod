@@ -21,27 +21,46 @@ const sysBlock=content=>({role:'system',content:content.map(text=>({type:'text',
 
 // Count pending model messages with the same host density and adapter-owned
 // image/file projections as the token meter. No external file content read.
-export function measureMessages(ctx,route,messages=[]) {
-  const meter=ctx.tokenMeter;
+function priceAdmissions(ctx,route,messages=[],session) {
+  const meter=ctx.tokenMeter,pending=[];
   let total=0;
   for(const message of messages){
     total+=meter.estimateMessage(message);
-    const pricing=route?.provider&&route?.model?ctx.llm.imageRequestPricing?.(route.provider,route.model):undefined;
-    const images=(message.content??[]).filter(b=>b.type==='image');
-    if(pricing&&images.length){
-      const priced=pricing.priceImages(images);
-      if(priced.length!==images.length)throw Error('宿主 image 配价数量不符');
-      for(let ix=0;ix<images.length;ix++){
-        const block=images[ix],p=priced[ix];
-        total+=p.visualTokens+meter.estimateMessage(modelBlock(p.text))-meter.estimateMessage({...message,content:[block]});
-      }
-    }
-    for(const block of message.content??[])if(block.type==='file'){
+    for(const block of message.content??[]){
+      if(block.type==='image')pending.push(block);
+      if(block.type!=='file')continue;
       const text=ctx.llm.fileRequestText?.(block.attachment);
       if(typeof text==='string')total+=meter.estimateMessage(modelBlock(text))-meter.estimateMessage({...message,content:[block]});
     }
   }
-  return Math.max(0,total);
+  const pricing=pending.length&&route?.provider&&route?.model?ctx.llm.imageRequestPricing?.(route.provider,route.model):undefined;
+  if(!pricing)return {admissionTokens:total,imageRepriceTokens:0};
+  // DSH asks for all occurrences in request order. A legal route can price
+  // an earlier occurrence differently once a later image is admitted.
+  // deriveMessages is the host's cached projected surface (incl. offload
+  // marks), never bytes. Text-only admissions do not inspect that surface.
+  const previous=[];
+  for(const m of session?.deriveMessages?.()??[])for(const b of m.content)if(b.type==='image')previous.push(b);
+  const prices=images=>{
+    const result=pricing.priceImages(images);
+    if(result.length!==images.length)throw Error('宿主 image 配价数量不符');
+    return result;
+  };
+  const overhead=meter.estimateMessage({role:'user',content:[]});
+  const cost=p=>p.visualTokens+meter.estimateMessage(modelBlock(p.text))-overhead;
+  const combined=prices([...previous,...pending]);
+  let delta=0;
+  if(previous.length){
+    const old=prices(previous);
+    for(let i=0;i<old.length;i++)delta+=cost(combined[i])-cost(old[i]);
+  }
+  for(let i=0;i<pending.length;i++){
+    total+=cost(combined[previous.length+i])-meter.estimateMessage({role:'user',content:[pending[i]]})+overhead;
+  }
+  return {admissionTokens:total,imageRepriceTokens:delta};
+}
+export function measureMessages(ctx,route,messages=[]) {
+  return priceAdmissions(ctx,route,messages).admissionTokens;
 }
 
 // The public host waterfall exposes the actual prompt contribution
@@ -49,10 +68,10 @@ export function measureMessages(ctx,route,messages=[]) {
 // sections are folded from the host's system nodes. Charge the conservative
 // appended delta (including replacement notices); compaction may rebuild the
 // system head later, so this remains explicitly a prospective estimate.
-export async function systemDelta(meter,session,planned) {
+export async function systemDelta(meter,session,planned,signal) {
   if(!planned?.sections)return 0;
   const seqs=(session.surface.systemNodes??[]).map(x=>x.seq);
-  const events=await readSurfaceEvents(session,seqs), states=new Map();
+  const events=await readSurfaceEvents(session,seqs,signal), states=new Map();
   let complete=false;
   for(const seq of seqs){
     const m=events.get(seq)?.data?.message,src=m?.source;
@@ -84,13 +103,22 @@ export async function systemDelta(meter,session,planned) {
   return inputs.length?meter.estimateMessage(sysBlock(inputs)):0;
 }
 
-export async function nextPressure(ctx,agent,header,admission,planned) {
+export async function nextPressure(ctx,agent,header,admission,planned,signal,rebuild=false) {
   const projectedHeader=planned?.tools?routeTools(header,planned.tools):header;
   const measure=ctx.tokenMeter.measure(agent.session,projectedHeader);
-  const admissionTokens=measureMessages(ctx,projectedHeader?.config,admission??[]);
-  const systemDeltaTokens=await systemDelta(ctx.tokenMeter,agent.session,planned);
-  return {header:projectedHeader,measure,admissionTokens,systemDeltaTokens,
-    projectedTokens:measure.totalTokens+admissionTokens+systemDeltaTokens,
+  const {admissionTokens,imageRepriceTokens}=priceAdmissions(ctx,projectedHeader?.config,admission??[],agent.session);
+  let systemDeltaTokens;
+  if(rebuild&&planned?.sections){
+    // After a logged summary, DSH replaces (not appends to) its system head
+    // and empties the other system nodes. Old instructions which no longer
+    // exist in this composition must not block a now-fitting model switch.
+    const old=new Set(agent.session.surface.systemNodes.map(n=>n.seq));
+    const prior=measure.nodes.reduce((n,row)=>n+(old.has(row.seq)?row.tokens:0),0);
+    const text=planned.sections.filter(s=>!s.retire&&s.text.trim()).map(s=>s.text);
+    systemDeltaTokens=(text.length?ctx.tokenMeter.estimateMessage(sysBlock(text)):0)-prior;
+  }else systemDeltaTokens=await systemDelta(ctx.tokenMeter,agent.session,planned,signal);
+  return {header:projectedHeader,measure,admissionTokens,imageRepriceTokens,systemDeltaTokens,
+    projectedTokens:Math.max(0,measure.totalTokens+admissionTokens+imageRepriceTokens+systemDeltaTokens),
     projectionSource:planned?'next-step-captured':'last-envelope-plus-admission'};
 }
 

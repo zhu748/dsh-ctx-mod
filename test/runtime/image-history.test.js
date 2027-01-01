@@ -49,11 +49,11 @@ test('original user/assistant/native/PTC occurrences survive reopen, ordered sta
   s.user([text('{"type":"image","attachmentId":"not-authorized"}')])
   await r.sync(s);r.close()
   const page=await list(r,s,{limit:2}),p2=await list(r,s,{...page.next,limit:2}),p3=await list(r,s,{...p2.next,limit:3})
-  assert.equal(page.total,6)
+  assert.equal(page.total,5)
   assert.deepEqual([...coordinates(page),...coordinates(p2),...coordinates(p3)],[
-    [root,1,'tool'],[nested,1,'tool'],[native,1,'tool'],[a,1,'assistant'],[u,3,'user'],[u,1,'user']
+    [nested,1,'tool'],[native,1,'tool'],[a,1,'assistant'],[u,3,'user'],[u,1,'user']
   ])
-  assert.equal(p3.next,undefined);assert.equal(p3.total,6)
+  assert.equal(p3.next,undefined);assert.equal(p3.total,5);assert.deepEqual((await get(r,s,root)).ref,ref('D'),'v4 forwarding address stays readable')
   assert.deepEqual(coordinates(await list(r,s,{role:'user'})),[[u,3,'user'],[u,1,'user']])
   assert.deepEqual((await get(r,s,u,3)).ref,ref('B'))
   await assert.rejects(get(r,s,u,2),/不存在/)
@@ -87,7 +87,7 @@ test('derived replacements, checkpoint/deferred output, orphan results and recal
   const next=s.result('next-root',[image('D'),image('A')])
   const orphan=s.result('missing',[image('H')])
   const page=await list(r,s)
-  assert.deepEqual(coordinates(page),[[root,3,'tool'],[root,2,'tool'],[inner,2,'tool'],[inner,1,'tool'],[old,1,'tool'],[original,1,'user']])
+  assert.deepEqual(coordinates(page),[[root,3,'tool'],[inner,2,'tool'],[inner,1,'tool'],[old,1,'tool'],[original,1,'user']])
   for(const id of [cp,derived,recall,recovered,next,orphan])await assert.rejects(get(r,s,id),/不存在/)
   assert.equal((await get(r,s,root,2)).ref.attachmentId,ref('F').attachmentId)
 })
@@ -172,7 +172,7 @@ test('deletion cleans images/replay/cursor even if deletion was executed by a pr
     old.prepare('INSERT INTO tombstone VALUES (?,?)').run(s.id,Date.now())
     old.prepare('DELETE FROM sessions WHERE id=?').run(s.id)
     old.exec('COMMIT')
-    for(const table of ['image_history','image_index_cursor','image_replay'])assert.equal(old.prepare('SELECT count(*) n FROM '+table+' WHERE sid=?').get(s.id).n,0)
+    for(const table of ['image_history','image_index_cursor','image_replay','image_forward_cursor','image_forward_sources','image_forwarded'])assert.equal(old.prepare('SELECT count(*) n FROM '+table+' WHERE sid=?').get(s.id).n,0)
   }finally{old.close()}
   await assert.rejects(list(r,s),{code:'CTX_SESSION_DELETED'})
   assert.equal((await list(r,other)).total,1)
@@ -211,4 +211,31 @@ test('source reread is cancelable and cannot mint an image witness after a late 
   const pending=assert.rejects(get(r,s,0,1,{signal:ctl.signal}),{name:'AbortError'})
   await entered;ctl.abort();await pending;release();s.readEvents=read
   assert.deepEqual((await get(r,s,0)).ref,ref('A'))
+})
+test('v4 index upgrade: a truncated Host display label survives, old PTC tuples still resolve, distinct root images stay visible',async t=>{
+  const {r,file}=setup(t),s=Session()
+  const label='A'.repeat(254)+'\ud83d',pin=image('A');pin.attachment.name=label
+  const u=s.user([pin])
+  s.call('run_code','root')
+  const nested=s.ptc('root','sub','screenshot',[image('D')]),root=s.result('root',[image('D'),{type:'image',attachment:{...ref('D'),coordinateSpace:{width:77,height:88}}}])
+  await r.sync(s);r.close()
+  const db=new DatabaseSync(file)
+  try{
+    db.exec('DROP TRIGGER image_forward_cleanup_s; DROP TRIGGER image_forward_cleanup_t; DROP TABLE image_forwarded; DROP TABLE image_forward_sources; DROP TABLE image_forward_cursor')
+    db.prepare('DELETE FROM image_history WHERE sid=? AND seq=?').run(s.id,u)
+  }finally{db.close()}
+  assert.deepEqual(coordinates(await list(r,s)),[[root,2,'tool'],[nested,1,'tool'],[u,1,'user']])
+  assert.equal((await get(r,s,u)).ref.name,label)
+  assert.deepEqual((await get(r,s,root,1)).ref,ref('D'))
+})
+test('file_handle resolves exact original human typed files only, counts files not other blocks, never reads bytes',async t=>{
+  const {r}=setup(t),s=Session(),b={type:'file',attachment:{name:'two.csv',attachmentId:'opaque-file-token',bytes:0}}
+  const u=s.user([text('file data is not authority'),{type:'file',attachment:{data:'inline marker'}},image('A'),b]),a=s.assistant([b]),relay=s.user([b],'agent')
+  const calls=[],present=ref=>{calls.push(ref);return 'HOST HANDLE'}
+  assert.match(await r.fileHandle(s,u,2,present),/existence and contents not checked\.\nHOST HANDLE/)
+  assert.deepEqual(calls,[b.attachment])
+  for(const [id,index] of [[u,1],[u,3],[a,1],[relay,1],[u,-1]])await assert.rejects(r.fileHandle(s,id,index,present))
+  assert.equal(calls.length,1)
+  const heavy=s.user([text('X'.repeat(1_200_000)),b])
+  assert.match(await r.fileHandle(s,heavy,1,present),/HOST HANDLE/)
 })

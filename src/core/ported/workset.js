@@ -325,12 +325,12 @@ export const activitiesOf = (tool, input, meta, result)=>{
     ];
 };
 export const activityOf = (tool, input, meta)=>activitiesOf(tool, input, meta)[0] ?? null;
-export const filesOf = (activities, window)=>{
+export const filesOf = (activities, window, fileKey=pathKey)=>{
     const rows = new Map();
     for (const activity of activities){
         if (activity.isError || activity.op === 'search') continue;
         if (window !== undefined && activity.window !== window) continue;
-        const key = pathKey(activity.path);
+        const key = fileKey(activity.path);
         let row = rows.get(key);
         if (row === undefined) {
             row = {
@@ -452,14 +452,14 @@ const goodTask = (task)=>{
     };
 };
 const goodActivities = (activities)=>Array.isArray(activities) ? activities : [];
-const hintEdits = (activities, window)=>{
+export const hintEdits = (activities, window, fileKey=pathKey)=>{
     const sorted = activities.filter((activity)=>!activity.isError && activity.op === 'edit' && (window === undefined || activity.window === window)).sort((a, b)=>b.seq - a.seq);
     const picked = [];
     const seen = new Set();
     for (const activity of sorted){
         const hint = activity.hint;
         if (hint === undefined || hint === '') continue;
-        const key = pathKey(activity.path);
+        const key = fileKey(activity.path);
         if (seen.has(key)) continue;
         seen.add(key);
         picked.push({

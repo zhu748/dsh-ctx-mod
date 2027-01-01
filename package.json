@@ -9,7 +9,8 @@
     ".": "./src/index.js",
     "./client": "./src/panel/client.js",
     "./package.json": "./package.json",
-    "./engine": "./src/host/index.js"
+    "./engine": "./src/host/index.js",
+    "./headless-control": "./src/panel/headless-control.js"
   },
   "files": [
     "src",
@@ -47,7 +48,7 @@
     "@deepseek-ai/dsh-typert-protocol": "0.4.1-alpha.2"
   },
   "scripts": {
-    "test": "node --test test/core/*.test.js test/runtime/*.test.js test/host/*.test.js test/panel/*.test.js"
+    "test": "node --test test/core/*.test.js test/runtime/*.test.js test/host/*.test.js test/panel/*.test.js test/performance/*.test.js"
   },
   "repository": {
     "type": "git",

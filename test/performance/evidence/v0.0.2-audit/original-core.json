@@ -1,0 +1,45 @@
+{
+  "node": "v24.24.0",
+  "scope": "pure renderDecisions only; 1024 deterministic source rows, 2500-character budget, 3 trials; no host or provider",
+  "results": [
+    {
+      "name": "original",
+      "moduleSha256": "31188146135659feb054ccf6cbbd92dc83d691d333dd4397f41b9fd78e4de62f",
+      "ms": [
+        2444.25,
+        2356.5,
+        3345.54
+      ],
+      "firstRetained": 984,
+      "lastRetained": 1024,
+      "numRetained": 41,
+      "chars": 2476
+    },
+    {
+      "name": "published",
+      "moduleSha256": "f1f23eef2f933a46f8b02084a56c30b0bbd2bddc1fbb94984830fba318988d44",
+      "ms": [
+        2.56,
+        1.77,
+        2.81
+      ],
+      "firstRetained": 985,
+      "lastRetained": 1024,
+      "numRetained": 40,
+      "chars": 2446
+    },
+    {
+      "name": "candidate",
+      "moduleSha256": "a67644792034c29645f60abf47f19e57009c2c2c483b1be53b500ebccceba671",
+      "ms": [
+        2.84,
+        1.92,
+        4.85
+      ],
+      "firstRetained": 985,
+      "lastRetained": 1024,
+      "numRetained": 40,
+      "chars": 2446
+    }
+  ]
+}

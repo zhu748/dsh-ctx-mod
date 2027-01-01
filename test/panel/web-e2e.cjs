@@ -34,6 +34,8 @@ let host,browser,page
 ;(async()=>{
   const tgz=process.env.DSH_TEST_TARBALL || path.join(lab,JSON.parse(exec('npm',['pack','--json','--pack-destination',lab],checkout))[0].filename)
   exec(process.execPath,[bin,'plugin','--profile','web','add',path.resolve(tgz)])
+  const {verifyInstalledPayload}=await import('../real-dsh/installed-payload.mjs')
+  const verifiedPackageFiles=verifyInstalledPayload(tgz,path.join(profile,'node_modules','dsh-ctx-mod'))
   const installed=JSON.parse(fs.readFileSync(path.join(profile,'package.json')))
   assert.ok(installed.dsh.profile.bundles.includes('dsh-ctx-mod'))
   fs.writeFileSync(path.join(profile,'cordis.patch.yml'),`- id: agent-default-model
@@ -92,6 +94,11 @@ let host,browser,page
   await panel.getByText('ctx-e2e / large',{exact:true}).waitFor()
   const expectText=str=>panel.getByText(str,{exact:true}).first().waitFor()
   await expectText('200,000 tokens');await expectText('160,000 tokens');await expectText('80%')
+  const counter=k=>panel.locator('dt').filter({hasText:new RegExp('^'+k+'$')}).locator('..').locator('dd').innerText()
+  assert.equal(await counter('Current window'),'1')
+  assert.equal(await counter('Settled model requests since last switch'),'0')
+  assert.equal(await counter('Window switches in the last hour'),'0')
+  assert.equal(await counter('Active tasks'),'0')
   const ratio=panel.getByRole('spinbutton',{name:'Automatic trigger (%)'}),save=button('Save ratio')
   await ratio.fill('3');assert.ok(await save.isDisabled(),'invalid ratio must disable Save')
   await ratio.fill('63');await save.click();await expectText('126,000 tokens');await expectText('63%')
@@ -200,10 +207,22 @@ let host,browser,page
     }
     await option.click()
   }
+  await ratio.fill('69')
   await pickModel('small')
   await expectText('ctx-e2e / small');await expectText('100,000 tokens');await expectText('64,000 tokens')
+  assert.equal(await ratio.inputValue(),'69','native peer model change preserves an unsaved draft')
+  await pb('Plugins').click();await pb('dsh-ctx-mod').click()
+  await peerPanel.getByText('64%',{exact:true}).waitFor()
+  await peerPanel.getByRole('spinbutton',{name:'Automatic trigger (%)'}).fill('65')
+  await pb('Save ratio').click();await peerPanel.getByText('65%',{exact:true}).waitFor()
+  await peer.getByRole('treeitem',{name:/Panel integration fixture/}).click()
   await pickModel('large')
-  await expectText('ctx-e2e / large');await expectText('200,000 tokens');await expectText('128,000 tokens')
+  await expectText('ctx-e2e / large');await expectText('200,000 tokens');await expectText('130,000 tokens')
+  await panel.getByText(/Another client changed the ratio while you were editing/).waitFor()
+  assert.equal(await ratio.inputValue(),'69');assert.ok(await save.isDisabled())
+  await button('Refresh from host').click();await panel.getByText(/Another client changed/).waitFor({state:'hidden'})
+  assert.equal(await ratio.inputValue(),'65')
+  await ratio.fill('64');await save.click();await expectText('128,000 tokens')
   await peer.close()
   await button('Refresh from host').click();await expectText('64%')
   const survivor=await panel.locator('select').inputValue()
@@ -262,10 +281,10 @@ let host,browser,page
     await zh.getByText('确认立即压缩此会话？',{exact:true}).waitFor()
     await zh.getByRole('button',{name:'取消'}).click()
   }finally{await chinese.close()}
-  const result={host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
+  const result={verifiedPackageFiles,host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
     platform:process.platform,arch:process.arch,browser:browser.version(),
     mode:'real DSH Web + Chromium, in-process scripted model; no external provider',
-    chineseNativeLabelsAndConfirm:true,invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
+    chineseNativeLabelsAndConfirm:true,nativeWindowCooldownAndActiveTaskCounters:true,invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,modelSwitchPreservesDraftAndConcurrentConflict:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
     manual:{phase:'no-change',before:0,after:0,reason:saved[0].reason}}
   fs.writeFileSync(path.join(lab,'web-evidence.json'),JSON.stringify(result,null,2)+'\n')
   console.log(JSON.stringify(result,null,2),'\nDiscardable evidence:',lab)

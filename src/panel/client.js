@@ -39,10 +39,13 @@ window.__ModuleLoader__.load({
       sessionReplaced:'This Session no longer matches the archived Session. Its cached settings and logs were cleared.',
       oldSuccess:'This earlier result cannot be verified against the current archive.',
       archiveChanged:'The archive file identity changed. Cached state was cleared. Stop DSH, check which archive should be used, then restart the host.',
+      draftConflict:'Another client changed the ratio while you were editing. Refresh from host to discard your draft and start from the applied value.',
+      lostSelection:'The selected Session is no longer available. Select another Session to continue.',
       staleRoute:'The model or settings changed. Refreshing the effective value…',
       auditLatest:'Latest events', auditOlder:'Older events', auditPrevious:'Newer page', auditPage:'Audit page', auditLoading:'Reading audit page…', auditReadFailed:'Unable to read audit page.',
       fallbackYes:'Confirm', exportYes:'Download', auditExport:'Download displayed audit events', auditExportConfirm:'Download only the event metadata shown on this page? Errors can contain local paths or sensitive text. Review before sharing. No conversation history or account keys are intentionally included.', auditExported:'Audit page download requested.', auditExportFailed:'Could not download this page.', auditNoOlder:'No older events on this page.',
       auditAttempt:'Attempt', auditModel:'Model / policy at execution', auditStrategy:'Strategy', auditReduction:'Estimated reduction',
+      window:'Current window',settledRequestsSinceSwitch:'Settled model requests since last switch',switchesLastHour:'Window switches in the last hour',hourlySwitchLimit:'Hourly model-requested switch limit',requestCooldown:'Normal model-request cooldown (requests)',activeTasks:'Active tasks',atLeast:'At least',
       measurement:'Host measurement', source:'Projection basis', systemDelta:'System prompt delta', hostEstimate:'Host estimate, not provider billing',
       'projection.current-surface':'Current retained context only (not future queued input)', 'projection.idle-surface':'Idle retained context', 'projection.next-step-captured':'Captured upcoming request', 'projection.last-envelope-plus-admission':'Last known request envelope plus admitted input',
       'phase.host-start':'Host transaction started','phase.skipped':'Skipped','phase.archive-conflict':'Archive conflict','phase.archive-unavailable':'Archive unavailable','phase.unverified-success':'Unverified success',
@@ -77,10 +80,13 @@ window.__ModuleLoader__.load({
       sessionReplaced:'此会话与归档会话的身份不符；已清除缓存的设置和日志。',
       oldSuccess:'此条旧成功记录无法由当前档案核实。',
       archiveChanged:'档案文件身份发生变化，已清除缓存。请停止 DSH，确认应使用的档案，再重启宿主。',
+      draftConflict:'编辑期间，另一客户端改过比例。请刷新宿主数据，放弃草稿并以当前生效值重新设置。',
+      lostSelection:'所选会话已不可用；请选择其他会话后再操作。',
       staleRoute:'模型或设置变更，正在重新确认生效值…',
       auditLatest:'最新记录', auditOlder:'更早的记录', auditPrevious:'上一页（较新）', auditPage:'审计页', auditLoading:'正在读取审计记录…', auditReadFailed:'无法读取审计页。',
       fallbackYes:'确认开启', exportYes:'确认下载', auditExport:'下载当前页审计记录', auditExportConfirm:'仅下载本页显示的事件元数据？报错可能含本机路径或敏感文本，分享前请检查。不会有意包含对话原文或账户密钥。', auditExported:'已请求下载当前审计页。', auditExportFailed:'无法下载当前页。', auditNoOlder:'没有更早的记录。',
       auditAttempt:'压缩编号', auditModel:'执行时模型和策略', auditStrategy:'压缩方法', auditReduction:'估算节省',
+      window:'当前窗口',settledRequestsSinceSwitch:'上次换窗后已结算的模型请求',switchesLastHour:'近一小时换窗次数',hourlySwitchLimit:'模型申请换窗的每小时上限',requestCooldown:'模型主动换窗的通常请求间隔',activeTasks:'活跃任务',atLeast:'至少',
       measurement:'测量方式', source:'预计依据', systemDelta:'系统提示增量', hostEstimate:'宿主估算，不是供应商账单',
       'projection.current-surface':'当前保留上下文（不含未来排队输入）', 'projection.idle-surface':'空闲时保留上下文', 'projection.next-step-captured':'已捕获的下一次请求', 'projection.last-envelope-plus-admission':'上次已知请求结构加本次接纳输入',
       'phase.host-start':'宿主事务开始','phase.skipped':'跳过','phase.archive-conflict':'档案冲突','phase.archive-unavailable':'档案不可用','phase.unverified-success':'成功记录未获核实',
@@ -127,6 +133,8 @@ window.__ModuleLoader__.load({
           v.thresholdRatio<0.05||v.thresholdRatio>0.95||typeof v.summaryFallback!=='boolean'||
           !maybeString(v.provider)||!maybeString(v.model)||!maybeString(v.reason)||!maybeString(v.projectionSource)||!maybeString(v.measurement)||
           !maybeCount(v.windowTokens)||!maybeCount(v.thresholdTokens)||!maybeCount(v.reservedOutputTokens)||
+          !['window','settledRequestsSinceSwitch','switchesLastHour','hourlySwitchLimit','requestCooldown','activeTasks'].every(k=>maybeCount(v[k]))||
+          (v.switchesLastHourLowerBound!=null&&typeof v.switchesLastHourLowerBound!=='boolean')||
           !count(v.usedTokens)||!maybeCount(v.projectedTokens)||!maybeCount(v.admissionTokens)||!maybeCount(v.systemDeltaTokens))throw Error()
         validatePage(v.auditPage)
       } catch { throw new Error(invalid) }
@@ -194,6 +202,10 @@ window.__ModuleLoader__.load({
       const writable = useSessionAccess(id, 'commands/execute')
       const canReadOlder = useSessionAccess(id, 'ctxModPanel/readLogs')
       const [data, setData] = useState(null), [sample, setSample] = useState(null), [value, setValue] = useState('')
+      // Keep the actual compared ratio with an unsaved edit. A peer's model
+      // change triggers a status read but is not consent to discard or rebase
+      // this browser's draft against a newly changed global setting.
+      const draft=useRef(null)
       const [reading, setReading] = useState(false), [readError, setReadError] = useState('')
       const [opError, setOpError] = useState(''), [notice, setNotice] = useState('')
       const [confirm, setConfirm] = useState(null)
@@ -220,7 +232,8 @@ window.__ModuleLoader__.load({
       const query=useRef({generation:0,controller:null}), accessVersion=useRef(0), alive=useRef(false), permitted=useRef(allowed)
       permitted.current=allowed
       const current=useRef({modelKey,epoch});current.current={modelKey,epoch}
-      const edited=!!data&&(percent(value)===null||percent(value)!==draftPercent(data.thresholdRatio))
+      const edited=!!draft.current
+      const conflict=edited&&data&&data.thresholdRatio!==draft.current.base
       const polling=useRef(false);polling.current=!reading&&!writeBusy&&!edited&&!confirm&&!paging
       // Refresh only a visible, idle card; do not overwrite someone's draft.
       // A manual/status refresh is still available, and writes compare the host
@@ -228,7 +241,7 @@ window.__ModuleLoader__.load({
       useEffect(()=>{
         if(!allowed||typeof setInterval!=='function')return
         const timer=setInterval(()=>{
-          if(polling.current && (typeof document==='undefined'||document.visibilityState==='visible'))void refresh()
+          if(polling.current && (typeof document==='undefined'||document.visibilityState==='visible'))void refresh(true)
         },15000)
         return()=>clearInterval(timer)
       },[id,allowed])
@@ -236,20 +249,20 @@ window.__ModuleLoader__.load({
       function forgetRestricted(e){
         // The main snapshot and the older-page RPC are independent. Either
         // denial invalidates *both* generations, including late write notices.
-        ++accessVersion.current;cancelRead();latestPage()
+        ++accessVersion.current;cancelRead();latestPage();draft.current=null
         setReading(false);setData(null);setSample(null);setValue('');setNotice('');setOpError('')
         setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):e?.code==='ctxModPanel/not-ctx'?t('notCtx'):
           e?.code==='ctxModPanel/session-deleted'?t('sessionDeleted'):e?.code==='ctxModPanel/session-replaced'?t('sessionReplaced'):
           ['ctxModPanel/inactive','ctxModPanel/closed'].includes(e?.code)?t('inactive'):String(e?.message||e))
       }
       useEffect(()=>{alive.current=true;return()=>{alive.current=false;cancelRead();cancelPage()}},[])
-      async function refresh() {
+      async function refresh(keepDraft=false) {
         if(!permitted.current||!alive.current)return
         cancelRead()
         const token=query.current.generation, controller=new AbortController()
         query.current.controller=controller
         const stamp={...current.current}
-        setReading(true);setReadError('');setConfirm(null)
+        setReading(true);setConfirm(null)
         try {
           const next=status(await read(id,controller.signal),t('missing'))
           if(query.current.generation!==token||!permitted.current||!alive.current)return
@@ -258,7 +271,10 @@ window.__ModuleLoader__.load({
           // A later clean read of page 1 does not reverify an old page. Drop
           // that cached page on recovery; an explicit re-open reads it anew.
           setOlder(view=>!view?null:warning?{...view,page:{...view.page,integrityNotice:warning}}:view.page.integrityNotice?null:view)
-          setData(next);setSample({...stamp,at:typeof next.measuredAt==='number'&&Number.isFinite(next.measuredAt)?next.measuredAt:new Date().toISOString()});setValue(String(draftPercent(next.thresholdRatio)))
+          setReadError('');setData(next);setSample({...stamp,at:typeof next.measuredAt==='number'&&Number.isFinite(next.measuredAt)?next.measuredAt:new Date().toISOString()})
+          if(!keepDraft||draft.current?.epoch!==stamp.epoch){
+            draft.current=null;setValue(String(draftPercent(next.thresholdRatio)))
+          }
         } catch(e) {
           if(query.current.generation===token&&alive.current&&permitted.current){
             // Owner gate can still reject even when a cached/general resource
@@ -272,8 +288,8 @@ window.__ModuleLoader__.load({
       }
       useEffect(()=>{
         let active=true
-        if(allowed)Promise.resolve().then(()=>{if(active)void refresh()})
-        else {++accessVersion.current;setData(null);setSample(null);setValue('');setReadError('');setOpError('');setNotice('');setConfirm(null);setReading(false)}
+        if(allowed)Promise.resolve().then(()=>{if(active)void refresh(!writeBusy)})
+        else {draft.current=null;++accessVersion.current;setData(null);setSample(null);setValue('');setReadError('');setOpError('');setNotice('');setConfirm(null);setReading(false)}
         return()=>{active=false;cancelRead()}
       },[id,allowed,modelKey,epoch])
       useEffect(()=>{if(!allowed||!canReadOlder)latestPage();return cancelPage},[id,allowed,canReadOlder])
@@ -299,6 +315,8 @@ window.__ModuleLoader__.load({
       if (!allowed) return h('p', {role:'status'}, t('forbidden'))
       const n = percent(value)
       const shown = number => Number.isFinite(number) ? num(number) + ' ' + t('tokens') : t('unknown')
+      const tally=n=>count(n)?num(n):t('unknown')
+      const counters=['window','settledRequestsSinceSwitch','switchesLastHour','hourlySwitchLimit','requestCooldown','activeTasks']
       const pair = (key, v) => h('div', {key}, h('dt', null, t(key)), h('dd', {style:{margin:0,fontWeight:600}}, v))
       const auditPage=(canReadOlder&&older?.page)||data?.auditPage
       const integrityNotice=data?.auditPage?.integrityNotice||auditPage?.integrityNotice
@@ -349,12 +367,19 @@ window.__ModuleLoader__.load({
             pair('effective',shown(data.thresholdTokens)), pair('reserve',shown(data.reservedOutputTokens)), pair('usage',shown(data.usedTokens)),
             pair('projected',shown(data.projectedTokens)), pair('admitted',shown(data.admissionTokens)), pair('systemDelta',shown(data.systemDeltaTokens)),
             pair('measurement',data.measurement==='host-estimate'?t('hostEstimate'):(data.measurement??t('unknown'))),pair('source',logLabel('projection',data.projectionSource)), pair('fallback',data.summaryFallback===true?t('fallbackOn'):data.summaryFallback===false?t('fallbackOff'):t('unknown'))),
+          counters.some(k=>Object.hasOwn(data,k))&&h('dl',{style:field},...counters.map(k=>pair(k,
+            k==='switchesLastHour'&&data.switchesLastHourLowerBound&&count(data[k])?t('atLeast')+' '+tally(data[k]):tally(data[k])))),
           data.reason && h('p',null,String(data.reason)),
-          h('form',{style:section,onSubmit:e=>{e.preventDefault();if(n!==null && controls && edited) void action('/ctx-mod threshold '+n+'% if '+data.thresholdRatio,t('updated'))}},
+          conflict&&h('p',{role:'status'},t('draftConflict')),
+          h('form',{style:section,onSubmit:e=>{e.preventDefault();if(n!==null && controls && edited&&!conflict) void action('/ctx-mod threshold '+n+'% if '+draft.current.base,t('updated'))}},
             h('label',{htmlFor:'ctx-mod-threshold'}, t('threshold')),
             h('div',{style:row},h(Input,{id:'ctx-mod-threshold',type:'number',min:5,max:95,step:'any',required:true,
-              value,disabled:!controls,'aria-describedby':'ctx-mod-help',onChange:e=>setValue(e.target.value),style:{maxWidth:'9rem'}}),
-            h(Button,{type:'submit',disabled:!controls || n===null || !edited},t('save'))),
+              value,disabled:!controls,'aria-describedby':'ctx-mod-help',onChange:e=>{
+                const text=e.target.value,base=draft.current?.base??data.thresholdRatio
+                draft.current=percent(text)===draftPercent(data.thresholdRatio)?null:{base,epoch}
+                setValue(text)
+              },style:{maxWidth:'9rem'}}),
+            h(Button,{type:'submit',disabled:!controls || n===null || !edited || conflict},t('save'))),
             h('small',{id:'ctx-mod-help'},t('minmax'))),
           h('div',{style:row},confirm==='fallback'
             ? h(React.Fragment,null,h('strong',null,t('fallbackConfirm')),
@@ -398,15 +423,20 @@ window.__ModuleLoader__.load({
         finally{publishMutation({busy:false,epoch:mutations.epoch+1})}
       }
       const list = useSessions(s=>s)
-      const [picked, setPicked] = useState('')
+      const [picked, setPicked] = useState(''), [lostId,setLostId]=useState(null)
       const main = list.ids.find(id=>(list.byId[id]?.retainedBy?.mainView ?? 0)>0)
-      const id = list.ids.includes(picked) ? picked : (main || (list.ids.length === 1 ? list.ids[0] : ''))
+      // A manual selection is pinned. If that Session disappears, don't
+      // silently retarget its controls to the remaining/main Session.
+      const absent=!!picked&&!list.ids.includes(picked)
+      useEffect(()=>{if(absent)setLostId(picked)},[absent,picked])
+      const lost=absent||(!!picked&&lostId===picked)
+      const id = picked ? (lost?'':picked) : (main || (list.ids.length === 1 ? list.ids[0] : ''))
       return h('section',{'aria-label':t('heading'),style:section},
         h('h2',null,t('heading')), h('p',null,t('note')),
         h('label',{htmlFor:'ctx-mod-session'},t('session')),
-        h('select',{id:'ctx-mod-session',value:id,onChange:e=>setPicked(e.target.value),style:{maxWidth:'100%'}},
+        h('select',{id:'ctx-mod-session',value:id,onChange:e=>{setLostId(null);setPicked(e.target.value)},style:{maxWidth:'100%'}},
           h('option',{value:'',disabled:true},t('pick')), ...list.ids.map(s=>h('option',{key:s,value:s},(list.byId[s]?.displayTitle || s)+' · '+s.slice(-8)))),
-        id ? h(SessionCard,{key:id,id,useSessionAccess,read,readOlder,perform,writeBusy,epoch,modelSource,t}) : h('p',null,t('pick')),
+        id ? h(SessionCard,{key:id,id,useSessionAccess,read,readOlder,perform,writeBusy,epoch,modelSource,t}) : h('p',{role:'status'},t(lost?'lostSelection':'pick')),
         h('small',null,t('ready')))
     }
     function Panel(props) {

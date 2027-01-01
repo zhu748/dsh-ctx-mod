@@ -47,25 +47,28 @@ export function proposalHeader(previous, route, initial, options={}) {
 // A high checkpoint seq can precede a lower raw seq; numeric min/max is invalid.
 // DSH exposes async range reads. Group near-adjacent positions to avoid reading
 // the full immutable transcript or issuing one request per surface item.
-export async function readSurfaceEvents(session, seqs) {
+export async function readSurfaceEvents(session, seqs, signal) {
+  signal?.throwIfAborted();
   const requested=[...new Set(seqs)].sort((a,b)=>a-b), bySeq=new Map();
+  const wanted=new Set(requested);
   for(let at=0;at<requested.length;){
     const first=requested[at];let end=at+1;
     while(end<requested.length && requested[end]-requested[end-1]<=32 && requested[end]-first<1024)end++;
-    const stop=requested[end-1]+1, rows=await session.readEvents(first,stop);
-    for(const event of rows) if(event&&event.seq>=first&&event.seq<stop)bySeq.set(event.seq,event);
+    const stop=requested[end-1]+1, rows=await hostRead((a,b)=>session.readEvents(a,b),first,stop,signal);
+    signal?.throwIfAborted();
+    for(const event of rows) if(event&&wanted.has(event.seq))bySeq.set(event.seq,event);
     for(let i=at;i<end;i++)if(!bySeq.has(requested[i]))throw Error('会话历史存在缺口，未改动上下文');
     at=end;
   }
   return bySeq;
 }
-export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true) {
+export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true, signal) {
   const seqs = [...session.surface.nodes];
   if (!seqs.length) return null;
   const matches = () => seqs.length===session.surface.nodes.length && seqs.every((s,i)=>session.surface.nodes[i]===s);
   if (seqs.length !== measurement.nodes.length || !seqs.every((s,i)=>measurement.nodes[i]?.seq===s))
     throw Error('宿主计量与 surface 不一致，未改动上下文');
-  const events=await readSurfaceEvents(session,seqs);
+  const events=await readSurfaceEvents(session,seqs,signal);
   if (!matches()) throw Error('选区计算时会话已更改，未改动上下文');
   const first=events.get(seqs[0])?.type==='system/message'?1:0;
   const isReply=i=>events.get(seqs[i]).type==='assistant/message'&&session.deriveEventMessage(events.get(seqs[i]))!==null;
@@ -123,13 +126,63 @@ export function causeText(error) {
 }
 
 
+// An official host-only SessionData fold. It stores no text and never looks
+// into another session. Status and ordinary model-request gates need no
+// transcript scan. Rare ambiguous clock/truncated histories retain the
+// authoritative reverse-read gate rather than relaxing the hourly limit.
+const HOUR=3600000, KEPT_TIMES=64;
+export const windowCounterState={
+  key:'dsh-ctx-mod/window-counters',
+  init:()=>({window:1,requests:0,times:[],discardedMax:null,needsSystemRebuild:false}),
+  apply(state,event){
+    if(event.type==='compaction/summary'||event.type==='system/message'&&!Array.isArray(event.data?.message?.source?.sections))
+      return state.needsSystemRebuild?state:{...state,needsSystemRebuild:true};
+    if(event.type==='system/message'&&event.data.message.source.reset)
+      return state.needsSystemRebuild?{...state,needsSystemRebuild:false}:state;
+    if(event.type==='assistant/message'||event.type==='assistant/attempt')return {...state,requests:state.requests+1};
+    if(event.type!=='user/message'||event.data?.source?.kind!=='compact-checkpoint')return state;
+    const times=state.times.length===KEPT_TIMES?state.times.slice(1):state.times.slice();
+    const discardedMax=state.times.length===KEPT_TIMES?Math.max(state.discardedMax??0,state.times[0]):state.discardedMax;
+    times.push(event.time);
+    return {...state,window:state.window+1,requests:0,times,discardedMax};
+  }
+};
+export function windowCounters(state,now=Date.now()) {
+  return {window:state.window,settledRequestsSinceSwitch:state.requests,
+    switchesLastHour:state.times.filter(t=>t>now-HOUR&&t<=now).length,
+    switchesLastHourLowerBound:state.discardedMax!==null&&state.discardedMax>now-HOUR,
+    requestCooldown:30,hourlySwitchLimit:4};
+}
+// Only the current parent's own host catalog can introduce a child. Avoid
+// enumerating other sessions or reading child records; a catalog entry
+// alone does not mean that a child still has a live agent.
+export function liveChildNotes(ctx,session) {
+  try{
+    const snapshot=ctx.sessionProjections.getProjections(session,['subagentCatalog']);
+    if(snapshot.error||!Array.isArray(snapshot.values?.subagentCatalog))return [];
+    const rows=[];
+    for(let i=snapshot.values.subagentCatalog.length-1;i>=0&&rows.length<12;i--){
+      const item=snapshot.values.subagentCatalog[i];
+      if(item.mode!=='continuable'&&item.mode!=='one-shot')continue;
+      const child=ctx.agents.get(item.id),header=child?.session?.header;
+      if(header?.origin!=='subagent'||header.parentSession!==session.id||!['idle','running'].includes(child.status))continue;
+      const name=typeof item.name==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(item.name)?item.name:null;
+      rows.push({id:name??String(item.id).slice(0,100),status:child.status});
+    }
+    return rows.reverse();
+  }catch{return [];} // Optional context, never authority for a rewrite.
+}
+
 // Count settled model requests, not tool calls or every request/header (which
 // is deduplicated by DSH). A checkpoint is the durable replacement user node,
 // not an opening/closing bracket or a failed summary.
-export async function checkModelRequest(session,pressure,signal,now=Date.now()) {
+export async function checkModelRequest(session,pressure,signal,now=Date.now(),counters) {
+  signal?.throwIfAborted();
+  if(counters?.switchesLastHour>=4)throw Error('模型换窗申请被拒：最近一小时已成功换窗至少 4 次（上限 4）');
+  const known=counters&&!counters.switchesLastHourLowerBound;
   // Reverse-fold the two counters without retaining event objects, including
   // large tool bodies. A checkpoint ends the settled count, not the hour.
-  let settled=0,recent=0,pastCheckpoint=false,end=session.seq,tick=performance.now();
+  let settled=known?counters.settledRequestsSinceSwitch:0,recent=0,pastCheckpoint=false,end=known?0:session.seq,tick=performance.now();
   while(end>0){
     signal?.throwIfAborted();
     const start=Math.max(0,end-512),rows=await hostRead((a,b)=>session.readEvents(a,b),start,end,signal);
@@ -142,7 +195,7 @@ export async function checkModelRequest(session,pressure,signal,now=Date.now()) 
           throw Error('模型换窗申请被拒：最近一小时已成功换窗至少 4 次（上限 4）');
       }else if(!pastCheckpoint&&(e.type==='assistant/message'||e.type==='assistant/attempt'))settled++;
     }
-    if(rows[0].time<now-3600000&&(pastCheckpoint||settled>=30))break;
+    if(!counters?.switchesLastHourLowerBound&&rows[0].time<now-3600000&&(pastCheckpoint||settled>=30))break;
     end=start;
     if(end&&performance.now()-tick>=12){await new Promise(resolve=>setImmediate(resolve));tick=performance.now();}
   }
@@ -163,7 +216,7 @@ export function allowsHostFallback(enabled,error,signal) {
 export async function requireHumanCommand(inv) {
   const s=inv.agent?.session,end=s?.seq;
   if(!Number.isSafeInteger(end)||typeof inv.commandId!=='string')throw Error('仅接受宿主人类命令');
-  const rows=await s.readEvents(Math.max(0,end-256),end);
+  const rows=await hostRead((a,b)=>s.readEvents(a,b),Math.max(0,end-256),end,inv.signal);
   const match=rows.findLast(e=>e.type==='command/run'&&e.data?.commandId===inv.commandId);
   if(!match||match.data.name!=='ctx-mod'||match.data.source?.kind!=='user'||match.data.args!==inv.rawInput||
     rows.some(e=>e.type==='command/done'&&e.data?.commandId===inv.commandId))throw Error('未查到有效的宿主人类命令记录');

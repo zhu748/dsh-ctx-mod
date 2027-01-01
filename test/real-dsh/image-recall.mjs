@@ -101,7 +101,7 @@ function png(rgb){
   return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ih),chunk('IDAT',deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))])
 }
 const A=png([128,45,188]),B=png([28,118,224]),C=png([32,200,90]),D=png([240,114,30])
-writeFileSync(join(work,'comparison.png'),C)
+writeFileSync(join(work,'comparison.png'),C);writeFileSync(join(work,'generated-test.png'),png([83,88,91]))
 const img=(name,data)=>({type:'image',mimeType:'image/png',name,data:data.toString('base64')})
 const textBlock=text=>({type:'text',text})
 const sid='ctx-image-recall-A',other='ctx-image-recall-B',native='ctx-image-recall-native'
@@ -179,33 +179,39 @@ function assertShadowed(sessionId,sourceIds){
   return events
 }
 const installed=old?install(old,'sdk-preset','old'):install(target,'sdk-preset','target-seed')
-assert.equal(old?installed.version:'none',old?'0.0.1':'none')
+if(old)assert.ok(['0.0.1','0.0.2'].includes(installed.version))
 await withSdk('seed',{},async({turn,command})=>{
-  await turn(sid,'seedA','IMAGE_SEED_DONE seedA',[img('first-screenshot.png',A),img('second-screenshot.png',B)])
+  await turn(sid,'seedA','IMAGE_SEED_DONE seedA',[img('first-screenshot.png',A),{type:'file',attachment:rows().find(r=>r.host==='seed'&&r.kind==='saved-file').ref},img('second-screenshot.png',B)])
   await command(sid,'/compact')
-  await turn(sid,'seedB','IMAGE_SEED_DONE seedB',[img('third-screenshot.png',D)])
+  await turn(sid,'seedB','IMAGE_SEED_DONE seedB',[img('u'.repeat(254)+'🙂.png',D)])
   await command(sid,'/compact')
 })
 const originalUploads=[...source('seedA').images,...source('seedB').images],control=controlOf('seedA'),controlEvents=controlEventsOf('seedA')
 assert.equal(new Set([...originalUploads,control].map(x=>x.digest)).size,4)
 const previousEvents=assertShadowed(sid,[...new Set(originalUploads.map(x=>x.id)),...controlEvents.filter(e=>e.kind==='tool/result').map(e=>e.id)])
+const offload=previousEvents.find(e=>e.type==='image/offload')
+assert.deepEqual(offload?.data.targets,[{seq:originalUploads[0].id,imageIndexes:[0]}],'official Host must durably offload exactly first original')
+assert.deepEqual(rows().find(r=>r.kind==='verified-offload-retry').remaining,[originalUploads[1].digest])
 const previousWitnesses=previousEvents.filter(e=>[...originalUploads.map(x=>x.id),...controlEvents.map(x=>x.id)].includes(e.seq))
 const raw=JSON.stringify(previousWitnesses.find(e=>e.seq===originalUploads[0].id).data.content)
 const at=raw.indexOf(originalUploads[0].ref.attachmentId);assert.ok(at>=0)
-const plan={originals:originalUploads,control,controlEvents,rawOffset:Math.max(0,at-150)}
+assert.ok(!originalUploads[2].ref.name.isWellFormed(),'Host split a surrogate in the display label while admitting the image')
+const file={id:originalUploads[0].id,ref:rows().find(r=>r.kind==='saved-file').ref}
+const plan={originals:originalUploads,control,controlEvents,canonicalControlEvents:controlEvents.filter(e=>e.kind==='tool/ptc-dispatch'),file,rawOffset:Math.max(0,at-150)}
+assert.equal(plan.canonicalControlEvents.length,1);plan.forwarded={...control,id:controlEvents.find(e=>e.kind==='tool/result').id}
 if(old){
   await withSdk('legacy',{plan},async({rpc,turn})=>{
     await rpc('session/resume',{sessionId:sid})
-    await turn(sid,'legacyProbe','OLD_REFERENCE_ONLY')
+    if(installed.version==='0.0.1')await turn(sid,'legacyProbe','OLD_REFERENCE_ONLY');else await turn(sid,'oldV4Mismatch','OLD_V4_MISMATCH')
   })
-  console.log('PASS legacy image reference only (no typed image)')
+  console.log('PASS frozen baseline image limitations: '+installed.version)
 }
 const finalInstalled=old?install(target,'sdk-preset','upgraded'):installed
 await withSdk('recall',{plan},async({rpc,turn,command})=>{
   await rpc('session/resume',{sessionId:sid})
   await turn(sid,'recover','IMAGE_RECOVERY_DONE')
   await command(sid,'/compact')
-  await turn(sid,'again','IMAGE_REPEAT_DONE')
+  await turn(sid,'again','IMAGE_REPEAT_DONE');await turn(sid,'fileRecall','FILE_HANDLE_RECOVERY_DONE');await turn(sid,'forwardAlias','EXTRA_RECALL_DONE')
 })
 const after=eventLog(sid)
 for(const original of previousWitnesses)assert.deepEqual(after.find(e=>e.seq===original.seq),original,'do not mutate original DSH event')
@@ -233,27 +239,29 @@ console.log('PASS cross-session, text-only route and missing object denial')
 // PTC program facade; the initial read_image is a real host-native file tool.
 const nativeInstalled=install(target,'sdk','native')
 await withSdk('native-seed',{profile:'sdk'},async({turn,command})=>{
-  await turn(native,'seedNative','IMAGE_SEED_DONE seedNative')
+  await turn(native,'seedNative','IMAGE_SEED_DONE seedNative',[{type:'file',attachment:rows().find(r=>r.host==='native-seed'&&r.kind==='saved-file').ref}])
   await command(native,'/compact')
 })
 const nc=controlOf('seedNative'),ne=controlEventsOf('seedNative')
 assert.ok(ne.length===1&&ne[0].kind==='tool/result','native source must not be PTC')
-assertShadowed(native,[nc.id])
-await withSdk('native-recall',{profile:'sdk',plan:{control:nc,controlEvents:ne}},async({rpc,turn})=>{
+const generated=rows().find(r=>r.kind==='generated-source')
+generated.id=eventLog(native).find(e=>e.type==='assistant/message'&&e.data.message.content.some(b=>b.type==='image'&&b.attachment.attachmentId===generated.ref.attachmentId)).seq
+generated.index=1;assertShadowed(native,[nc.id,generated.id])
+await withSdk('native-recall',{profile:'sdk',plan:{control:nc,controlEvents:ne,canonicalControlEvents:ne,generated,file:{id:source('seedNative').id,ref:rows().find(r=>r.host==='native-seed'&&r.kind==='saved-file').ref}}},async({rpc,turn})=>{
   await rpc('session/resume',{sessionId:native})
-  await turn(native,'nativeRecall','IMAGE_REPEAT_DONE')
+  await turn(native,'nativeRecall','IMAGE_REPEAT_DONE');await turn(native,'fileRecall','FILE_HANDLE_RECOVERY_DONE');await turn(native,'assistantRecall','EXTRA_RECALL_DONE')
 })
 assert.ok(rows().some(r=>r.host==='native-recall'&&r.toolNames?.includes('ctx_image')))
 uninstall('sdk');uninstall('sdk-preset')
 const traceRows=rows(),modelCalls=traceRows.filter(r=>r.kind==='model-call'),verified=traceRows.filter(r=>r.kind==='verified-recall')
 assert.ok(modelCalls.length&&modelCalls.every(r=>r.purpose==='conversation'),'no auxiliary requests')
-assert.equal(verified.length,6)
+assert.equal(verified.length,8);assert.equal(traceRows.filter(r=>r.kind==='restored-file-handle').length,2)
 assert.equal(traceRows.filter(r=>r.kind==='verified-denial').length,4)
 assert.equal(shaFile(target),targetSha)
 const evidence={kind:'Actual official DSH SDK + native/PTC tools and scripted local image-capable adapter',host:version,node:process.version,platform:process.platform,arch:process.arch,
   installed:finalInstalled,old:old?installed:null,nativeInstalled,uninstalled:true,sourceImages:originalUploads,control,
   originalEventsUnchanged:previousWitnesses.length,compactions:after.filter(e=>e.type==='compaction/end'&&!e.data.error).length,
-  recovered:verified,refusals:traceRows.filter(r=>r.kind==='verified-denial'),ordinaryModelCalls:modelCalls.length,auxiliaryCalls:0}
+  offload:{seq:offload.seq,targets:offload.data.targets},fileHandles:traceRows.filter(r=>r.kind==='restored-file-handle'),frozenFindings:traceRows.filter(r=>r.kind.startsWith('old-v4-')),canonicalPTCSourceCount:plan.canonicalControlEvents.length,recovered:verified,refusals:traceRows.filter(r=>r.kind==='verified-denial'),ordinaryModelCalls:modelCalls.length,auxiliaryCalls:0}
 writeFileSync(join(lab,'image-recall-evidence.json'),JSON.stringify(evidence,null,2)+'\n')
 if(process.env.DSH_IMAGE_EVIDENCE_OUT)writeFileSync(resolve(process.env.DSH_IMAGE_EVIDENCE_OUT),JSON.stringify(evidence,null,2)+'\n')
 console.log('PASS',JSON.stringify({imageRecalls:verified.length,denials:4,auxiliaryCalls:0,oldUpgrade:!!old,installed:finalInstalled}))

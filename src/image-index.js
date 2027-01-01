@@ -35,6 +35,25 @@ const refKeys=new Set(['attachmentId','mediaType','bytes','width','height','name
 const positive=n=>Number.isSafeInteger(n)&&n>0
 const record=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)&&(Object.getPrototypeOf(x)===Object.prototype||Object.getPrototypeOf(x)===null)
 const dimensions=x=>record(x)&&Object.keys(x).every(k=>k==='width'||k==='height')&&positive(x.width)&&positive(x.height)
+// Additive to v4: old readers retain their addresses; old writers may still
+// advance the first cursor. The independent cursor is a proof that each
+// occurrence through the same boundary was checked under the new rules.
+export const IMAGE_FORWARD_SCHEMA = `
+CREATE TABLE IF NOT EXISTS image_forward_cursor(sid TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS image_forward_sources(sid TEXT NOT NULL,rootstart INTEGER NOT NULL,digest TEXT NOT NULL,
+  PRIMARY KEY(sid,rootstart,digest)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS image_forwarded(sid TEXT NOT NULL,seq INTEGER NOT NULL,ordinal INTEGER NOT NULL,
+  PRIMARY KEY(sid,seq,ordinal)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS image_forward_cleanup_t AFTER INSERT ON tombstone BEGIN
+  DELETE FROM image_forward_cursor WHERE sid=NEW.sid; DELETE FROM image_forward_sources WHERE sid=NEW.sid; DELETE FROM image_forwarded WHERE sid=NEW.sid;
+END;
+CREATE TRIGGER IF NOT EXISTS image_forward_cleanup_s AFTER DELETE ON sessions BEGIN
+  DELETE FROM image_forward_cursor WHERE sid=OLD.id; DELETE FROM image_forward_sources WHERE sid=OLD.id; DELETE FROM image_forwarded WHERE sid=OLD.id;
+END;
+`
+// Attachment-local may truncate a Unicode display name between surrogate
+// halves at 255 UTF-16 units. It is metadata, not authority. Preserve its
+// exact code units through JSON; never use it to find or open an object.
 export function validImageRef(ref){
   // AttachmentId is opaque in DSH's public API. Bound/validate the text but
   // never parse its representation, derive a path, or implement store lookup.
@@ -42,7 +61,7 @@ export function validImageRef(ref){
   return record(ref)&&Object.keys(ref).every(k=>refKeys.has(k))&&
     typeof ref.attachmentId==='string'&&ref.attachmentId.length>0&&ref.attachmentId.length<=1024&&ref.attachmentId.isWellFormed()&&!/[\x00-\x20\x7f]/.test(ref.attachmentId)&&!/^data:/i.test(ref.attachmentId)&&
     mediaTypes.has(ref.mediaType)&&positive(ref.bytes)&&dimensions({width:ref.width,height:ref.height})&&
-    (ref.name===undefined||typeof ref.name==='string'&&ref.name.length<=255&&ref.name.isWellFormed()&&!/[\/\\\x00-\x1f\x7f]/.test(ref.name))&&
+    (ref.name===undefined||typeof ref.name==='string'&&ref.name.length<=255&&!/[\/\\\x00-\x1f\x7f]/.test(ref.name))&&
     (ref.originalDimensions===undefined||dimensions(ref.originalDimensions))&&
     (ref.coordinateSpace===undefined||dimensions(ref.coordinateSpace))
 }
@@ -84,4 +103,23 @@ export function reliableImageRow(row,img){
 }
 export function imageItem(row){
   return {id:row.seq,index:row.ordinal,role:row.role,window:row.win,...JSON.parse(row.meta)}
+}
+
+// A file is deliberately not an image candidate (even when its name ends
+// in .png). Only the original human event authorizes presentation of its
+// host handle. Never treat text containing a file/ref as a typed upload.
+export function validFileRef(r){
+  return record(r)&&Object.keys(r).every(k=>['attachmentId','name','bytes'].includes(k))&&
+    typeof r.attachmentId==='string'&&r.attachmentId.length>0&&r.attachmentId.length<=1024&&r.attachmentId.isWellFormed()&&
+    !/[\x00-\x20\x7f]/.test(r.attachmentId)&&!/^data:/i.test(r.attachmentId)&&
+    typeof r.name==='string'&&r.name.length>0&&r.name.length<=255&&r.name.isWellFormed()&&
+    !/[/\\\x00-\x1f\x7f]/.test(r.name)&&r.name!=='.'&&r.name!=='..'&&Number.isSafeInteger(r.bytes)&&r.bytes>=0
+}
+export function eventFileRef(e,index){
+  if(!positive(index)||e?.type!=='user/message'||e.surfaceOp?.op==='replace'||e.data?.source?.kind!=='user'||!Array.isArray(e.data.content))return null
+  let n=0
+  for(const b of e.data.content)if(b?.type==='file'&&++n===index){
+    return record(b)&&Object.keys(b).every(k=>k==='type'||k==='attachment')&&validFileRef(b.attachment)?b.attachment:null
+  }
+  return null
 }

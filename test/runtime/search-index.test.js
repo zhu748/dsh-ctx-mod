@@ -23,3 +23,21 @@ test('Bloom substring pruning is never stronger than SQLite ASCII-lower instr (s
    assert.equal(mightContain(null,searchMask('xyz')),1)
  }finally{db.close()}
 })
+
+test('Unicode Bloom admits every folded literal and large native markers never claim Unicode-only casing',async()=>{
+ const {fold,rowSignature,literalPosition}=await import('../../src/search-index.js')
+ let seed=23
+ const next=n=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)%n)
+ const chars=Array.from('abKİKΟΣςßÉé𐐀𐐨中🙂\0\uFFFD')
+ for(let i=0;i<3000;i++){
+  const value=Array.from({length:next(80)},()=>chars[next(chars.length)]).join('')
+  const normalized=fold(value),a=next(normalized.length+1),needle=normalized.slice(a,a+3+next(8))
+  const mask=searchMask(needle)
+  if(mask&&fold(value).includes(fold(needle)))assert.equal(mightContain(rowSignature([value]),mask),1)
+ }
+ const big='报告🙂 A_'.repeat(17000),safe=rowSignature([big])
+ assert.deepEqual(safe,Buffer.from([0xa5]))
+ for(const ch of ['İ','K','É','Σ','ς','𐐀'])assert.equal(rowSignature([big+ch]),null)
+ assert.equal(literalPosition('xİ😃K',fold('K')),5)
+ assert.equal(literalPosition('xİ😃K',fold('\u0307')),2)
+})

@@ -7,8 +7,9 @@ import { extractDecisions, renderDecisions, userSentences, quotedSpans, maskQuot
 import { isOwnRow, personRequests, recentActions, repliesAnswered, stripInjected, latestSpoken } from './ported/history.js';
 import { assemble, renderCoverage } from './ported/handoff.js';
 import { renderFlow } from './ported/flow.js';
-import { activitiesOf, filesOf, locate, pathKey, pathsToRead, renderWorkset, snippetsOf } from './ported/workset.js';
+import { activitiesOf, filesOf, locate, pathKey, hintEdits, renderWorkset, snippetsOf } from './ported/workset.js';
 export { estimateTokens, tasksOf };
+export { hasReplyPrompt } from './ported/decisions.js';
 const safeInt = value => Number.isSafeInteger(value) && value >= 0;
 const budgetOf = value => value == null ? DEFAULTS.handoffTokens : Number.isFinite(value)&&value>0?Math.min(15000,Math.floor(value)):NaN;
 const ordered = arr => [...arr].sort((a,b) => a.seq - b.seq);
@@ -27,6 +28,22 @@ const mutationTool=r=>{
   const tool=(r.tool??'').toLowerCase();
   return ['edit','write','apply_patch'].includes(tool)||(tool==='str_replace_editor'&&parseArgs(r.args).command!=='view');
 };
+// Follow DSH fs-patch's header whitespace rules (Unicode White_Space,
+// not JS trim, which removes BOM but misses NEL). A space-prefixed header
+// inside an update hunk is file content, not another touched file.
+function patchTargets(patch){
+  const paths=new Set();let updating=false;
+  for(const line of patch.split(/\r?\n/u)){
+    const candidate=updating?line:line.replace(/^\p{White_Space}+/u,'');
+    if(!candidate.startsWith('*** '))continue;
+    const header=candidate.replace(/\p{White_Space}+$/u,'');
+    const m=/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/su.exec(header);
+    if(!m||m[1]==='Move to'&&!updating)continue;
+    paths.add(m[2]);updating=m[1]==='Update File'||m[1]==='Move to';
+    if(paths.size>256)return {paths:[...paths].slice(0,256),overflow:true};
+  }
+  return {paths,overflow:false};
+}
 function activities(history) {
   const all=[];
   for (const r of history) {
@@ -38,12 +55,8 @@ function activities(history) {
     if (tool==='apply_patch') {
       // A failing patch can have partial effects, including a changed or moved file.
       const patch = typeof a.input==='string' ? a.input : '';
-      const paths = new Set();
-      for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): ([^\r\n]+)$/gm)) {
-        if (paths.size >= 256) break;
-        paths.add(m[1]);
-      }
-      for (const p of paths) all.push({...meta,path:p,op:'edit'});
+      const {paths,overflow}=patchTargets(patch);
+      for (const p of paths) all.push({...meta,path:p,op:'edit',...(overflow?{partialTargets:true}:{})});
     } else if(tool==='str_replace_editor') {
       const command = {view:'Read',create:'Write',insert:'Edit',str_replace:'Edit'}[a.command];
       if(command&&typeof(a.path??r.path)==='string') all.push(...activitiesOf(command,{file_path:a.path??r.path,new_string:a.new_str,offset:a.view_range?.[0]},meta));
@@ -113,21 +126,25 @@ function* supportedRuns(part,newer){
 // Never open a file directly on the plugin server. Use per-path historical,
 // successful host read slices; a subsequent failed or successful mutation fences
 // out older slices. An unknown mutation path invalidates all earlier candidates.
-function makeReader(s, acts) {
-  const key=p=>{
+function workspaceKey(cwd){
+  return p=>{
     if(typeof p!=='string'||!p||p.includes('\0')||/^~(?:[\\/]|$)/.test(p)||/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p))return null;
-    const pp=/^(?:[a-z]:[\\/]|\\\\)/i.test(s.cwd||p)?path.win32:path.posix;
-    if(!s.cwd)return pathKey(pp.normalize(p));
-    if(!pp.isAbsolute(s.cwd))return null;
-    const target=pp.resolve(s.cwd,p),rel=pp.relative(s.cwd,target);
+    const pp=/^(?:[a-z]:[\\/]|\\\\)/i.test(cwd||p)?path.win32:path.posix;
+    if(!cwd)return pathKey(pp.normalize(p));
+    if(!pp.isAbsolute(cwd))return null;
+    const target=pp.resolve(cwd,p),rel=pp.relative(cwd,target);
     if(!rel||pp.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+pp.sep))return null;
     return pathKey(target);
   };
+}
+function makeReader(s, acts) {
+  const key=workspaceKey(s.cwd);
   const histories=new Map(),mutated=new Map(),knownWrites=new Set(),unresolvedWrites=new Set(),cache=new Map(),rows=new Map(s.history.map(r=>[r.seq,r]));
   let unknownMutation=-1;
   for(const a of acts){
     const k=key(a.path);
     if(['edit','write'].includes(a.op)){
+      if(a.partialTargets)unresolvedWrites.add(a.seq);
       if(k){mutated.set(k,Math.max(mutated.get(k)??-1,a.seq));knownWrites.add(a.seq)}else unresolvedWrites.add(a.seq);
       continue;
     }
@@ -135,10 +152,7 @@ function makeReader(s, acts) {
     const list=histories.get(k)??[];list.push(a);histories.set(k,list);
   }
   for(const row of s.history)if(toolRow(row)&&mutationTool(row)){
-    const patch=row.tool==='apply_patch'?parseArgs(row.args).input:null;
-    // More mutation targets than the workset cap means some are unknown.
-    const many=typeof patch==='string'&&([...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): /gm)].length>256);
-    if(!knownWrites.has(row.seq)||unresolvedWrites.has(row.seq)||many)unknownMutation=Math.max(unknownMutation,row.seq);
+    if(!knownWrites.has(row.seq)||unresolvedWrites.has(row.seq))unknownMutation=Math.max(unknownMutation,row.seq);
   }
   const readRecord=async a=>{
     if(cache.has(a.seq))return cache.get(a.seq);
@@ -223,7 +237,7 @@ export async function prepareEntry(input,s) {
     if(input.evidence.some(id=>{const r=ctx.history(id);return r && (!toolRow(r)||r.isPtcContainer===true)})) errs.push('完成证据不能引用插件自己的工具或后台消息。');
   }
   if(errs.length) throw new Error(errs.join('\n'));
-  return stamp(input,{seq:(latest(ledger,()=>true)?.seq??0)+1,ts:s.now??Date.now(),window,latestPersonSeq:ctx.latestPersonSeq,
+  return stamp(input,{nativeOrder:true,seq:(latest(ledger,()=>true)?.seq??0)+1,ts:s.now??Date.now(),window,latestPersonSeq:ctx.latestPersonSeq,
       latestRelaySeq:ctx.latestRelaySeq,through:latest(history,()=>true)?.seq??0});
 }
 export function decisions(history, revoked=[]) {
@@ -371,7 +385,12 @@ export function readLedger(s,{query,view='home',limit=20,offset=0}={}) {
     let heading='全部任务（进行中/受阻优先，按最近更新排序）';
     if(view==='home'){
       const home=homeData(s,ordered(s.history));const latestRequest=home.requests.at(-1);
-      heading='窗口 '+s.window+'；'+heading+(latestRequest?'\n最近用户请求 #'+latestRequest.seq+'：'+bounded(stripInjected(latestRequest.text),120).replace(/[\r\n]+/g,' ↵ '):'')+
+      const oneLine=(body,limit)=>bounded(stripInjected(body),limit).replace(/[\r\n\u2028\u2029]+/g,' ↵ ');
+      const prior=home.requests.slice(0,-1),reply=latestRequest&&latestRequest.text.length<=80?home.answered.get(latestRequest.seq):null;
+      heading='窗口 '+s.window+'；'+heading+(latestRequest?'\n最近用户请求 #'+latestRequest.seq+'：'+oneLine(latestRequest.text,120):'')+
+        (reply?'\n所回应的助手 #'+reply.seq+'：'+oneLine(reply.text,140):'')+
+        (prior.length?'\n较早用户请求：'+prior.map(r=>'#'+r.seq+' '+oneLine(r.text,48)).join('；'):'')+
+        (home.relay?'\n最近派发（非用户亲口） #'+home.relay.seq+'：'+oneLine(home.relay.text,120):'')+
         '\n所有用户决定：ctx_ledger_read view:decisions；所有账本阶段：query:task_id 或 #L编号';
     }
     return page(sortedTasks(s.ledger),packTask,{view,offset,limit:n},heading);
@@ -531,18 +550,18 @@ function earlierHints(rows,requests,window) {
   }
   return hits.length?'## 较早窗口的关键词索引（用 ctx_history 取原文）\n'+hits.join('\n'):'';
 }
-function priorWrites(acts,window) {
+function priorWrites(acts,window,key=pathKey) {
   const listed=new Map();
-  for(const a of acts) if(!a.isError && a.window<window && ['edit','write'].includes(a.op)) listed.set(pathKey(a.path),a);
+  for(const a of acts) if(!a.isError && a.window<window && ['edit','write'].includes(a.op)) listed.set(key(a.path),a);
   if(!listed.size)return '';
   const rows=[...listed.values()].sort((a,b)=>b.seq-a.seq).slice(0,10);
   return '## 较早窗口的文件修改（工具成功时的记录，未检查当前文件或 Git 状态）\n'+rows.map(a=>'- '+bounded(a.path,180)+' · #'+a.seq+' · 窗口 '+a.window).join('\n');
 }
-function pastAgents(rows){
+function pastAgents(rows,live){
   const named=new Map();
-  for(const r of rows)if(r.role==='tool' && !r.door && !r.isError && ['subagent','subagent_fork'].includes(r.tool)){
+  for(const r of rows)if(r.role==='tool' && !r.door && !r.isError && ['subagent','subagent_fork','subagent_acp'].includes(r.tool)){
     const m=/^started subagent ([^\r\n]{1,128})$/i.exec(r.text);
-    if(m)named.set(m[1],r.seq);
+    if(m&&!live.has(m[1]))named.set(m[1],r.seq);
   }
   return named.size?'## 子代理启动记录（非当前在线状态；用 ctx_history 查派发原文）\n'+[...named].sort((a,b)=>b[1]-a[1]).slice(0,12).map(([n,seq])=>'- '+n+' · #'+seq).join('\n'):'';
 }
@@ -558,6 +577,7 @@ export async function buildHandoff(s) {
   const priority=important.map(d=>'#'+d.seq+' '+answerRef(d)+takeTokens(d.text,100)).join('\n');
   const pre=manifest+(priority?'\n关键用户约束（以较新更正为准）：\n'+priority:'');
   const open=active.map(t=>({taskId:t.taskId,anchors:t.anchors?.value??[]}));
+  const normalized=workspaceKey(s.cwd),fileKey=p=>normalized(p)??pathKey(p);
   const acts=activities(rows), read=makeReader({...s,history:rows},acts);
   const snippets=[];let snippetCost=0,remaining=24;
   const appendSnippet=(sn,data)=>{
@@ -575,14 +595,20 @@ export async function buildHandoff(s) {
     for(const sn of snippetsOf({tasks:[{taskId:task.taskId,anchors:[a]}],activities:acts,files:m,window:s.window},c))appendSnippet(sn,data);
   }
   // Anchor-less work may still have a recently edited hint whose post-edit read is archived.
-  if(remaining>0&&open.some(t=>!t.anchors.length)){
-    const tasks=open.filter(t=>!t.anchors.length), files=new Map(), dataByKey=new Map();
-    for(const p of pathsToRead(tasks,acts,s.window).slice(0,remaining)){
-      const d=await read(p);files.set(pathKey(p),d?.text??{missing:true});dataByKey.set(pathKey(p),d);
+  if(remaining>0){
+    const task=open.find(t=>!t.anchors.length);
+    if(task)for(const {path:p,hint} of hintEdits(acts,s.window,fileKey).slice(0,remaining)){
+      // Match inferred edit hints against the same disjoint/overlapping
+      // observations as explicit anchors. "First run of latest read" can
+      // hide an older supported match or display an ambiguous one.
+      const data=await read(p,hint);
+      if(!data?.text)continue;
+      const anchor={path:p,match:hint,note:'最近改动的位置'};
+      for(const sn of snippetsOf({tasks:[{taskId:task.taskId,anchors:[anchor]}],activities:acts,
+        files:new Map([[pathKey(p),data.text]]),window:s.window},c))appendSnippet(sn,data);
     }
-    for(const sn of snippetsOf({tasks,activities:acts,files,window:s.window},c))appendSnippet(sn,dataByKey.get(pathKey(sn.path)));
   }
-  const workset=[renderWorkset(filesOf(acts,s.window),snippets,new Map(active.filter(t=>t.anchors?.isInherited).map(t=>[t.taskId,t.anchors.seq])),s.cwd),priorWrites(acts,s.window)].filter(Boolean).join('\n\n');
+  const workset=[renderWorkset(filesOf(acts,s.window,fileKey),snippets,new Map(active.filter(t=>t.anchors?.isInherited).map(t=>[t.taskId,t.anchors.seq])),s.cwd),priorWrites(acts,s.window,fileKey)].filter(Boolean).join('\n\n');
   const shown=new Map(home.requests.map(r=>[r.seq,'最近的用户请求'])); if(home.relay)shown.set(home.relay.seq,'派发来的任务');
   const latestReply=active.some(t=>t.status==='in_progress')?null:latestSpoken(rows);
   if(latestReply)shown.set(latestReply.seq,'最近助手回复');
@@ -600,8 +626,10 @@ export async function buildHandoff(s) {
     return [refs,words].filter(Boolean).join('\n\n');
   };
   // DSH's team backend is optional. Only include known host registrations, never infer that a historical subagent is online.
-  const agents=Array.isArray(s.agents) ? s.agents.filter(a=>a && typeof a==='object').slice(-12).map(a=>'- '+bounded(String(a.id??a.name??''),100)+' · '+bounded(String(a.state??a.status??'状态未知'),60)).join('\n'):'';
-  const draft=assemble({window:next,home:renderHome({...home,window:next},c),decisions:renderDecisions(ds,c.decisionChars,Math.max(1,s.window-1)),agents:agents?'## 宿主提供的子代理\n'+agents:pastAgents(rows),hints:earlierHints(rows,home.requests,s.window),
+  const live=Array.isArray(s.agents)?s.agents.filter(a=>a&&typeof a==='object').slice(-12):[];
+  const agents=live.map(a=>'- '+bounded(String(a.id??a.name??''),100)+' · '+bounded(String(a.state??a.status??'状态未知'),60)).join('\n');
+  const roster=[agents?'## 宿主提供的子代理\n'+agents:'',pastAgents(rows,new Set(live.map(a=>a.id??a.name)))].filter(Boolean).join('\n\n');
+  const draft=assemble({window:next,home:renderHome({...home,window:next},c),decisions:renderDecisions(ds,c.decisionChars,Math.max(1,s.window-1)),agents:roster,hints:earlierHints(rows,home.requests,s.window),
     isMidTurn:s.isMidTurn!==false,coverage:renderCoverage(tail),workset,actions,flow,
     lastReply:latestReply?bounded(latestReply.text,1400):undefined},{...c,handoffTokens:budget-estimateTokens(pre+'\n\n')});
   const full=pre+'\n\n'+draft,spent=estimateTokens(full);

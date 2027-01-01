@@ -1,7 +1,7 @@
 // One discovery/lifetime row. For flat profiles stock is disabled only when
 // this replacement row is configured on; preset-backed profiles retain their
 // original stock modes and a distinct dynamically derived CTX mode.
-import CtxModEngine from './host/index.js'
+import CtxModEngine,{installSummaryFence} from './host/index.js'
 import { runtime } from './runtime.js'
 import { CtxModPanelRemote } from './panel/remote.js'
 import { effectiveRows, usesPresetPlane, rowDisabled, mountDerivedPreset } from './panel/composition.js'
@@ -14,6 +14,7 @@ export function apply(ctx) {
   // preset whose revision may already have retired.
   ctx.on('workspace/session-deleted', async({sessionIds})=>{await runtime.removeSessions(sessionIds)})
   if(usesPresetPlane(rows,bundles,row=>rowDisabled(row,ctx))){
+    installSummaryFence(ctx) // LLM owns this waterfall at its root, not the preset revision.
     ctx.inject(['agentPresets'],child=>mountDerivedPreset(child))
     if(bundles.includes('@deepseek-ai/dsh-web-app'))ctx.use(CtxModPanelRemote)
     else ctx.logger.info('dsh-ctx-mod: scoped mode available; explicitly select agent-preset-registry default: ctx-mod for SDK-preset. Existing defaults are not modified.')

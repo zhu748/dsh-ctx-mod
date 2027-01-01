@@ -98,3 +98,27 @@ test('bounded second overflow retry only follows durable native prune; no retry 
  assert.equal(recoveryAllowed({count:1,strategy:'tool-result-prune'},'clipped'),false);
  assert.equal(recoveryAllowed({count:2,strategy:'tool-result-prune'},'overflow'),false);
 });
+
+test('a scheduled native system rebuild prices the replacement head, not an appended system prompt',async()=>{
+  const session={surface:{systemNodes:[{seq:0},{seq:80}]}},ctx={llm:{},tokenMeter:{...meter,
+    measure:()=>({totalTokens:14000,nodes:[{seq:0,tokens:9000},{seq:20,tokens:4000},{seq:80,tokens:1000}]})}};
+  const p=await nextPressure(ctx,{session},{config:{provider:'p',model:'m'}},[],{sections:[{text:'current'}]},undefined,true);
+  assert.equal(p.systemDeltaTokens,6-10000);
+  assert.equal(p.projectedTokens,4006);
+});
+
+test('prices all pending and committed image occurrences together without counting old images twice',async()=>{
+  const calls=[],photo=id=>({type:'image',attachment:{id}}),m=id=>({role:'user',content:[photo(id)]});
+  let surfaces=0;
+  const session={deriveMessages(){surfaces++;return [m('A'),m('B')]},surface:{systemNodes:[]}};
+  const ctx={tokenMeter:meter,llm:{imageRequestPricing(){return {priceImages(images){
+    calls.push(images.map(b=>b.attachment.id));return images.map((_,i)=>({visualTokens:i===images.length-1?200:2,text:'img'}));
+  }}}}};
+  const result=await nextPressure(ctx,{session},{config:{provider:'p',model:'m'}},[m('C'),m('D')]);
+  // Two admitted messages each retain their role cost, handle and visual
+  // price. The previously last B is now a cheap, earlier occurrence.
+  assert.equal(result.admissionTokens,212);assert.equal(result.imageRepriceTokens,-198);
+  assert.equal(result.projectedTokens,1014);assert.deepEqual(calls,[['A','B','C','D'],['A','B']]);
+  await nextPressure(ctx,{session},{config:{provider:'p',model:'m'}},[message('no photos')]);
+  assert.equal(surfaces,1);
+});

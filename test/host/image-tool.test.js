@@ -9,7 +9,7 @@ function setup(){
   const session={id:'a',header:{createdAt:123},requestHeader:()=>({config:route})};
   const agent={id:'a',session,model:{current:()=>route}};
   let owner=agent, info={inputModalities:['text','image']};
-  const attachments={imageLimits:{maxImageBytes:50,maxMessageImageBytes:100,maxImageDimension:100,maxImagePixels:10000,mediaTypes:['image/png']},async readImage(r,s){
+  const attachments={imageLimits:{maxImageBytes:50,maxImagesPerMessage:4,maxMessageImageBytes:100,maxImageDimension:100,maxImagePixels:10000,mediaTypes:['image/png']},async readImage(r,s){
     calls.push(['attachment',r,s]);return {ref:r,data:new Uint8Array([1,2,3])};
   }};
   const services={agents:{get:id=>id==='a'?owner:undefined},attachments,llm:{async resolveModelInfo(p,m,s){calls.push(['route',p,m,s]);return info}}};
@@ -29,7 +29,7 @@ test('read emits a real DSH image block using the verified normalized reference,
   assert.deepEqual(content[1],value.image);assert.match(content[0].text,/#87 · image 2/);
   assert.deepEqual(h.calls.map(x=>x[0]),['route','flush','images','attachment','route','validate']);
   assert.deepEqual(h.calls[2].slice(1),[h.session,{action:'get',id:87,index:2},{maxSeq:123,signal:h.exec.signal}]);
-  assert.deepEqual(h.calls[3].slice(1),[ref,h.exec.signal]);assert.notEqual(h.calls[3][1],ref);
+  assert.deepEqual(h.calls[3][1],ref);assert.ok(h.calls[3][2] instanceof AbortSignal);assert.notEqual(h.calls[3][1],ref);
   assert.equal(h.calls[5][1],h.session);assert.equal(h.calls[5][2],source.witness);
   assert.equal(h.tool.isConcurrencySafe(read),false);
 });
@@ -128,4 +128,35 @@ test('Cordis creates fresh service facades on every lookup; compare original ser
     return result;
   };
   await assert.rejects(tool.execute(read,h.exec),/owning session/);
+});
+test('cancel immediately stops waiting for a non-cooperative host without releasing its active-byte-read slot early',async()=>{
+  for(const phase of ['route','bytes','witness']){
+    const h=setup();let entered,release;
+    const ready=new Promise(ok=>{entered=ok});
+    const pending=()=>new Promise(ok=>{entered();release=ok});
+    if(phase==='route')h.services.llm.resolveModelInfo=pending;
+    if(phase==='bytes')h.attachments.readImage=pending;
+    if(phase==='witness')h.runtime.validateImageWitness=pending;
+    const done=h.tool.execute(read,h.exec);await ready;
+    const denial=assert.rejects(done,{name:'AbortError'});h.signal.abort();
+    try{await Promise.race([denial,new Promise((_,no)=>{const t=setTimeout(()=>no(Error('cancel did not settle')),250);t.unref()})])}
+    finally{release()}
+  }
+  const h=setup();h.attachments.imageLimits.maxImagesPerMessage=0;
+  await assert.rejects(h.tool.execute(read,h.exec),/limits/);
+  assert.ok(!h.calls.some(x=>x[0]==='attachment'));
+});
+test('cancelled non-cooperative adapter lookups are bounded independently of Host byte reads',async()=>{
+  const release=[],controllers=[],settled=[];
+  for(let i=0;i<16;i++){
+    const h=setup();controllers.push(h.signal);
+    h.services.llm.resolveModelInfo=()=>new Promise(ok=>release.push(ok));
+    settled.push(assert.rejects(h.tool.execute(read,h.exec),{name:'AbortError'}));
+  }
+  assert.equal(release.length,16);for(const c of controllers)c.abort();
+  await Promise.all(settled);
+  const extra=setup();
+  try{await assert.rejects(extra.tool.execute(read,extra.exec),/capability checks are busy/)}
+  finally{for(const done of release)done({inputModalities:['text']})}
+  await new Promise(ok=>setImmediate(ok));await extra.tool.execute(read,extra.exec);
 });

@@ -1,0 +1,16 @@
+# Optional launch overlay only; never add to the normal profile patch list.
+# A Cordis patch's "name" is a selector, not a module replacement. Disable the
+# one-shot prompt driver and install the command-only driver separately.
+- id: headless-runner
+  disabled: true
+# The command is maintenance, not an occasion to wake a goal or deliver a
+# timer. These optional host drivers are not disabled in the saved profile.
+- id: goal-round-driver
+  name: '@deepseek-ai/dsh-goal-round-driver'
+  disabled: true
+- id: schedule
+  name: '@deepseek-ai/dsh-schedule'
+  disabled: true
+- insert:
+    - id: dsh-ctx-mod-headless-control
+      name: dsh-ctx-mod/headless-control
