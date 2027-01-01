@@ -136,7 +136,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,fixedEnvelopeRepeat,shellProof,replyTailRecovery,impossibleSwitchReserve,runtimeRebuildSwitch,softSwitchIndexBudget,clippedRetained,partialTail,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,fixedEnvelopeRepeat,serialForty,shellProof,replyTailRecovery,impossibleSwitchReserve,runtimeRebuildSwitch,softSwitchIndexBudget,clippedRetained,partialTail,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -548,6 +548,28 @@ await test('resumeCap',()=>{
   assert.equal(panel.reservedOutputTokens,1000,'panel must estimate new instance settings, not the prior request cap')
   assert.ok(!resumed.rows.some(e=>e.type==='compaction/start'||e.purpose==='compaction'),'known-fit switch needs no compaction')
   return {priorCap:28000,currentCap:first.maxTokens,window:40000,actualPressure:first.pressure,extraSummaries:0}
+})
+
+await test('serialForty',()=>{
+  // Three early automatic checkpoints in the same real session, with a
+  // process restart between each. No manual/emergency shortcut or LLM summary.
+  let firstSeq,firstRaw,checkpoints=0;
+  for(let round=1;round<=3;round++){
+    const raw='UTC timestamps are mandatory. Round '+round+': keep  double  spaces. Verify the fixture diagnostics.';
+    const flow=run('serialForty',raw,{model:'medium',commands:round===1?['/ctx-mod threshold 40%','/ctx-mod fallback off']:[],
+      extra:{raw,round,...round===3?{firstSeq}:{}}});
+    assert.equal(final(flow),'FORTY_CONTINUED');
+    assert.ok(flow.rows.find(r=>r.kind==='serial-input')?.exact);
+    const c=flow.rows.find(r=>r.kind==='serial-continuity');
+    assert.ok(c?.active&&c.requirement&&c.next&&c.booked,JSON.stringify(c));
+    assert.ok(flow.rows.filter(r=>r.kind==='request').every(r=>r.purpose==='conversation'));
+    const events=durable(),settled=events.filter(successful).length;
+    assert.equal(settled,checkpoints+1,'one durable automatic shrink for this answered range');
+    checkpoints=settled;
+    if(round===1){firstRaw=raw;firstSeq=events.find(e=>e.type==='user/message'&&e.data.content.some(b=>b.text===raw)).seq;}
+    if(round===3)assert.ok(sample(flow,'serial-original').includes(firstRaw));
+  }
+  return {threshold:16000,window:40000,automaticCheckpoints:checkpoints,originalSeq:firstSeq,rounds:3,summaryCalls:0};
 })
 
 await test('impossibleSwitchReserve',()=>{

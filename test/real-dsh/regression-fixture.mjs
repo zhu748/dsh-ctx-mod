@@ -247,6 +247,19 @@ class Adapter extends LlmAdapter{
         maxTokens:options.maxTokens,hasCheckpoint:!!checkpoint,req:checkpoint.includes(req)})
       yield* out('DYNAMIC_RETAINED');return
     }
+    if(plan.phase==='serialForty'){
+      if(normal===1){
+        trace({kind:'serial-input',exact:options.messages.some(m=>m.source?.kind==='user'&&textOf(m)===plan.raw)});
+        yield* tool('read',{file_path:'second.log',limit:1000});return
+      }
+      if(normal===2){yield* tool('ctx_ledger_append',book({text:'Confirmed '+req+'; run '+plan.round+' verified.'}));return}
+      if(normal===3){
+        trace({kind:'serial-continuity',active:checkpoint.includes('parser')||checkpoint.includes('Timestamp parser'),requirement:checkpoint.includes(req),next:checkpoint.includes(next),booked:/已记账/.test(textOf(last))});
+        if(plan.firstSeq!==undefined){yield* tool('ctx_history',{action:'read',id:plan.firstSeq,field:'text',limit:1200});return}
+      }
+      if(normal===4)result('serial-original',last);
+      yield* out('FORTY_CONTINUED');return
+    }
     if(plan.phase==='clippedRetained'){
       if(normal===1){
         let i=0;
