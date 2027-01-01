@@ -67,6 +67,11 @@ exports.verify=async({page,browser,button,lab,home,work,env,verifiedPackageFiles
     assert.equal(markdown,raw,'native sidebar received different Markdown from the durable checkpoint')
     assert.ok((await rendered.innerText()).includes('NEXT_'+stage));await rendered.getByRole('heading',{name:'进行中 / 受阻的任务'}).waitFor()
     await page.screenshot({path:path.join(lab,stage.toLowerCase()+'-sidebar.png')})
+    if(stage==='AUTO'){
+      const next=rendered.getByText(/下一步：NEXT_AUTO/).first()
+      await next.scrollIntoViewIfNeeded()
+      await page.screenshot({path:path.join(lab,'auto-next-step.png')})
+    }
     const db=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
     let audit
     try {audit=JSON.parse(db.prepare("SELECT event FROM audit WHERE json_extract(event,'$.hostCompactionId')=? AND json_extract(event,'$.phase')='success'").get(cp.data.source.compactionId).event)}
