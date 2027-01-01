@@ -191,7 +191,7 @@ class Adapter extends LlmAdapter{
       result('gate-accepted',last);trace({kind:'gate-resume',req:checkpoint.includes(req),next:checkpoint.includes(next)})
       yield* out('GATE_CONTINUED');return
     }
-    if(['bookSeed','obsoleteSystemSeed'].includes(plan.phase)){
+    if(['bookSeed','obsoleteSystemSeed','runtimeRebuildSeed'].includes(plan.phase)){
       if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
       if(normal===2){yield* tool('ctx_ledger_append',book());return}
       result('book-result',last);yield* out('BOOKED');return
@@ -213,10 +213,37 @@ class Adapter extends LlmAdapter{
         trace({kind:'provider-overflow',pressure,reserve:options.maxTokens})
         yield* fail(CONTEXT_WINDOW_EXCEEDED_CODE,'Synthetic provider rejects request envelope over capacity');return
       }
-      trace({kind:'dynamic-observed',systemMarker:options.messages.some(m=>m.role==='system'&&textOf(m).includes('DYNAMIC_SYSTEM_MARKER')),
+      const tail=await agent.session.readEvents(Math.max(0,agent.session.seq-10),agent.session.seq);
+      const registry=tail.findLast(e=>e.type==='developer/message'&&e.data.message.content.some(b=>b.type==='tool-addition'&&b.toolName==='dynamic_fixture'))?.data.message;
+      trace({kind:'dynamic-observed',registryTokens:registry?this.ctx.tokenMeter.estimateMessage(registry):0,systemMarker:options.messages.some(m=>m.role==='system'&&textOf(m).includes('DYNAMIC_SYSTEM_MARKER')),
         toolMarker:options.tools?.some(t=>t.name==='dynamic_fixture'&&t.description?.includes('DYNAMIC_TOOL_MARKER')),
         maxTokens:options.maxTokens,hasCheckpoint:!!checkpoint,req:checkpoint.includes(req)})
       yield* out('DYNAMIC_RETAINED');return
+    }
+    if(plan.phase==='clippedRetained'){
+      if(normal===1){
+        let i=0;
+        for(const [name,args] of [['read',{file_path:'second.log',limit:1}],['ctx_ledger_append',book()]]){
+          for(const chunk of tool(name,args))if(chunk.type!=='finish')yield {...chunk,index:i};
+          i++;
+        }
+        yield {type:'finish',reason:{kind:'tool-calls'}};return
+      }
+      if(normal===2){yield* clipped('KEEP_THE_ONLY_PARTIAL',1000);return}
+      yield* out('UNEXPECTED_RETRY');return
+    }
+    if(['partialCut','partialInterrupt'].includes(plan.phase)){
+      if(normal===1){yield* tool('ctx_ledger_append',book({task_id:'unfinished',text:'UNFINISHED_BOOKING'}));return}
+      if(plan.phase==='partialCut'){yield* clipped('PARTIAL_RESPONSE_MUST_STAY_RAW');return}
+      yield {type:'block-start',index:0,blockType:'text'};
+      yield {type:'text-delta',index:0,text:'PARTIAL_RESPONSE_MUST_STAY_RAW'};
+      agent.cancel({kind:'user'});return
+    }
+    if(plan.phase==='partialResume'){
+      trace({kind:'partial-raw',human:options.messages.some(m=>m.source?.kind==='user'&&textOf(m)===plan.raw),
+        assistant:options.messages.some(m=>m.role==='assistant'&&textOf(m)==='PARTIAL_RESPONSE_MUST_STAY_RAW'),
+        priorTask:checkpoint.includes(req),notBorrowed:!checkpoint.includes('UNFINISHED_BOOKING')});
+      yield* out('PARTIAL_RESUMED');return
     }
     if(plan.phase==='clipSeed'){
       if(normal===1){yield* tool('ctx_ledger_append',book());return}
@@ -439,6 +466,9 @@ export function apply(ctx){
       return {...decision,messages:decision.messages.map(m=>m.source.kind==='user'?{...m,content:[...m.content,{type:'image',attachment}]}:m)};
     });
   }
+  if(['runtimeRebuildSeed','runtimeRebuildSwitch'].includes(plan.phase))
+    ctx.get('systemPrompt').context({name:'fixture-replay-context',order:500,interpolate:false,
+      text:'RETAINED_RUNTIME_MUST_REAPPEAR '+('Static runtime projection. '.repeat(1000))});
   if(plan.phase==='obsoleteSystemSeed')ctx.get('systemPrompt').section({name:'fixture-obsolete',order:499,interpolate:false,
     text:'OLD_SYSTEM_NEEDS_REBUILD '+('Past test instruction that was provided by an earlier session-only setup. '.repeat(2400))});
   if(plan.phase==='withdrawAdmission')ctx.on('agent/pre-step',async(_payload,next)=>({...await next(),kind:'enter',messages:[]}));
@@ -464,6 +494,7 @@ export function apply(ctx){
       return next()
     })
   }
+  if(plan.phase==='impossibleSwitchReserve')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:40000}));
   if(plan.phase==='lateSwitchControls')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:30000}))
   if(plan.phase==='priorExplicitCap')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:28000}))
   if(plan.phase==='lateCap'){

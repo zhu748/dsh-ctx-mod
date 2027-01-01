@@ -2,12 +2,15 @@ import {readSurfaceEvents,routeTools,toolDeclarations} from './policy.js';
 
 // Captures the actual presentation the host is already assembling; don't
 // trigger a second assembly (context providers may have side effects).
-export function capturePresentation(assembly,context,initial,renderPrompt) {
+export function capturePresentation(assembly,context,initial,renderPrompt,renderContextSections) {
   if(!context?.session||!context.toolStep)return null;
   const complete=initial?.sections?.find(x=>x.complete);
   const sections=complete?[complete]:assembly.sections;
   return {
     route:context.modelSelection,
+    // A pure render of the already accepted assembly, invoked only if the
+    // host must replay a previously shadowed runtime-context snapshot.
+    ...(renderContextSections?{runtimeSections:()=>renderContextSections(assembly)}:{}),
     tools:toolDeclarations(context.toolStep.declarations),
     sections:sections.map(section=>({
       name:section.name,order:section.order,retire:!!section.retire,complete:!!section.complete,
@@ -103,10 +106,37 @@ export async function systemDelta(meter,session,planned,signal) {
   return inputs.length?meter.estimateMessage(sysBlock(inputs)):0;
 }
 
-export async function nextPressure(ctx,agent,header,admission,planned,signal,rebuild=false) {
+// When a previous request header exists, DSH's buildRequest appends one
+// additional developer message for added/removed tool *names*. Pricing the
+// new schemas in the header alone misses that message. A first-ever header
+// and description-only changes do not create a registry delta.
+function registryDelta(meter,previous,declarations){
+  if(!previous||!Array.isArray(declarations))return 0;
+  const before=new Set((previous.tools??[]).map(t=>t.name)),after=new Set(declarations.map(t=>t.name));
+  const content=[];
+  for(const toolName of after)if(!before.has(toolName))content.push({type:'tool-addition',toolName});
+  for(const toolName of before)if(!after.has(toolName))content.push({type:'tool-removal',toolName});
+  return content.length?meter.estimateMessage({role:'developer',content}):0;
+}
+
+export async function nextPressure(ctx,agent,header,admission,planned,signal,rebuild=false,restoreRuntime=false) {
   const projectedHeader=planned?.tools?routeTools(header,planned.tools):header;
   const measure=ctx.tokenMeter.measure(agent.session,projectedHeader);
+  const registryDeltaTokens=registryDelta(ctx.tokenMeter,agent.session.requestHeader?.(),planned?.tools);
   const {admissionTokens,imageRepriceTokens}=priceAdmissions(ctx,projectedHeader?.config,admission??[],agent.session);
+  let runtimeReplayTokens=0;
+  if(restoreRuntime&&planned?.runtimeSections&&!admission?.some(m=>m.source?.kind==='runtime-context')){
+    // DSH RuntimeContextProjection.project reasserts the current facts (or
+    // explicitly clears them) when their previous node was shadowed. The
+    // earlier pre-step claim need not contain an update: it was still live
+    // on that surface. Do not refresh or call context providers a second time.
+    const sections=planned.runtimeSections();
+    const body=sections.map(s=>s.text).join('\n\n').replace(/<\/system-reminder\s*>/gi,t=>'<\\'+t.slice(1));
+    const text=sections.length?
+      '<system-reminder>\nThe following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.\n\n'+body+'\n</system-reminder>':
+      '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>';
+    runtimeReplayTokens=ctx.tokenMeter.estimateMessage(modelBlock(text));
+  }
   let systemDeltaTokens;
   if(rebuild&&planned?.sections){
     // After a logged summary, DSH replaces (not appends to) its system head
@@ -117,8 +147,8 @@ export async function nextPressure(ctx,agent,header,admission,planned,signal,reb
     const text=planned.sections.filter(s=>!s.retire&&s.text.trim()).map(s=>s.text);
     systemDeltaTokens=(text.length?ctx.tokenMeter.estimateMessage(sysBlock(text)):0)-prior;
   }else systemDeltaTokens=await systemDelta(ctx.tokenMeter,agent.session,planned,signal);
-  return {header:projectedHeader,measure,admissionTokens,imageRepriceTokens,systemDeltaTokens,
-    projectedTokens:Math.max(0,measure.totalTokens+admissionTokens+imageRepriceTokens+systemDeltaTokens),
+  return {header:projectedHeader,measure,admissionTokens,imageRepriceTokens,systemDeltaTokens,registryDeltaTokens,runtimeReplayTokens,
+    projectedTokens:Math.max(0,measure.totalTokens+admissionTokens+imageRepriceTokens+systemDeltaTokens+registryDeltaTokens+runtimeReplayTokens),
     projectionSource:planned?'next-step-captured':'last-envelope-plus-admission'};
 }
 

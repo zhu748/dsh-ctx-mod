@@ -63,7 +63,7 @@ export async function readSurfaceEvents(session, seqs, signal) {
   }
   return bySeq;
 }
-export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true, signal) {
+export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true, signal, {nativeIdle=false}={}) {
   const seqs = [...session.surface.nodes];
   if (!seqs.length) return null;
   const matches = () => seqs.length===session.surface.nodes.length && seqs.every((s,i)=>session.surface.nodes[i]===s);
@@ -75,15 +75,46 @@ export async function answeredSpan(session, measurement, balancedAfter, keepUnre
   const isReply=i=>events.get(seqs[i]).type==='assistant/message'&&session.deriveEventMessage(events.get(seqs[i]))!==null;
   const ai=seqs.findLastIndex((_seq,i)=>isReply(i)), ti=seqs.findLastIndex(seq=>events.get(seq).type==='tool/result');
   const unread=keepUnread&&ai>=0&&ti>=ai&&balancedAfter(session,seqs[ti])?ai:undefined;
+  // DSH can put a visible but unfinished reply on the surface after
+  // cancellation or an output cap. A visible block is not proof the user
+  // got an answer. If no later completed answer supersedes it, keep the
+  // whole unfinished exchange (including tool steps and the exact prompt).
+  let partial=false,through=seqs.length-1;
+  for(let i=seqs.length-1;i>=first;i--){
+    const ev=events.get(seqs[i]);
+    if(ev.type!=='assistant/message')continue;
+    const data=ev.data,finish=data?.stream?.findLast(r=>r?.type==='chunk'&&r.chunk?.type==='finish')?.chunk.reason;
+    if(data?.interrupted===true||finish?.kind==='max-tokens'){partial=true;through=first-1;continue;}
+    const message=session.deriveEventMessage(ev);
+    if(!message||message.content?.some(b=>b.type==='tool-call'))continue;
+    if(partial)through=i;
+    break;
+  }
   for(let cutoff=unread??seqs.length;cutoff>first;cutoff--){
     const i=cutoff-1, ev=events.get(seqs[i]);
     const answered=isReply(i)||ev.type==='tool/result'||(cutoff===unread&&!(ev.type==='user/message'&&ev.data?.source?.kind==='compact-checkpoint'));
-    if(answered&&balancedAfter(session,seqs[i]))return {
+    if(!answered||!balancedAfter(session,seqs[i]))continue;
+    if(i>through){
+      // Unlike automatic compactRegion, DSH idle maintenance chose its
+      // range before invoking us; never render a smaller prefix to replace
+      // its larger region. Refuse rather than quietly consume a partial.
+      if(nativeIdle)throw Error('原生手动选区包含未完成的回复；完整保留原始请求与部分回复，请先继续该任务');
+      continue;
+    }
+    return {
       start:seqs[first],end:seqs[i],seqs:seqs.slice(first,i+1),
       tokens:measurement.nodes.slice(first,i+1).reduce((a,v)=>a+v.tokens,0)
     };
   }
   return null;
+}
+// Snapshot the real suffix, not all chronological events after the cut.
+// A high checkpoint seq can physically precede a retained old node.
+export function withRetained(session,span) {
+  const nodes=session.surface.nodes,at=nodes.indexOf(span.start);
+  if(at<0||!span.seqs.length||span.seqs.at(-1)!==span.end||
+    span.seqs.some((seq,i)=>nodes[at+i]!==seq))throw Error('已选区域在准备交接时改变，保留上下文');
+  return {...span,retainedSeqs:nodes.slice(at+span.seqs.length)};
 }
 export function explicitRange(session,measurement,start,end){
   const seqs=[...session.surface.nodes], a=seqs.indexOf(start), b=seqs.indexOf(end);
@@ -134,8 +165,12 @@ export function causeText(error) {
 const HOUR=3600000, KEPT_TIMES=64;
 export const windowCounterState={
   key:'dsh-ctx-mod/window-counters',
-  init:()=>({window:1,requests:0,times:[],discardedMax:null,needsSystemRebuild:false}),
+  init:()=>({window:1,requests:0,times:[],discardedMax:null,needsSystemRebuild:false,runtimeSeq:null,needsRuntimeRestore:false}),
   apply(state,event){
+    if(event.type==='user/message'&&event.data?.source?.kind==='runtime-context')
+      return {...state,runtimeSeq:event.seq,needsRuntimeRestore:false};
+    if(Number.isSafeInteger(state.runtimeSeq)&&event.surfaceOp?.op==='replace'&&event.sourceEventSeqs?.includes(state.runtimeSeq))
+      state={...state,runtimeSeq:null,needsRuntimeRestore:true};
     if(event.type==='compaction/summary'||event.type==='system/message'&&!Array.isArray(event.data?.message?.source?.sections))
       return state.needsSystemRebuild?state:{...state,needsSystemRebuild:true};
     if(event.type==='system/message'&&event.data.message.source.reset)

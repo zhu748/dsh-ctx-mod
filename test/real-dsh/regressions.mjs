@@ -135,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,shellProof,replyTailRecovery,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,shellProof,replyTailRecovery,impossibleSwitchReserve,runtimeRebuildSwitch,softSwitchIndexBudget,clippedRetained,partialTail,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -366,6 +366,7 @@ await test('dynamicEnvelope',()=>{
   assert.ok(seen?.systemMarker&&seen.toolMarker&&seen.hasCheckpoint&&seen.req,'real provider saw both new declarations and preserved old requirement')
   const confirm=run('report','Verify audit after changing the actual request envelope.',{model:'medium',commands:['/ctx-mod json']})
   const log=status(confirm).logs.find(x=>x.phase==='success'&&x.trigger==='pressure')
+  assert.ok(seen.registryTokens>0);assert.equal(log?.registryDeltaTokens,seen.registryTokens,'include actual DSH developer message for changed tool names');
   assert.ok(log?.systemDeltaTokens>10000&&log.projectedBefore>=log.thresholdTokens&&log.projectedAfter<40000,'actual system contribution accounted in trigger')
   return {existing:before.usedTokens,estimatedNewSystem:log.systemDeltaTokens,projectedBefore:log.projectedBefore,projectedAfter:log.projectedAfter,sent:traceKind(next,'request')[0].pressure}
 })
@@ -514,6 +515,84 @@ await test('resumeCap',()=>{
   assert.equal(panel.reservedOutputTokens,1000,'panel must estimate new instance settings, not the prior request cap')
   assert.ok(!resumed.rows.some(e=>e.type==='compaction/start'||e.purpose==='compaction'),'known-fit switch needs no compaction')
   return {priorCap:28000,currentCap:first.maxTokens,window:40000,actualPressure:first.pressure,extraSummaries:0}
+})
+
+await test('impossibleSwitchReserve',()=>{
+  run('report','Previous route active.',{commands:['/ctx-mod fallback off','/ctx-mod threshold 40%']});
+  const old=durable().findLast(e=>e.type==='request/header').data.header;
+  const raw='Do not dispatch this when the requested reserve is the whole target window.';
+  const flow=run('impossibleSwitchReserve',raw,{model:'medium',allowTurnFailure:true}),rows=durable();
+  assert.equal(flow.reason?.error?.code,'MODEL_SWITCH_COMPACTION_FAILED',JSON.stringify(flow.reason));
+  assert.equal(traceKind(flow,'request').length,0);
+  assert.deepEqual(rows.findLast(e=>e.type==='request/header').data.header,old);
+  const splices=rows.filter(e=>e.type==='agent/inbox/spliced'&&e.data.inserted.some(m=>m.content.some(b=>b.text===raw)));
+  assert.equal(splices.length,2,'late cap failure restores the human admission exactly once');
+  assert.ok(!rows.some(e=>e.type==='user/message'&&e.data.content.some(b=>b.text===raw)));
+  return {window:40000,reserve:40000,calls:0,unsubmittedPromptRestored:true};
+})
+
+await test('runtimeRebuildSwitch',()=>{
+  run('runtimeRebuildSeed','UTC timestamps are mandatory. Read and book the diagnostic.',{
+    commands:['/ctx-mod fallback off','/ctx-mod threshold 40%']});
+  const previous=durable().findLast(e=>e.type==='request/header').data.header;
+  const raw='Keep this queued while the small route cannot fit its runtime snapshot.';
+  const flow=run('runtimeRebuildSwitch',raw,{model:'tiny',allowTurnFailure:true});
+  assert.ok(flow.rows.some(r=>r.type==='compaction/end'&&!r.error),'older booked work was successfully condensed');
+  assert.equal(flow.reason?.error?.code,'MODEL_SWITCH_COMPACTION_FAILED',JSON.stringify(flow.reason));
+  assert.equal(traceKind(flow,'request').length,0,'the forthcoming DSH runtime replay alone already makes this route too small');
+  assert.deepEqual(durable().findLast(e=>e.type==='request/header').data.header,previous);
+  assert.ok(!durable().some(e=>e.type==='user/message'&&e.data.content.some(b=>b.text===raw)));
+  return {previousRoutePreserved:true,targetWindow:12000,extraSummaryCalls:0,conversationCallsOnTarget:0};
+})
+
+await test('softSwitchIndexBudget',()=>{
+  run('report','Keep it brief.',{commands:['/ctx-mod fallback on','/ctx-mod threshold 40%']});
+  const raw='SWITCH_INTACT '+('Entire incoming record remains fitting. '.repeat(1150));
+  const flow=run('report',raw,{model:'medium',allowTurnFailure:true});
+  assert.equal(flow.reason?.kind,'completed','soft pressure alone must not deny an otherwise fitting model selection: '+JSON.stringify(flow.reason));
+  const request=traceKind(flow,'request')[0];
+  assert.ok(request&&request.model==='medium'&&request.pressure>=16000&&request.pressure+request.maxTokens<40000);
+  assert.ok(flow.rows.some(r=>r.type==='compaction/end'&&r.error?.includes('恢复索引已占满预算')), 'no safe fallback room below the soft trigger');
+  assert.equal(traceKind(flow,'request').length,1);
+  assert.ok(!flow.rows.some(r=>r.type==='compaction/summary'));
+  return {pressure:request.pressure,threshold:16000,outputReserve:request.maxTokens,keptOriginalSurface:true,extraSummaryCalls:0};
+})
+
+await test('clippedRetained',()=>{
+  const flow=run('clippedRetained','UTC timestamps are mandatory. '+('Original evidence: preserve each row. '.repeat(1200)),
+    {model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%'],allowTurnFailure:true});
+  const events=durable(),message=events.findLast(e=>e.type==='assistant/message');
+  assert.equal(flow.reason?.kind,'max-tokens','wait for a partial without sacrificing it to an ineligible template: '+JSON.stringify(flow.reason));
+  assert.equal(message.data.message.content[0].text,'KEEP_THE_ONLY_PARTIAL');
+  assert.equal(traceKind(flow,'request').length,2);
+  assert.ok(!events.some(e=>e.type==='compaction/start'));
+  return {nativeParallelTools:2,partialPreserved:true,additionalCalls:0};
+})
+
+await test('partialTail',()=>{
+  const verified=[];
+  for(const phase of ['partialCut','partialInterrupt']){
+    sid=undefined;
+    // Two actual CLI turns and a fresh host instance. The partial turn has
+    // already booked live work; neither the user text nor its partial reply
+    // may be reclassified as completed merely because both are model-visible.
+    run('clipSeed','UTC timestamps are mandatory. '+('Older settled application record. '.repeat(1600)),{
+      model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']});
+    const raw='Current incomplete question? '+('raw  body; '.repeat(1800))+'UNFINISHED_END';
+    run(phase,raw,{model:'medium',allowTurnFailure:true});
+    const row=durable().findLast(e=>e.type==='assistant/message');
+    assert.equal(row?.data.message.content[0].text,'PARTIAL_RESPONSE_MUST_STAY_RAW');
+    if(phase==='partialInterrupt')assert.equal(row.data.interrupted,true);
+    const manual='/ctx-mod emergency confirm';
+    const flow=run('partialResume','Continue the unfinished task.',{model:'medium',
+      commands:[manual,'/ctx-mod threshold 40%'],allowCommandFailure:[manual],extra:{raw}});
+    assert.equal(command(flow,manual)?.kind,'error','native idle range would swallow a partial reply; decline that range');
+    const observed=flow.rows.find(r=>r.kind==='partial-raw');
+    assert.ok(observed?.human&&observed.assistant&&observed.priorTask&&observed.notBorrowed,JSON.stringify(observed));
+    assert.equal(traceKind(flow,'request').filter(r=>r.purpose!=='conversation').length,0);
+    verified.push({phase,rawRetained:true});
+  }
+  return {verified};
 })
 
 await test('clippedOrder',()=>{

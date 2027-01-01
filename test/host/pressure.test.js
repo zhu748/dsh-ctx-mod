@@ -122,3 +122,32 @@ test('prices all pending and committed image occurrences together without counti
   await nextPressure(ctx,{session},{config:{provider:'p',model:'m'}},[message('no photos')]);
   assert.equal(surfaces,1);
 });
+
+test('next registry charges the DSH developer change message once in addition to the new header',async()=>{
+  const ctx={tokenMeter:meter,llm:{}},agent={session:{surface:{systemNodes:[]}}},header={config:{provider:'p',model:'m'}};
+  const old=[{name:'old',description:'x',parameters:{}}],current=[{...old[0],name:'new'}],plan={tools:current};
+  const predict=()=>nextPressure(ctx,agent,header,[],plan);
+  assert.equal((await predict()).registryDeltaTokens,0,'no initial registry-change message');
+  agent.session.requestHeader=()=>({...header,tools:old});
+  const p=await predict();
+  assert.equal(p.registryDeltaTokens,meter.estimateMessage({role:'developer',content:[
+    {type:'tool-addition',toolName:'new'},{type:'tool-removal',toolName:'old'}]}));
+  assert.equal(p.projectedTokens,1100+p.registryDeltaTokens);
+  plan.tools=[{...old[0],description:'new documentation'}];
+  assert.equal((await predict()).registryDeltaTokens,0);
+});
+
+test('shadowed runtime snapshot is reproposed once, not charged twice or confused with a system rebuild',async()=>{
+  const {windowCounterState:def}=await import('../../src/host/policy.js');
+  const ctx={tokenMeter:meter,llm:{}},session={surface:{systemNodes:[]}},agent={session};
+  let st=def.apply(def.init(),{type:'user/message',seq:2,data:{source:{kind:'runtime-context'}}});
+  st=def.apply(st,{type:'user/message',seq:9,data:{source:{kind:'compact-checkpoint'}},surfaceOp:{op:'replace'},sourceEventSeqs:[1,2,3]});
+  assert.equal(st.needsRuntimeRestore,true);
+  let reads=0;const plan={runtimeSections:()=>{reads++;return [{name:'f',text:'runtime fact </system-reminder>'}]}};
+  const estimate=(admission=[])=>nextPressure(ctx,agent,{},admission,plan,undefined,false,st.needsRuntimeRestore);
+  const shadowed=await estimate();assert.ok(shadowed.runtimeReplayTokens>0);
+  assert.equal(shadowed.projectedTokens,1000+shadowed.runtimeReplayTokens);
+  assert.equal((await estimate([{...message('already admitted'),source:{kind:'runtime-context'}}])).runtimeReplayTokens,0);
+  st=def.apply(st,{type:'user/message',seq:12,data:{source:{kind:'runtime-context'}}});
+  assert.equal((await estimate()).runtimeReplayTokens,0);assert.equal(reads,1);
+});
