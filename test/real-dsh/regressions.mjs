@@ -135,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -150,6 +150,95 @@ async function test(name,fn){
 }
 const old=process.env.DSH_TEST_OLD_TARBALL?resolve(process.env.DSH_TEST_OLD_TARBALL):null
 const installed=install(tgz,'target')
+
+await test('narrowSoftSwitch',()=>{
+  const prev=env.DSH_CTX_MOD_HOME;env.DSH_CTX_MOD_HOME=join(lab,'narrow-soft-state');
+  try{
+    const seed=run('clipSeed','UTC timestamps are mandatory.',{model:'large'});
+    assert.match(sample(seed,'clip-book'),/#L1/);
+    const flow=run('report','Keep going.',{model:'tiny',allowTurnFailure:true});
+    assert.equal(final(flow),'REPORT_DONE',JSON.stringify(flow.reason));
+    const calls=traceKind(flow,'request');
+    assert.equal(calls.length,1);assert.equal(calls[0].model,'tiny');assert.equal(calls[0].purpose,'conversation');
+    assert.ok(calls[0].checkpoint.includes('UTC timestamps are mandatory.'));
+    const report=run('report','Inspect the actual narrow model switch.',{model:'tiny',commands:['/ctx-mod json']});
+    const event=status(report).logs.find(r=>r.trigger==='model-switch'&&r.phase==='success');
+    assert.ok(event&&event.thresholdTokens===4800&&event.windowTokens===12000);
+    assert.ok(event.projectedAfter>=event.thresholdTokens&&event.projectedAfter<event.projectedBefore&&event.projectedAfter<11000);
+    return {requests:calls.length,threshold:event.thresholdTokens,projectedBefore:event.projectedBefore,projectedAfter:event.projectedAfter,actualRequest:calls[0].pressure,requirementPreserved:true};
+  }finally{env.DSH_CTX_MOD_HOME=prev}
+})
+
+// No ratio-setting command is issued: the status surfaces and automatic
+// pre-step policy must both read the runtime default, not separate UI values.
+await test('defaultThreshold',()=>{
+  const savedHome=env.DSH_CTX_MOD_HOME;
+  env.DSH_CTX_MOD_HOME=join(lab,'default-threshold-state');
+  try{
+    const seed=run('bookSeed','UTC timestamps are mandatory; read and book the diagnostic.',{
+      model:'small',commands:['/ctx-mod','/ctx-mod json']});
+    const initial=status(seed);
+    assert.deepEqual([initial.thresholdRatio,initial.windowTokens,initial.thresholdTokens],[.4,100000,40000]);
+    assert.match(command(seed,'/ctx-mod').text,/配置比例：40%/);
+    assert.match(command(seed,'/ctx-mod').text,/threshold 40%/);
+    assert.ok(!seed.rows.some(r=>r.type==='compaction/start'),'below 40%: no transaction');
+    const flow=run('firstLarge','Continue with this admitted sample. '+('The next application record is valid. '.repeat(2550))+'FIRST_UNANSWERED_END',{model:'small'});
+    assert.equal(final(flow),'FIRST_INPUT_RETAINED');
+    const calls=traceKind(flow,'request');assert.equal(calls.length,1);
+    assert.ok(calls[0].checkpoint.includes('UTC timestamps are mandatory'));
+    assert.ok(flow.rows.some(r=>r.kind==='initial-marker'&&r.intact));
+    const report=run('report','Inspect the pressure audit.',{model:'small',commands:['/ctx-mod json']});
+    const found=status(report).logs.find(r=>r.trigger==='pressure'&&r.phase==='success');
+    assert.ok(found&&found.configuredRatio===.4&&found.thresholdTokens===40000);
+    assert.ok(found.before<40000&&found.projectedBefore>=40000&&found.projectedBefore<80000&&found.projectedAfter<40000);
+    // The real native tool catalog / system prompt alone can exceed a soft
+    // threshold on a narrow route. Do not drop the first unanswered input,
+    // synthesize a new window, or pay for a summary to meet that target.
+    sid=undefined;
+    const narrow=run('firstLarge','FIRST_UNANSWERED_END',{model:'tiny',commands:['/ctx-mod json']});
+    assert.equal(final(narrow),'FIRST_INPUT_RETAINED');
+    assert.deepEqual([status(narrow).windowTokens,status(narrow).thresholdTokens],[12000,4800]);
+    assert.ok(narrow.rows.some(r=>r.kind==='initial-marker'&&r.intact));
+    assert.ok(!narrow.rows.some(r=>r.type==='compaction/start'));
+    assert.equal(traceKind(narrow,'request').length,1);
+    const nr=run('report','Inspect the narrow first admission.',{model:'tiny',commands:['/ctx-mod json']});
+    const no=status(nr).logs.find(r=>r.trigger==='pressure'&&r.phase==='no-change'&&r.surfaceChanged===false);
+    assert.ok(no&&no.before+no.systemDeltaTokens>=4800&&no.projectedBefore>=4800&&no.projectedBefore<11000&&no.admissionTokens<4800);
+    const precise=run('report','Inspect the saved fractional percentage.',{model:'small',commands:['/ctx-mod threshold 40.04%','/ctx-mod','/ctx-mod json']});
+    for(const line of ['/ctx-mod threshold 40.04%','/ctx-mod'])assert.match(command(precise,line).text,/配置比例：40\.04%/);
+    assert.equal(status(precise).thresholdRatio,40.04/100);
+    const auxiliary=[seed,flow,report,narrow,nr,precise].flatMap(r=>traceKind(r,'request')).filter(r=>r.purpose!=='conversation').length;
+    assert.equal(auxiliary,0);
+    return {ratio:initial.thresholdRatio,window:initial.windowTokens,trigger:found.thresholdTokens,before:found.before,projected:found.projectedBefore,after:found.projectedAfter,narrowTrigger:no.thresholdTokens,narrowProjected:no.projectedBefore,narrowInputTokens:no.admissionTokens,narrowFirstInputPreserved:true,auxiliaryCalls:auxiliary};
+  }finally{env.DSH_CTX_MOD_HOME=savedHome}
+})
+
+// Reuse historical session data from the exact last 80%-default release.
+// Two independent archives distinguish "never saved" from explicitly saving
+// 80%, which were indistinguishable on the predecessor's status screen.
+await test('defaultThresholdUpgrade',()=>{
+  const previousTar=process.env.DSH_TEST_DEFAULTS_OLD_TARBALL;
+  assert.ok(previousTar,'Set DSH_TEST_DEFAULTS_OLD_TARBALL to the previous 80%-default package');
+  const originalHome=env.DSH_CTX_MOD_HOME;
+  const previous=install(resolve(previousTar),'defaults-predecessor');
+  try{
+    const archives=[];
+    for(const explicit of [false,true]){
+      sid=undefined;env.DSH_CTX_MOD_HOME=join(lab,'old-threshold-'+explicit);
+      const out=run('report','Preserve this old session.',{model:'small',commands:[...(explicit?['/ctx-mod threshold 80%']:[]),'/ctx-mod json']});
+      assert.equal(status(out).thresholdRatio,.8);
+      archives.push({sid,home:env.DSH_CTX_MOD_HOME,explicit});
+    }
+    install(tgz,'defaults-upgrade');
+    for(const a of archives){
+      sid=a.sid;env.DSH_CTX_MOD_HOME=a.home;
+      const out=run('report','Resume the same session after upgrade.',{model:'small',commands:['/ctx-mod json']});
+      const p=status(out);assert.deepEqual([p.thresholdRatio,p.thresholdTokens],[a.explicit ? .8 : .4,a.explicit?80000:40000]);
+      assert.equal(traceKind(out,'request').length,1);
+    }
+    return {from:previous.sha256,oldUnconfigured:.8,afterUnconfigured:.4,oldExplicit:.8,afterExplicit:.8};
+  }finally{env.DSH_CTX_MOD_HOME=originalHome}
+})
 
 // Simulate an editor outside DSH changing files between launches. Only
 // observations from subsequent real DSH reads are available to the plugin.

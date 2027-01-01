@@ -28,7 +28,7 @@ async function main(){
  const switchModel=()=>{sel={next:{provider:'test',model:'small'}};for(const f of listeners)f()}
  const byId={s1:{displayTitle:'A',retainedBy:{mainView:1}},s2:{displayTitle:'B',retainedBy:{mainView:0}}}
  const sessionList={ids:['s1','s2'],byId}
- let ratio=.8,saver,records=[],logs=[],malformed=false,denied=false,archiveFault=false,olderFault=false,hasMore=false,allowed=true, fallback={s1:false,s2:false}
+ let ratio=.4,saver,records=[],logs=[],malformed=false,denied=false,archiveFault=false,olderFault=false,hasMore=false,allowed=true, fallback={s1:false,s2:false}
  let oldRows=[],integrity=null,holdSnapshot,releaseSnapshot,extraStatus={}
  const auditPage=(rows,hasMore=false)=>({rows,hasMore,nextBeforeId:hasMore?rows.at(-1)?.auditId:null,integrityNotice:integrity})
  const props={view:'page',t:k=>dict[k],modelSource:id=>source,useSessions:select=>select(sessionList),useSessionAccess:()=>allowed,
@@ -55,13 +55,13 @@ async function main(){
  let r;await act(async()=>{r=create(h(component,props));await tick()})
  const button=(label)=>r.root.findAllByType('button').find(b=>b.props.children===label)
  const input=()=>r.root.findByType('input')
- assert.equal(input().props.value,'80')
+ assert.equal(input().props.value,'40')
  await act(async()=>{input().props.onChange({target:{value:'63'}});await tick()})
  await act(async()=>{r.root.findByType('form').props.onSubmit({preventDefault(){}});await tick()})
  assert.ok(saver);assert.ok(input().props.disabled)
- assert.ok(records.includes('write:s1:/ctx-mod threshold 63% if 0.8'))
+ assert.ok(records.includes('write:s1:/ctx-mod threshold 63% if 0.4'))
  await act(async()=>{switchModel();await tick()})
- assert.equal(input().props.value,'80');assert.ok(input().props.disabled)
+ assert.equal(input().props.value,'40');assert.ok(input().props.disabled)
  await act(async()=>{saver();await tick();await tick()})
  assert.equal(input().props.value,'63');assert.equal(input().props.disabled,false)
  assert.ok(records.includes('read:s1:0.63:small'))

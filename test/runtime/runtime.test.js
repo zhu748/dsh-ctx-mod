@@ -71,10 +71,24 @@ test('chunk gap and read interruption do not ratchet cursor; safe retry; orphan 
 })
 test('settings validated, immediately visible from another connection; scope path and file privacy',async t=>{
  const {r,dir}=setup(t),r2=createRuntime(dir);try{
- assert.equal(r.getSettings().thresholdRatio,0.8);for(const invalid of [NaN,Infinity,'50%',0,1,null])assert.throws(()=>r.setSettings({thresholdRatio:invalid}))
+ assert.equal(r.getSettings().thresholdRatio,0.4);for(const invalid of [NaN,Infinity,'50%',0,1,null])assert.throws(()=>r.setSettings({thresholdRatio:invalid}))
  r.setSettings({thresholdRatio:0.25});assert.equal(r2.getSettings().thresholdRatio,0.25);if(process.platform!=='win32')assert.equal(statSync(join(dir,'state.sqlite')).mode&0o777,0o600)
  assert.throws(()=>defaultRoot({DSH_CTX_MOD_HOME:'relative'}))
  }finally{r2.close()}
+})
+test('missing threshold stays unset across restarts; explicit old default survives reopen and stale CAS',t=>{
+ const {r,dir}=setup(t),s=Session()
+ r.setSettings({summaryFallback:true},s);r.close()
+ const stored=()=>{
+   const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true})
+   try{return db.prepare('SELECT ratio FROM prefs WHERE singleton=1').get()?.ratio}finally{db.close()}
+ }
+ assert.equal(stored(),undefined)
+ assert.deepEqual(r.getSettings(s),{thresholdRatio:.4,summaryFallback:true})
+ assert.throws(()=>r.setSettings({thresholdRatio:.63,expectedThresholdRatio:.8},s),/另一客户端/)
+ r.close();assert.equal(stored(),undefined)
+ r.setSettings({thresholdRatio:.8,expectedThresholdRatio:.4},s);r.close()
+ assert.equal(stored(),.8);assert.equal(r.getSettings(Session('other')).thresholdRatio,.8)
 })
 test('concurrent appends allocate distinct ledger numbers',async t=>{
  const {r,dir}=setup(t),r2=createRuntime(dir),s=Session();s.user('记录每个阶段');try{
@@ -584,12 +598,12 @@ test('empty session settings, audit and deletion enforce birth identity before r
  assert.throws(()=>r.getSettings(other),mismatch)
  assert.throws(()=>r.setSettings({thresholdRatio:.15},other),mismatch)
  assert.throws(()=>r.audit(other,{attempt:'WRONG',phase:'no-change'}),mismatch)
- await assert.rejects(r.logsPage(other),mismatch);assert.equal(r.getSettings().thresholdRatio,.8)
+ await assert.rejects(r.logsPage(other),mismatch);assert.equal(r.getSettings().thresholdRatio,.4)
  assert.equal((await r.logsPage(first)).rows.length,0)
  await r.deleteSession(first.id)
  assert.throws(()=>r.getSettings(first),deleted);assert.throws(()=>r.setSettings({thresholdRatio:.2},first),deleted)
  assert.throws(()=>r.audit(first,{attempt:'DELETED',phase:'start'}),deleted)
- await assert.rejects(r.logsPage(first),deleted);assert.equal(r.getSettings().thresholdRatio,.8)
+ await assert.rejects(r.logsPage(first),deleted);assert.equal(r.getSettings().thresholdRatio,.4)
 })
 test('legacy fallback opt-in without any recorded birth is never inherited by the next same-id session',async t=>{
  const {r,dir}=setup(t),s=Session('unbound')

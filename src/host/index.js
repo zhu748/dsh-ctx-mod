@@ -1,3 +1,4 @@
+import {DEFAULT_THRESHOLD_PERCENT} from '../settings.js';
 import {randomUUID} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic';
@@ -13,7 +14,7 @@ import {panelText,logList} from './presentation.js';
 
 const scope=new AsyncLocalStorage();
 const routeKey=s=>s?.provider&&s?.model?JSON.stringify([s.provider,s.model]):null;
-const usage='/ctx-mod | /ctx-mod threshold 80% | /ctx-mod logs | /ctx-mod compact | /ctx-mod switch | /ctx-mod fallback on|off | /ctx-mod emergency confirm | /ctx-mod revoke <decision-id> <correction-seq>';
+const usage='/ctx-mod | /ctx-mod threshold '+DEFAULT_THRESHOLD_PERCENT+' | /ctx-mod logs | /ctx-mod compact | /ctx-mod switch | /ctx-mod fallback on|off | /ctx-mod emergency confirm | /ctx-mod revoke <decision-id> <correction-seq>';
 const sentence='The last compaction did not complete. Read ctx_ledger_read, verify current work, and record missing evidence with ctx_ledger_append. The old context was not deliberately discarded.';
 const why=e=>causeText(e);
 

@@ -1,8 +1,9 @@
+import {DEFAULT_THRESHOLD_RATIO,DEFAULT_THRESHOLD_PERCENT} from '../settings.js';
 import {hostRead} from '../performance/host-read.js';
 
 // DSH routes may change within a session. Never estimate an unknown model's window.
 export function parseThreshold(value) {
-  if (typeof value !== 'string' || !/^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(value)) throw Error('阈值格式错误：例如 80% 或 0.8');
+  if (typeof value !== 'string' || !/^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(value)) throw Error('阈值格式错误：例如 '+DEFAULT_THRESHOLD_PERCENT+' 或 '+DEFAULT_THRESHOLD_RATIO);
   const ratio = value.endsWith('%') ? Number(value.slice(0,-1))/100 : Number(value);
   if (!Number.isFinite(ratio) || ratio < 0.05 || ratio > 0.95) throw Error('阈值范围为 5%–95%（0.05–0.95）');
   return ratio;

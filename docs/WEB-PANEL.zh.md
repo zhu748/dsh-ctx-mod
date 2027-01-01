@@ -21,7 +21,7 @@
 - `test/panel/client.test.js`：原生插槽、严格描述符、读取与写入边界、错误契约、稳定分页游标和跨页校验、从有效 PTC 配置派生/拒绝不安全配置。
 - `test/panel/remote-host.cjs`：真实官方 Typert Gateway、RemoteAccess 与合成 Peer，验证 owner 可读两个接口、非 owner 默认被拒且即使人工构造临时授权也拒绝、非法游标/会话 ID 拒绝及不会自动激活冷会话。独立临时 Context，不改任何真实账户权限。
 - `test/panel/react-race.cjs`：真实 React 19 + 可控模拟 RPC，复现延迟写期间切换模型，写完成后确实刷新最新值；失败后立即回读审计；异常日志结构不崩溃且禁用旧控件；回退按钮确认、会话隔离。
-- `test/panel/web-e2e.cjs`：真实的官方 DSH Web、真实 Chromium，脚本化本地模型。检测非法比例、保存 80%→63% 并读回 160,000→126,000、空会话手动压缩 no-change 0→0 与宿主 SQLite 审计一致，以及界面回退开关；故意创建无账本的非空会话，手动压缩失败后，面板自动回读 failure；第二独立真实浏览器编辑旧 63% 时第一个浏览器改为 64%，旧客户端的 CAS 写入被宿主拒绝并回读 64%；检查专用读 RPC 不生成 `/ctx-mod json` 聊天节点。v0.3 新增真实原生模型选择器跨客户端 large → small → large、过期手动回退许可拒绝（无摘要调用）、20 条以上稳定分页与浏览器本地 JSON 下载对照 SQLite、原生确认删除独立会话且另一会话仍在。这个验收不是实际外部模型推理测试。v0.2 历史证据见 [web-evidence-v0.2.json](web-evidence-v0.2.json)。
+- `test/panel/web-e2e.cjs`：真实的官方 DSH Web、真实 Chromium，脚本化本地模型。检测非法比例、保存 40%→63% 并读回 80,000→126,000、空会话手动压缩 no-change 0→0 与宿主 SQLite 审计一致，以及界面回退开关；故意创建无账本的非空会话，手动压缩失败后，面板自动回读 failure；第二独立真实浏览器编辑旧 63% 时第一个浏览器改为 64%，旧客户端的 CAS 写入被宿主拒绝并回读 64%；检查专用读 RPC 不生成 `/ctx-mod json` 聊天节点。v0.3 新增真实原生模型选择器跨客户端 large → small → large、过期手动回退许可拒绝（无摘要调用）、20 条以上稳定分页与浏览器本地 JSON 下载对照 SQLite、原生确认删除独立会话且另一会话仍在。这个验收不是实际外部模型推理测试。v0.2 历史证据见 [web-evidence-v0.2.json](web-evidence-v0.2.json)。
 - `test/panel/profile-e2e.cjs`：见[Profile 和恢复边界](PROFILE-SAFETY.zh.md)。
 
 ## 重跑（Linux / macOS 示例）

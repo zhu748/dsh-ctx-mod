@@ -50,6 +50,8 @@ test('safe no-op, mismatched meter and incomplete audit sources',async()=>{
 });
 test('panel distinguishes host estimates and no-change from commits',()=>{
   assert.match(panelText({thresholdRatio:.8,thresholdTokens:80,usedTokens:50,windowTokens:100,provider:'p',model:'m'},[]),/80%/);
+  assert.match(panelText({thresholdRatio:.4004},[]),/配置比例：40\.04%/);
+  assert.match(panelText({thresholdRatio:.63123456789},[]),/配置比例：63\.123456789%/);
   const line=logList([{before:90,after:90,phase:'failure',reason:'缺少账本',surfaceChanged:false}]);
   assert.match(line,/90 → 90/);assert.match(line,/未改动/);assert.match(line,/缺少账本/);
 });

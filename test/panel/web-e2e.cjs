@@ -93,14 +93,14 @@ let host,browser,page
   const panel=page.getByRole('region',{name:'Context compaction'})
   await panel.getByText('ctx-e2e / large',{exact:true}).waitFor()
   const expectText=str=>panel.getByText(str,{exact:true}).first().waitFor()
-  await expectText('200,000 tokens');await expectText('160,000 tokens');await expectText('80%')
+  await expectText('200,000 tokens');await expectText('80,000 tokens');await expectText('40%')
   const counter=k=>panel.locator('dt').filter({hasText:new RegExp('^'+k+'$')}).locator('..').locator('dd').innerText()
   assert.equal(await counter('Current window'),'1')
   assert.equal(await counter('Settled model requests since last switch'),'0')
   assert.equal(await counter('Window switches in the last hour'),'0')
   assert.equal(await counter('Active tasks'),'0')
   const ratio=panel.getByRole('spinbutton',{name:'Automatic trigger (%)'}),save=button('Save ratio')
-  await ratio.fill('3');assert.ok(await save.isDisabled(),'invalid ratio must disable Save')
+  assert.equal(await ratio.inputValue(),'40');await ratio.fill('3');assert.ok(await save.isDisabled(),'invalid ratio must disable Save')
   await ratio.fill('63');await save.click();await expectText('126,000 tokens');await expectText('63%')
   // Reload host status, rather than relying on the input's local value.
   await button('Refresh from host').click();await expectText('126,000 tokens')
@@ -284,7 +284,7 @@ let host,browser,page
   const result={verifiedPackageFiles,host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
     platform:process.platform,arch:process.arch,browser:browser.version(),
     mode:'real DSH Web + Chromium, in-process scripted model; no external provider',
-    chineseNativeLabelsAndConfirm:true,nativeWindowCooldownAndActiveTaskCounters:true,invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,modelSwitchPreservesDraftAndConcurrentConflict:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
+    chineseNativeLabelsAndConfirm:true,nativeWindowCooldownAndActiveTaskCounters:true,invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,modelSwitchPreservesDraftAndConcurrentConflict:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.4,ratioAfter:0.63,window:200000,thresholdBefore:80000,thresholdAfter:126000,
     manual:{phase:'no-change',before:0,after:0,reason:saved[0].reason}}
   fs.writeFileSync(path.join(lab,'web-evidence.json'),JSON.stringify(result,null,2)+'\n')
   console.log(JSON.stringify(result,null,2),'\nDiscardable evidence:',lab)

@@ -1,5 +1,6 @@
 // Local durability, host-log projection and policy gates. Only the host engine replaces messages.
 import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity, sessionBinding, deletedSessionError, sessionIdentityError, imageCursor, imageSourceRow, verifyHash } from './store.js'
+import {DEFAULT_THRESHOLD_RATIO} from './settings.js'
 import * as core from './core/index.js'
 import {RELAY_ORIGIN_NAMES} from './core/ported/types.js'
 import {spokenText} from './core/ported/history.js'
@@ -561,7 +562,7 @@ export function createRuntime(root) {
       const db=store(),sid=session?key(session):null
       if(sid&&deleting.has(sid))throw deletedSessionError()
       const bound=sid&&sessionBinding(db,sid,session.header?.createdAt)
-      const settings={thresholdRatio:sql(db,'SELECT ratio FROM prefs WHERE singleton=1').get()?.ratio??0.8,
+      const settings={thresholdRatio:sql(db,'SELECT ratio FROM prefs WHERE singleton=1').get()?.ratio??DEFAULT_THRESHOLD_RATIO,
         summaryFallback:!!bound&&sql(db,'SELECT enabled FROM session_fallback WHERE sid=?').get(sid)?.enabled===1}
       if(sid)assertActive(db,sid)
       return settings
