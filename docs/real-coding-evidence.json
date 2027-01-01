@@ -1,0 +1,9 @@
+{
+  "sessionId": "session-ca3a7595-42f3-4fb7-bd2d-381efc67c982",
+  "cli": "0.4.1-alpha.2",
+  "stage": "actual native write/read -> active ledger with source anchor -> native /compact -> checkpoint -> native read/edit",
+  "model": "local scripted",
+  "finalFile": "export const timestampZone = \"UTC\";\nexport const logVersion = 2;\n",
+  "exactAnchorInCheckpoint": true,
+  "auxiliaryCalls": 0
+}

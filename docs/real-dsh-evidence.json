@@ -1,0 +1,58 @@
+{
+  "kind": "real DSH CLI + deterministic in-process model (no external provider)",
+  "dsh": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "sessionId": "session-d8940caa-70ad-4064-afe0-2a3eb71ad796",
+  "oldThresholdTokens": 180000,
+  "newThresholdTokens": 15000,
+  "pressureAtChange": 19792,
+  "modelAfterSwitch": "small",
+  "switchedThreshold": 7500,
+  "auto": [
+    {
+      "trigger": "pressure",
+      "before": 20401,
+      "after": 6567,
+      "thresholdTokens": 15000,
+      "startSeq": 64,
+      "endSeq": 67,
+      "shadowedNodes": 8
+    },
+    {
+      "trigger": "pressure",
+      "before": 19910,
+      "after": 6406,
+      "thresholdTokens": 15000,
+      "startSeq": 34,
+      "endSeq": 37,
+      "shadowedNodes": 6
+    }
+  ],
+  "modelSwitch": {
+    "before": 21693,
+    "after": 6838,
+    "threshold": 12000,
+    "oldThreshold": 24000
+  },
+  "manual": {
+    "before": 20919,
+    "after": 6698,
+    "source": "native /compact"
+  },
+  "incompleteLedger": {
+    "before": 20272,
+    "after": 20272,
+    "surfaceChanged": false,
+    "reason": "账本未覆盖当前工作：当前窗口最近用户请求之后须有效记账；未记账工具 1 条，未记账写操作 0 项。未批准无摘要换窗。"
+  },
+  "interruption": {
+    "phase": "interrupted",
+    "recoveredOriginal": true
+  },
+  "originalEventSeq": 18,
+  "normalConversationCalls": 28,
+  "defaultAuxiliaryCalls": 0,
+  "explicitFallbackSummaryCalls": 1
+}

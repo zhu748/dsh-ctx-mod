@@ -1,0 +1,50 @@
+{
+  "name": "dsh-ctx-mod",
+  "version": "0.1.0",
+  "description": "Model-free, ledger-backed context compaction and exact local history for DeepSeek Harness",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/panel/client.js",
+    "./package.json": "./package.json",
+    "./engine": "./src/host/index.js"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "docs",
+    "licenses",
+    "LICENSE",
+    "README.md",
+    "NOTICE.md",
+    "scripts/export-audit.mjs"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.4.1-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-compaction": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-compaction-basic": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-llm": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-tools": "0.4.1-alpha.2"
+  },
+  "scripts": {
+    "test": "node --test test/core/*.test.js test/runtime/*.test.js test/host/*.test.js test/panel/*.test.js"
+  }
+}

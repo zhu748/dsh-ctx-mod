@@ -1,0 +1,5 @@
+# Third-party notices / 第三方声明
+
+- The files under `src/core/ported/` are derived from **ctx-mod 0.2.0**, Copyright (c) 2026 yadaz, published in [claude-code-mods](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod), used and adapted under the MIT License. Some test cases have been adapted as well. The complete license is in `licenses/ctx-mod-MIT.txt` and next to the ported modules. This plugin is independent, not an official release of that project.
+- **DeepSeek Harness** is a separate host and peer dependency, Copyright (c) 2026 DeepSeek, [MIT](https://github.com/deepseek-ai/deepseek-harness/blob/361c7c02/LICENSE). Its APIs, transaction protocol and bundled pieces used by the tests are described in the documentation. The complete upstream license is in `licenses/deepseek-harness-MIT.txt`.
+- Other npm packages installed by the host retain their respective licenses. This archive does not redistribute the DSH runtime, provider credentials or model weights.
