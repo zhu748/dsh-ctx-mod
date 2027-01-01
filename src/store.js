@@ -10,6 +10,7 @@ import { isMainThread } from 'node:worker_threads'
 import { estimateEvent, HOST_BATCH, ROUTE_BYTES, CHUNK } from './performance/event-budget.js'
 import { hostRead } from './performance/host-read.js'
 import { rowSignature, mightContain, literalPosition, pathContains } from './search-index.js'
+import {notStartedProof,notStartedCandidate} from './recovery-proof.js'
 import { IMAGE_SCHEMA, IMAGE_FORWARD_SCHEMA, eventImages, imageMeta, reliableImageRow } from './image-index.js'
 // An open SQLite handle keeps its original inode even if a backup restore or
 // rename places a different archive at the pathname. Never read/write an old
@@ -460,7 +461,9 @@ function localProject(db, s, e) {
   if(replacement && !sql(db,'SELECT 1 FROM history WHERE sid=? AND seq=?').get(sid,seq))return
   const role=t==='tool/result'?'tool':t.split('/')[0],person=role==='user'&&origin==='user'?1:0
   const blocks=publicBlocks(m.content),toolCallId=m.toolCallId??m.source?.callId??''
-  let c=role==='tool'?currentNative(db,s,toolCallId):null
+  const notStarted=role==='tool'&&s.notStarted?.has(seq)
+  let c=role==='tool'&&!notStarted?currentNative(db,s,toolCallId):null
+  if(c&&!notStarted&&notStartedCandidate(e))throw Error('宿主未启动结果与本步骤中的请求/调用不一致 #'+seq+'；保留档案')
   if(replacement){
     // Legacy v1 recorded pruned derivative results. Match the original event
     // lineage instead of an opaque id that may have since been reused.
@@ -486,10 +489,10 @@ function localProject(db, s, e) {
     }
   }
   if(role==='tool' && c?.name==='ctx_ledger_append' && m.isError)sql(db,'UPDATE sessions SET barrier=? WHERE id=?').run(s.step,sid)
-  if(role==='tool'&&!c)s.issue='工具结果 #'+seq+' 缺少原调用，拒绝零摘要换窗'
+  if(role==='tool'&&!c&&!notStarted)s.issue='工具结果 #'+seq+' 缺少原调用，拒绝零摘要换窗'
   const args=c?.args??''
   putHistory(db,s,[sid,seq,s.win,time,role,person,origin,role==='user'&&!person?origin:'',c?.name??'',argPath(args),args,m.isError?1:0,texts(blocks),JSON.stringify(blocks),toolCallId],
-    {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
+    {transport:replacement?'derived':notStarted?'native-not-started':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
 }
 export function imageCursor(db,sid){return sql(db,'SELECT min(i.cursor,f.cursor) cursor FROM image_index_cursor i JOIN image_forward_cursor f USING(sid) WHERE i.sid=?').get(sid)?.cursor??0}
 export function imageSourceRow(db,sid,seq){
@@ -568,6 +571,12 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
   const staleBoundary=()=>Error('已归档游标超过本次宿主持久化边界；请重新 flush 后重试，原档案保留')
   if(initial.cursor>end||verified>end)throw staleBoundary()
   if(verified>session.seq)throw Error('宿主日志短于已校验游标；保留原档案')
+  const oldOrphanIssue=issue=>typeof issue==='string'&&/^工具结果 #\d+ 缺少原调用，拒绝零摘要换窗$/.test(issue)
+  const confirmUnstarted=events=>notStartedProof(events,async(a,b)=>{
+    const chunk=await read(a,b)
+    for(let i=0;i<chunk.length;i++){if(chunk[i].seq!==a+i)throw Error('宿主日志编号不连续');verifyHash(db,sid,chunk[i])}
+    return chunk
+  })
   const verifyRange=async(first,last)=>{
     for(let start=first;start<last;){
       const events=await read(start,Math.min(last,start+HOST_BATCH)),indexAt=imageCursor(db,sid)
@@ -590,9 +599,12 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
       // calls do not need a write transaction on reopen.
       const exceptional=events.filter(e=>e.type==='tool/call'&&typeof e.data?.arguments==='string'&&
         !e.data.arguments.isWellFormed()&&!utf16Slot(db,sid,e.seq,'native-input'))
-      if(exceptional.length||indexBatch)await write(()=>{
+      const oldProof=oldOrphanIssue(initial.issue)?await confirmUnstarted(events):null
+      if(exceptional.length||indexBatch||oldProof?.size)await write(()=>{
         active(db,sid);for(const e of events)verifyHash(db,sid,e)
         for(const e of exceptional)repairCallArgs(db,sid,e)
+        if(oldProof?.size)for(const seq of oldProof)
+          sql(db,"UPDATE details SET transport='native-not-started' WHERE sid=? AND seq=? AND transport='native' AND EXISTS(SELECT 1 FROM history WHERE sid=? AND seq=? AND role='tool' AND tool='' AND args='' AND err=1)").run(sid,seq,sid,seq)
         // The same fingerprinted events used to verify the immutable
         // prefix supply missing image metadata; old SQLite raw only had
         // [image] placeholders and is never used as evidence of a ref.
@@ -622,6 +634,19 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
     // proof that its events agree with THIS session instance.
     if(st.cursor>verifiedThrough){await verifyRange(verifiedThrough,st.cursor);verifiedThrough=st.cursor;continue}
     if(st.cursor>=end){
+      // A previous release may have refused a genuine interrupted/forked
+      // proposal as an orphan. Repair only derived state. Never clear a
+      // different orphan, an uncertain successful PTC root, or an unknown
+      // issue that the old last-issue string might have masked.
+      const orphanId=oldOrphanIssue(st.issue)?Number(st.issue.match(/#(\d+)/)[1]):null
+      if(orphanId!==null&&sql(db,"SELECT 1 FROM details WHERE sid=? AND seq=? AND transport='native-not-started'").get(sid,orphanId))await write(()=>{
+        active(db,sid)
+        const now=vstate();if(now.cursor!==end||now.issue!==st.issue)return
+        if(sql(db,"SELECT 1 FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.role='tool' AND h.tool='' AND coalesce(d.transport,'')<>'native-not-started' LIMIT 1").get(sid))return
+        if(sql(db,"SELECT 1 FROM ptc_occurrence p JOIN native_occurrence n ON n.sid=p.sid AND n.startseq=p.rootstart JOIN history h ON h.sid=p.sid AND h.seq=n.resultseq WHERE p.sid=? AND h.tool='run_code' AND h.err=0 AND (p.settledseq IS NULL OR p.settledseq>n.resultseq) LIMIT 1").get(sid))return
+        sql(db,'UPDATE v2_state SET issue=NULL WHERE sid=?').run(sid)
+        sql(db,'UPDATE sessions SET issue=NULL WHERE id=?').run(sid)
+      })
       // Additive v2 migration: derive the compact search index from the
       // already verified original fields. Resume a partially built index.
       for(;;){
@@ -680,9 +705,10 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
       stop+=batch.length
       if(weight>=2*1024*1024)break
     }
+    const notStarted=await confirmUnstarted(evs)
     const wrote=await write(()=>{
       active(db,sid);const v=vstate();if(v.cursor!==begin)return false
-      const s={...v,id:sid,legacyCursor:initial.cursor,nativeCalls:new Map()}
+      const s={...v,id:sid,legacyCursor:initial.cursor,nativeCalls:new Map(),notStarted}
       for(let i=0;i<evs.length;i++){
         if(evs[i].seq!==begin+i)throw Error('宿主日志编号不连续，回滚本批索引')
         localProject(db,s,evs[i]);sql(db,'INSERT INTO event_hash VALUES (?,?,?)').run(sid,evs[i].seq,jsonHash(evs[i]))

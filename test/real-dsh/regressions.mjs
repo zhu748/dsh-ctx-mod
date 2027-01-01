@@ -580,6 +580,29 @@ await test('overflowChain',()=>{
   return {overflows:rejects.map(x=>x.pressure),prunes:1,deterministicCheckpoint:true}
 })
 
+// Actual CLI recovery from a disposable closed JSONL copied down to a
+// disk prefix ending directly after the assistant proposal (no tool/call).
+// Preserve the complete fixture and its original archive as evidence.
+if(process.env.CASES===undefined)cases.add('unstartedRecovery')
+await test('unstartedRecovery',()=>{
+  run('bookSeed','Read and book the coding task. UTC timestamps are mandatory.',{commands:['/ctx-mod threshold 95%']})
+  const file=join(home,'sessions',readdirSync(join(home,'sessions'),{recursive:true}).find(s=>s.endsWith(sid+'/session.v4.jsonl')))
+  const events=durable(),proposal=events.find(e=>e.type==='assistant/message'&&e.data.message.content.some(b=>b.type==='tool-call'))
+  const prefix=events.slice(0,events.indexOf(proposal)+1);assert.ok(proposal);assert.ok(!prefix.some(e=>e.type==='tool/call'))
+  copyFileSync(file,join(lab,'before-unstarted-fixture.jsonl'));writeFileSync(file,prefix.map(e=>JSON.stringify(e)).join('\n')+'\n')
+  const old=env.DSH_CTX_MOD_HOME;env.DSH_CTX_MOD_HOME=join(lab,'unstarted-archive')
+  try{
+    const repaired=run('bookSeed','Resume correctly after the simulated disk prefix; book the now-verified work.',{commands:['/ctx-mod threshold 95%']})
+    const closer=durable().find(e=>e.type==='tool/result'&&e.data.error?.code==='TOOL_NOT_STARTED')
+    assert.ok(closer&&!closer.sourceEventSeqs,'Host itself must emit the unstarted closer')
+    assert.match(sample(repaired,'book-result'),/已记账/)
+    const report=run('report','Continue from a verified checkpoint.',{commands:['/compact','/ctx-mod json'],allowCommandFailure:['/compact']})
+    assert.ok(durable().some(successful),'a new real Host checkpoint must commit after recovery: '+JSON.stringify(command(report,'/compact')))
+    assert.equal(report.rows.filter(x=>x.kind==='request'&&x.purpose!=='conversation').length,0)
+    return {proposed:proposal.seq,failedCloser:closer.seq,booked:true,checkpoint:true,auxiliaryCalls:0}
+  }finally{env.DSH_CTX_MOD_HOME=old}
+})
+
 await test('crash',()=>{
   run('bookSeed','Read and book work before a fault injection.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
   run('postAuditKill','Next task must stop exactly after the automatic transaction.',{commands:['/ctx-mod threshold 7.5%'],expectedKill:true})
