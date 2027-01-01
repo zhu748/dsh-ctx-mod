@@ -1,10 +1,11 @@
-# v0.0.1 验证清单（继承离线 v0.4.0）
+# v0.0.2 验证清单（继承 GitHub v0.0.1 与离线 v0.4.0）
 
 正式交付的验收记录与校验值随离线包附带（避免在 tarball 内写入其自身 SHA-256 造成循环）。检查时区分 **真实宿主**、**合成模型/事件** 和 **实际公网模型**。
 
 | 层次 | 入口 | 核验范围 |
 |---|---|---|
 | 代码回归 | `npm test` | 原版核心、决定来源、任务/历史分页、紧急索引/硬预算、PTC/SQLite v2、归档冲突、路径、阈值/原生压缩策略、设置并发。 |
+| 历史图片回看 | `node test/real-dsh/image-recall.mjs` | 真正 DSH SDK/PTC 图片上传、压缩、回看 typed image、旧库升级及拒绝边界；见 [IMAGE-RECALL.zh.md](IMAGE-RECALL.zh.md)。 |
 | 真实 DSH CLI 既有流程 | `node test/real-dsh/run.mjs` | 安装、热阈值、多次压缩、原文恢复、模型切换、/compact、正常和中断恢复、卸载。 |
 | 真实 DSH 编码续作 | `E2E_CODING_ONLY=1 node test/real-dsh/run.mjs` | 原生 write/read，压缩后继续 edit 并核对磁盘。 |
 | 新增故障回归 | `node test/real-dsh/regressions.mjs` | PTC 内部证据及写门槛、长输入、同回合双溢出与无模型裁剪、压缩提交后 SIGKILL、计费回退退避、明确应急索引、v1/v2→v3 归档回填与旧会话延续、已结算 call ID 复用、特殊 Unicode 原文、动态请求压力、重启退避。 |

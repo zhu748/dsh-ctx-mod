@@ -205,7 +205,7 @@ test('v1 migration preserves existing ratio/ledger, backfills missing PTC and fi
  // Emulate v1 schema contents: old tables retained, v2-only projection removed.
  // SQLite user_version=1 and legacy global fallback are exactly the legacy contract.
  const db=new DatabaseSync(join(dir,'state.sqlite'))
- db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'; DROP TABLE v2_state; DROP TABLE event_hash; DROP TABLE native_call; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; DROP TABLE ptc; DROP TABLE ptc_closed; DROP TABLE details; DROP TABLE host_summary; DROP TABLE replacement_sources; DROP TABLE audit_final; DROP TABLE session_fallback; DROP TABLE decision_revoked; DROP TABLE tombstone; DROP TABLE field_len; DROP TABLE field_mark; DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; INSERT INTO fallback_policy VALUES(1,1); PRAGMA user_version=1;")
+ db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'; DROP TABLE v2_state; DROP TABLE event_hash; DROP TABLE native_call; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; DROP TABLE ptc; DROP TABLE ptc_closed; DROP TABLE details; DROP TABLE host_summary; DROP TABLE replacement_sources; DROP TABLE audit_final; DROP TABLE session_fallback; DROP TABLE decision_revoked; DROP TABLE tombstone; DROP TABLE field_len; DROP TABLE field_mark; DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; INSERT INTO fallback_policy VALUES(1,1); DROP TRIGGER IF EXISTS image_delete_on_tombstone; DROP TRIGGER IF EXISTS image_delete_on_session; DROP TABLE image_history; DROP TABLE image_index_cursor; DROP TABLE image_replay; PRAGMA user_version=1;")
  db.close()
  ptcStart(s,'late','read',{path:'a.js'});const res=ptcSettle(s,'late','read',{path:'a.js'},'ORIGINAL_PTC')
  assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
@@ -256,7 +256,7 @@ test('host failed root closure marks unobserved PTC writes uncertain; fresh veri
 })
 test('legacy backfill rejects old message seq reused for non-message event',async t=>{
  const {r,dir}=setup(t),s=Session();s.user('PRIVATE ORIGINAL');await r.ledgerAppend(s,entry);r.close()
- const db=new DatabaseSync(join(dir,'state.sqlite'));db.exec('DROP TABLE v2_state;DROP TABLE event_hash;DROP TABLE native_call;DROP TABLE native_occurrence;DROP TABLE ptc_occurrence;DROP TABLE field_sizes;DROP TABLE field_utf16;DROP TABLE field_index_cursor;PRAGMA user_version=1');db.close()
+ const db=new DatabaseSync(join(dir,'state.sqlite'));db.exec('DROP TABLE v2_state;DROP TABLE event_hash;DROP TABLE native_call;DROP TABLE native_occurrence;DROP TABLE ptc_occurrence;DROP TABLE field_sizes;DROP TABLE field_utf16;DROP TABLE field_index_cursor;DROP TRIGGER IF EXISTS image_delete_on_tombstone; DROP TRIGGER IF EXISTS image_delete_on_session; DROP TABLE image_history; DROP TABLE image_index_cursor; DROP TABLE image_replay; PRAGMA user_version=1');db.close()
  const replacement=Session();replacement.add('step/start',{})
  await assert.rejects(r.sync(replacement),/旧档案|冲突/)
  const inspect=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
@@ -385,14 +385,14 @@ test('v2 compact index backfills only after source proof, retains precise pages 
  const db=new DatabaseSync(join(dir,'state.sqlite'))
  // Existing v2 length rows and field marks are retained. This emulates a v2
  // archive lacking the additive metadata/index, not a new source history.
- db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'");db.exec('DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; PRAGMA user_version=2;')
+ db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'");db.exec('DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; DROP TRIGGER IF EXISTS image_delete_on_tombstone; DROP TRIGGER IF EXISTS image_delete_on_session; DROP TABLE image_history; DROP TABLE image_index_cursor; DROP TABLE image_replay; PRAGMA user_version=2;')
  db.prepare('INSERT OR REPLACE INTO field_len VALUES(?,?,?,?,?)').run(s.id,id,'text',body.length,0);db.close()
  assert.equal(r.getSettings().thresholdRatio,.61)
  assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
  assert.match(await r.history(s,{action:'search',query:'OLD_V2_EXACT'}),new RegExp('#'+id+' .*offset=12000'))
  assert.match(await r.history(s,{action:'read',id,offset:12000,field:'text'}),/OLD_V2_EXACT/)
  const check=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
- assert.equal(check.prepare('PRAGMA user_version').get().user_version,3)
+ assert.equal(check.prepare('PRAGMA user_version').get().user_version,4)
  assert.equal(check.prepare('SELECT cursor FROM field_index_cursor WHERE sid=?').get(s.id).cursor,s.seq)
  }finally{check.close()}
 })

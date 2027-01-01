@@ -1,7 +1,10 @@
 // Local durability, host-log projection and policy gates. Only the host engine replaces messages.
-import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity, sessionBinding, deletedSessionError } from './store.js'
+import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity, sessionBinding, deletedSessionError, sessionIdentityError, imageCursor, imageSourceRow, verifyHash } from './store.js'
 import * as core from './core/index.js'
 import {searchMask} from './search-index.js'
+import {eventImages,imageMeta,imageItem,reliableImageRow} from './image-index.js'
+import {hostRead} from './performance/host-read.js'
+import {estimateEvent,SINGLE} from './performance/event-budget.js'
 import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { runHandoffWorker, fileIdentity } from './performance/dispatch.js'
@@ -11,7 +14,7 @@ const guid = (s,i) => s+'\0'+i
 const reason = e => (e instanceof Error?e.message:String(e)).slice(0,500)
 const fieldMap = {text:'h.body',input:'h.args',raw:'h.raw',path:'h.path',error:"COALESCE(d.error,'')"}
 const int = n => Number.isSafeInteger(n)&&n>=0
-const ownTool=t=>typeof t==='string'&&['ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_decision_revoke'].includes(t)
+const ownTool=t=>typeof t==='string'&&['ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_decision_revoke','ctx_image'].includes(t)
 const terminal=new Set(['success','failure','interrupted','recovered','no-change','skipped','error'])
 const from='history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq'
 const rowShape = r => ({seq:r.seq,ts:r.ts,window:r.win,role:r.role,text:r.body instanceof Uint8Array?Buffer.from(r.body).toString('utf16le'):r.body,isPerson:r.person===1,origin:r.origin,
@@ -33,6 +36,64 @@ const fieldValue=(db,sid,seq,col,field,meta)=>{
     return Buffer.from(row.bytes).toString('utf16le')
   }
   return sql(db,'SELECT '+col+' AS val FROM '+from+' WHERE h.sid=? AND h.seq=?').get(sid,seq)?.val
+}
+const imageRole=role=>['user','assistant','tool'].includes(role)
+const exactImageIndex=n=>Number.isSafeInteger(n)&&n>=1
+function assertImageProjection(db,sid,s){
+  assertActive(db,sid)
+  if(!s||imageCursor(db,sid)!==s.cursor)throw Error('历史图片索引尚未完成原始宿主日志校验，请重试')
+}
+function imagePage(db,sid,s,{role,beforeId,beforeIndex,limit=20,cutoff=s.cursor-1}={}){
+  assertImageProjection(db,sid,s)
+  const where=['sid=?','seq<=?'],args=[sid,Math.min(cutoff,s.cursor-1)]
+  if(role!==undefined){
+    if(!imageRole(role))throw Error('无效历史图片 role')
+    where.push('role=?');args.push(role)
+  }
+  // Count the selected historical scope, never just the remaining page.
+  const total=sql(db,'SELECT count(*) n FROM image_history WHERE '+where.join(' AND ')).get(...args).n
+  if(beforeIndex!==undefined){
+    if(!int(beforeId)||!exactImageIndex(beforeIndex))throw Error('图片分页需要有效 beforeId 和 beforeIndex')
+    where.push('(seq,ordinal)<(?,?)');args.push(beforeId,beforeIndex)
+  }else if(beforeId!==undefined){
+    if(!int(beforeId))throw Error('无效图片分页 beforeId')
+    where.push('seq<?');args.push(beforeId)
+  }
+  limit=cap(limit,20,100)
+  const records=sql(db,'SELECT seq,ordinal,role,win,meta FROM image_history WHERE '+where.join(' AND ')+' ORDER BY seq DESC,ordinal DESC LIMIT ?').all(...args,limit+1)
+  const items=records.slice(0,limit).map(imageItem),last=items.at(-1)
+  return {items,total,...(records.length>limit?{next:{beforeId:last.id,beforeIndex:last.index}}:{})}
+}
+const readImageRow=(db,sid,id,index)=>sql(db,'SELECT seq,ordinal,role,win,meta FROM image_history WHERE sid=? AND seq=? AND ordinal=?').get(sid,id,index)
+// Re-read the authoritative event, rather than accepting a cached ref or a
+// caller-supplied attachmentId. A successful result is an exact occurrence,
+// not authority to open arbitrary bytes elsewhere in the host store.
+async function verifiedImage(db,session,sid,id,index,birth,signal){
+  const check=()=>{
+    signal?.throwIfAborted();assertActive(db,sid)
+    const current=state(db,sid)
+    if(!current||session.id!==sid||session.header?.createdAt!==birth||current.birth!==birth||session.seq<current.cursor)
+      throw sessionIdentityError()
+    assertImageProjection(db,sid,current)
+    if(!int(id)||!exactImageIndex(index)||id>=current.cursor)throw Error('本会话没有已核验的历史图片编号')
+    return readImageRow(db,sid,id,index)
+  }
+  const row=check()
+  if(!row)throw Error('本会话历史图片 #'+id+'/'+index+' 不存在或不是可恢复的原始图片')
+  const events=await hostRead((a,b)=>session.readEvents(a,b),id,id+1,signal)
+  const after=check()
+  if(!after||JSON.stringify(after)!==JSON.stringify(row))throw Error('历史图片归档在读取期间改变')
+  if(!Array.isArray(events)||events.length!==1||events[0]?.seq!==id)throw Error('历史图片的宿主事件不可读取')
+  const event=events[0]
+  if(estimateEvent(event,SINGLE)>=SINGLE)throw Error('历史图片源事件超过归档安全内存预算，未读取图片')
+  verifyHash(db,sid,event)
+  const img=eventImages(event).find(x=>x.index===index),source=imageSourceRow(db,sid,id)
+  if(!img||!reliableImageRow(source,img)||row.role!==img.role||row.win!==source.win||JSON.stringify(imageMeta(img.ref))!==row.meta)
+    throw Error('历史图片索引与已核验宿主来源不一致')
+  // Bind to immutable event hash and file identity; this witness does not
+  // depend on the session tail remaining static during attachment I/O.
+  const hash=sql(db,'SELECT hex(hash) hash FROM event_hash WHERE sid=? AND seq=?').get(sid,id)?.hash
+  return {id,index,ref:structuredClone(img.ref),witness:{sid,birth,identity:fileIdentity(db.location()),id,index,hash}}
 }
 function snapshot(db,sid,extra={},mode='all',input={}) {
   const s=state(db,sid),where=['h.sid=?'],params=[sid];let prefix='',source=from,headArgs=[]
@@ -177,6 +238,7 @@ export function handoffRevision(db,sid){
   assertActive(db,sid)
   const r=sql(db,`SELECT s.birth,s.cursor,s.win,s.step,s.barrier,s.issue,
       (SELECT cursor FROM v2_state WHERE sid=s.id) verified,
+      (SELECT cursor FROM image_index_cursor WHERE sid=s.id) imageVerified,
       (SELECT hex(hash) FROM event_hash WHERE sid=s.id AND seq=s.cursor-1) tail,
       (SELECT COALESCE(MAX(num),0) FROM ledger WHERE sid=s.id) ledgerTop,
       (SELECT count(*) FROM ledger WHERE sid=s.id) entries,
@@ -187,7 +249,7 @@ export function handoffRevision(db,sid){
       COALESCE((SELECT enabled FROM session_fallback WHERE sid=s.id),0) fallbackEnabled,
       COALESCE((SELECT epoch FROM fallback_epoch WHERE sid=s.id),0) fallbackEpoch
     FROM sessions s WHERE s.id=?`).get(sid)
-  if(!r||r.verified!==r.cursor||(r.cursor>0&&!r.tail))throw Error('归档版本未完成校验；保留上下文')
+  if(!r||r.verified!==r.cursor||r.imageVerified!==r.cursor||(r.cursor>0&&!r.tail))throw Error('归档版本未完成校验；保留上下文')
   return r
 }
 export async function renderInDb(db,sid,option={}){
@@ -212,6 +274,8 @@ export async function renderInDb(db,sid,option={}){
   }
   const snap=snapshot(db,sid,{cwd:option.cwd,localFiles:false,budget:option.budget,agents:option.agents,
     isMidTurn:option.isMidTurn,throughSeq:cutoff,emergency:option.emergency===true})
+  const images=imagePage(db,sid,s,{cutoff:cutoff??s.cursor-1,limit:12})
+  snap.images={items:images.items,total:images.total}
   // A ledger after the selected assistant message is valid if there was no
   // retained later human request. Its tool completion itself may be retained.
   if(int(cutoff)){
@@ -412,7 +476,7 @@ export function createRuntime(root) {
       }
       for(const k of ['role','tool','door']) if(input[k]){clauses.push('h.'+k+'=?');args.push(input[k])}
       if(!input.door)clauses.push("(h.door IN ('','agent-message','team-message','assistant-attempt') OR d.transport='ptc-unsettled') AND COALESCE(d.transport,'')<>'derived'")
-      if(!input.tool)clauses.push("h.tool NOT IN ('ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append')")
+      if(!input.tool)clauses.push("h.tool NOT IN ('ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_image')")
       if(input.path){clauses.push('instr(h.path,?)>0');args.push(input.path)}
       if(input.beforeId!==undefined){if(!int(input.beforeId))throw Error('无效 beforeId');clauses.push('h.seq<?');args.push(input.beforeId)}
       const limit=cap(input.limit,20,100)
@@ -460,6 +524,28 @@ export function createRuntime(root) {
         return '#'+r.seq+' w'+r.win+' '+r.role+(r.tool?' '+r.tool:'')+(r.err||r.transport==='ptc-unsettled'?' [错误/未确认]':'')+' '+r.path+where+' '+detail.replace(/\s+/g,' ')
       })
       assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return scope+'：'+(lines.length?'\n'+lines.join('\n')+(more?'\n更多：beforeId='+rows.at(-1).seq+'；allWindows:true':''):'无匹配')
+    })},
+    images(session,input={},opts={}) {return serial(session,async(db,sid)=>{
+      const {action,id,index,beforeId,beforeIndex,limit,role}=input
+      if(action!=='list'&&action!=='get')throw Error('图片 action 必须为 list 或 get')
+      if(action==='get'&&(!int(id)||!exactImageIndex(index)))throw Error('读取图片需要原始事件 id 和 1 起始图片 index')
+      if(action==='list'){
+        if(role!==undefined&&!imageRole(role))throw Error('无效历史图片 role')
+        if(beforeId!==undefined&&!int(beforeId)||beforeIndex!==undefined&&(!int(beforeId)||!exactImageIndex(beforeIndex)))throw Error('无效历史图片分页游标')
+      }
+      const s=await durableProject(db,session,opts);assertVerifiedView(db,sid,s)
+      if(action==='get'&&id>=s.cursor)throw Error('图片事件不在本次宿主持久化边界内')
+      const out=action==='list'?imagePage(db,sid,s,{role,beforeId,beforeIndex,limit})
+        :await verifiedImage(db,session,sid,id,index,s.birth,opts.signal)
+      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return out
+    })},
+    validateImageWitness(session,witness,opts={}){return serial(session,async(db,sid)=>{
+      if(!witness||witness.sid!==sid||session.header?.createdAt!==witness.birth||
+        fileIdentity(db.location())!==witness.identity||!int(witness.id)||!exactImageIndex(witness.index))
+        throw Error('历史图片会话或归档身份已改变，拒绝返回')
+      const actual=await verifiedImage(db,session,sid,witness.id,witness.index,witness.birth,opts.signal)
+      if(actual.witness.hash!==witness.hash||actual.witness.identity!==witness.identity)throw Error('历史图片来源已改变，拒绝返回')
+      opts.signal?.throwIfAborted();return true
     })},
     handoff(session,options={}) {return serial(session,async(db,sid)=>{
       options.signal?.throwIfAborted()

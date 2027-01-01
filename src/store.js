@@ -10,6 +10,7 @@ import { isMainThread } from 'node:worker_threads'
 import { estimateEvent, HOST_BATCH, ROUTE_BYTES } from './performance/event-budget.js'
 import { hostRead } from './performance/host-read.js'
 import { signature, mightContain } from './search-index.js'
+import { IMAGE_SCHEMA, eventImages, imageMeta, reliableImageRow } from './image-index.js'
 // An open SQLite handle keeps its original inode even if a backup restore or
 // rename places a different archive at the pathname. Never read/write an old
 // detached handle: it may predate a newer deletion tombstone.
@@ -153,8 +154,9 @@ export function openStore(root) {
     db.exec('PRAGMA busy_timeout=100; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;')
     const {user_version:v}=sql(db,'PRAGMA user_version').get()
     db.function('ctx_might_contain',{deterministic:true,directOnly:true},mightContain)
-    if(![0,1,2,3].includes(v)) throw Error('不支持的插件数据库版本：'+v)
-    if(v!==3) tx(db,()=>{
+    if(![0,1,2,3,4].includes(v)) throw Error('不支持的插件数据库版本：'+v)
+    if(v!==4) tx(db,()=>{
+      if(v<3){
       db.exec(schema)
       // Keep old audit rows for forensic continuity; select one terminal as the
       // idempotency witness, never delete or rewrite old records.
@@ -166,7 +168,9 @@ export function openStore(root) {
         SELECT p.sid,p.startseq,COALESCE(n.seq,-p.startseq-2),p.rootcall,p.parentcall,p.subcall,p.name,p.settledseq,c.rootend
         FROM ptc p LEFT JOIN native_call n ON n.sid=p.sid AND n.callid=p.rootcall
         LEFT JOIN ptc_closed c ON c.sid=p.sid AND c.subcall=p.subcall;
-        PRAGMA user_version=3;`)
+        `)
+      }
+      db.exec(IMAGE_SCHEMA+'PRAGMA user_version=4;')
     })
     replayPending(db,root);return db
   } catch(e) {db.close();throw e}
@@ -203,7 +207,7 @@ export function eraseSession(db,sid) {
   if(!validSid(sid))throw Error('缺少有效会话 ID')
   return tx(db,()=>{
     sql(db,'INSERT OR IGNORE INTO tombstone VALUES(?,?)').run(sid,Date.now())
-    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence']){
+    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence','image_history','image_index_cursor','image_replay']){
       sql(db,'DELETE FROM '+t+' WHERE '+(t==='sessions'?'id':'sid')+'=?').run(sid)
     }
   })
@@ -236,7 +240,7 @@ function exactIds(e){
   }
   if(invalid)throw Error('编号含不能精确区分的 UTF-16 码元 #'+e.seq+'；保留原档案，拒绝混用调用证据')
 }
-function verifyHash(db,sid,e) {
+export function verifyHash(db,sid,e) {
   exactIds(e)
   const found=sql(db,'SELECT hash FROM event_hash WHERE sid=? AND seq=?').get(sid,e.seq)
   if(!found || !Buffer.from(found.hash).equals(jsonHash(e)))throw Error('宿主历史前缀分叉 #'+e.seq+'；保留原档案，拒绝恢复旧账本')
@@ -464,6 +468,38 @@ function localProject(db, s, e) {
   putHistory(db,s,[sid,seq,s.win,time,role,person,origin,role==='user'&&!person?origin:'',c?.name??'',argPath(args),args,m.isError?1:0,texts(blocks),JSON.stringify(blocks),toolCallId],
     {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
 }
+export function imageCursor(db,sid){return sql(db,'SELECT cursor FROM image_index_cursor WHERE sid=?').get(sid)?.cursor??0}
+export function imageSourceRow(db,sid,seq){
+  return sql(db,'SELECT h.role,h.win,h.tool,d.transport FROM history h JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.seq=?').get(sid,seq)
+}
+function indexImages(db,sid,e){
+  const imgs=eventImages(e)
+  if(!imgs.length)return
+  const row=imageSourceRow(db,sid,e.seq)
+  const digest=img=>createHash('sha256').update(img.ref.attachmentId).digest('hex')
+  if(row?.tool==='ctx_image'){
+    if(row.transport==='ptc'||row.transport==='native')for(const img of imgs){
+      sql(db,'INSERT OR IGNORE INTO image_replay VALUES (?,?)').run(sid,digest(img))
+    }
+    return
+  }
+  for(const img of imgs)if(reliableImageRow(row,img)){
+    // PTC inspect() can echo an image recalled earlier, even in another
+    // root invocation (REPL variables persist). Do not mint another source
+    // for those ambiguous run_code copies. Independent nested image tools
+    // and normal native tool/user/assistant occurrences remain indexed.
+    if(e.type==='tool/result'&&row.tool==='run_code'&&sql(db,'SELECT 1 FROM image_replay WHERE sid=? AND digest=?').get(sid,digest(img)))continue
+    sql(db,'INSERT INTO image_history VALUES (?,?,?,?,?,?)').run(sid,e.seq,img.index,row.role,row.win,JSON.stringify(imageMeta(img.ref)))
+  }
+}
+// One transaction guards every cursor advance. Verified batch callers may
+// overlap: the prefix already indexed by a concurrent maintainer is skipped.
+function indexVerifiedImages(db,sid,start,events){
+  const at=imageCursor(db,sid),stop=start+events.length
+  if(at<start||at>=stop)return
+  for(let i=at-start;i<events.length;i++)indexImages(db,sid,events[i])
+  sql(db,'UPDATE image_index_cursor SET cursor=? WHERE sid=? AND cursor=?').run(stop,sid,at)
+}
 const seen=new WeakMap()
 export async function projectInline(db, session, maxSeq, trust, opts={}){
   const sid=key(session),birth=session.header?.createdAt
@@ -479,7 +515,7 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
     return rows
   }
   const write=async fn=>{for(let i=0;;i++){opts.check?.();try{return tx(db,()=>{const value=fn();opts.check?.();return value})}catch(e){if(e.code!=='CTX_DB_BUSY'||i>=3)throw e;await new Promise(r=>setTimeout(r,30*(i+1)))}}}
-  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)) await write(()=>{sessionBinding(db,sid,birth,true);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid)})
+  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM image_index_cursor WHERE sid=?').get(sid)) await write(()=>{sessionBinding(db,sid,birth,true);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid);sql(db,'INSERT OR IGNORE INTO image_index_cursor(sid) VALUES(?)').run(sid)})
   if(maxSeq!==undefined&&(!Number.isSafeInteger(maxSeq)||maxSeq<0||maxSeq>session.seq))throw Error('无效宿主持久化边界')
   const end=maxSeq??session.seq,initial=state(db,sid)
   if(initial.birth!==birth)throw sessionIdentityError()
@@ -502,7 +538,14 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
       // calls do not need a write transaction on reopen.
       const exceptional=events.filter(e=>e.type==='tool/call'&&typeof e.data?.arguments==='string'&&
         !e.data.arguments.isWellFormed()&&!utf16Slot(db,sid,e.seq,'native-input'))
-      if(exceptional.length)await write(()=>{active(db,sid);for(const e of exceptional){verifyHash(db,sid,e);repairCallArgs(db,sid,e)}})
+      const indexAt=imageCursor(db,sid),indexBatch=indexAt>=start&&indexAt<start+events.length
+      if(exceptional.length||indexBatch)await write(()=>{
+        active(db,sid);for(const e of exceptional){verifyHash(db,sid,e);repairCallArgs(db,sid,e)}
+        // The same fingerprinted events used to verify the immutable
+        // prefix supply missing image metadata; old SQLite raw only had
+        // [image] placeholders and is never used as evidence of a ref.
+        if(indexBatch){for(const e of events)verifyHash(db,sid,e);indexVerifiedImages(db,sid,start,events)}
+      })
       start+=events.length;await yieldIfNeeded()
     }
   }
@@ -540,13 +583,17 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
           sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=?').run(stop,sid)
         });await yieldIfNeeded()
       }
+      // A retained trusted prefix can be newer than the image index
+      // (e.g. a crash during upgrade). Independently finish that gap.
+      const imageAt=imageCursor(db,sid)
+      if(imageAt<verifiedThrough){await verifyRange(imageAt,verifiedThrough);continue}
       active(db,sid)
       const current=state(db,sid),tail=vstate()
       // Migration backfill yields between committed batches. Another process
       // can advance the projection in that interval; never credit its cursor
       // as verified for this Session object before checking the new prefix.
       if(tail.cursor>verifiedThrough||current.cursor>verifiedThrough)continue
-      if(tail.cursor!==verifiedThrough||current.cursor!==verifiedThrough||current.birth!==birth)throw Error('归档游标在索引期间改变；保留原档案')
+      if(tail.cursor!==verifiedThrough||current.cursor!==verifiedThrough||current.birth!==birth||imageCursor(db,sid)!==verifiedThrough)throw Error('归档游标在索引期间改变；保留原档案')
       opts.check?.();seen.set(session,{db,cursor:verifiedThrough,tail:tailAt(verifiedThrough)});return current
     }
     const begin=st.cursor,evs=[]
@@ -568,6 +615,7 @@ export async function projectInline(db, session, maxSeq, trust, opts={}){
         if(evs[i].seq!==begin+i)throw Error('宿主日志编号不连续，回滚本批索引')
         localProject(db,s,evs[i]);sql(db,'INSERT INTO event_hash VALUES (?,?,?)').run(sid,evs[i].seq,jsonHash(evs[i]))
       }
+      indexVerifiedImages(db,sid,begin,evs)
       sql(db,'UPDATE v2_state SET cursor=?,win=?,step=?,issue=? WHERE sid=?').run(stop,s.win,s.step,s.issue,sid)
       sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=? AND cursor=?').run(stop,sid,begin)
       if(stop>=initial.cursor)sql(db,'UPDATE sessions SET cursor=?,win=?,step=?,issue=? WHERE id=?').run(stop,s.win,s.step,s.issue,sid)
@@ -591,7 +639,7 @@ export async function project(db,session,maxSeq,opts={}){
   if((old?.cursor??0)>end||verified>end)throw Error('归档已超过本次宿主持久化边界；请重试，不使用超界数据')
   const saved=prior?.db===db&&prior.cursor<=verified?prior:null
   const trusted=saved?.cursor&&saved.tail&&sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,saved.cursor-1)?.tail===saved.tail?saved.cursor:0
-  const start=trusted?trusted-1:0
+  const start=trusted?Math.min(trusted-1,imageCursor(db,sid)):0
   const host=(a,b)=>session.readEvents(a,b)
   function validate(a,b,rows){
     check()
@@ -629,7 +677,7 @@ export async function project(db,session,maxSeq,opts={}){
   check();active(db,sid)
   const current=state(db,sid),cursor=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor
   const tail=result.cursor?sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,result.cursor-1)?.tail:null
-  if(fileIdentity(db.location())!==identity||!current||current.birth!==birth||current.cursor!==result.cursor||cursor!==result.cursor||tail!==result.tail||result.cursor!==end)
+  if(fileIdentity(db.location())!==identity||!current||current.birth!==birth||current.cursor!==result.cursor||cursor!==result.cursor||tail!==result.tail||result.cursor!==end||imageCursor(db,sid)!==result.cursor)
       throw Error('线程索引完成后归档或宿主历史发生变化；请重试，未采用旧游标')
   seen.set(session,{db,cursor:result.cursor,tail:result.tail});return current
 }

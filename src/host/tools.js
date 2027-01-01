@@ -1,5 +1,6 @@
 import { defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools';
 import {HISTORY_FIELDS} from './policy.js';
+import {createImageTool} from './image-tool.js';
 const s=(description,required=false)=>({type:'string',description,...(required?{required:true}:{})});
 const n=description=>({type:'integer',description});
 const list=items=>({type:'array',items});
@@ -31,6 +32,7 @@ export function registerTools(ctx,runtime,contextTool,noted,prepare) {
     offset:n('Read offset in UTF-16 code units, default 0'),
     limit:n('Read: up to 8192 characters. Search: up to 100 hits.')
   },(agent,args,_signal,opts)=>runtime.history(agent.session,args,opts));
+  ctx.tools.register(defineTool(createImageTool(ctx,runtime,prepare)));
   tool('ctx_ledger_append','Maintain durable task status. Record established user requirements, significant decisions, verified progress, failed approaches and next steps with source IDs before context pressure. Use one stable task_id per task. Never represent your own inference as a confirmed user instruction.',{
     task_id:s('Stable task key',true),title:s('Task title',true),
     status:choice('Current state',['in_progress','done','blocked','superseded'],true),

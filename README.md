@@ -1,15 +1,15 @@
 # dsh-ctx-mod
 
-**在同一个 DSH 会话里继续长任务。** 模型把阶段进展、证据和下一步写进账本；上下文到阈值时，插件用代码把账本、用户决定、文件工作集和最近对话拼成交接，交由宿主替换已经回答的历史。通常不需要第二次模型调用。报错原文和命令参数仍可按稳定编号检索，不必重跑命令。
+**在同一个 DSH 会话里继续长任务。** 模型把阶段进展、证据和下一步写进账本；上下文到阈值时，插件用代码把账本、用户决定、文件工作集和最近对话拼成交接，交由宿主替换已经回答的历史。通常不需要第二次模型调用。报错原文和命令参数仍可按稳定编号检索，不必重跑命令。已经压缩的图片可按原消息编号与图序号重新送到支持视觉的模型。
 
-这是 [Claude Code ctx-mod](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod) 的非官方 DSH 移植，不是截断器、代理服务器或模型供应商。版本 **0.0.1**（首个 GitHub 发行版，完整继承离线 v0.4.0 独立团队复审代码）。兼容范围刻意锁在 **DSH 0.4.1-alpha.2**；别在未验证的版本上强制忽略兼容性检查。真实宿主、模拟模型和未验证项见[验证报告](docs/VALIDATION.md)；[变更日志](docs/CHANGELOG.zh.md)与[新增故障回归](docs/REGRESSION-VALIDATION.zh.md)。
+这是 [Claude Code ctx-mod](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod) 的非官方 DSH 移植，不是截断器、代理服务器或模型供应商。版本 **0.0.2**（历史图片索引与原生回看版，继承 GitHub v0.0.1 全部核心压缩功能）。兼容范围刻意锁在 **DSH 0.4.1-alpha.2**；别在未验证的版本上强制忽略兼容性检查。真实宿主、模拟模型和未验证项见[验证报告](docs/VALIDATION.md)；[变更日志](docs/CHANGELOG.zh.md)与[新增故障回归](docs/REGRESSION-VALIDATION.zh.md)。
 
 ## 获取源码和安装包
 
-发布页：[GitHub Releases](https://github.com/zhu748/dsh-ctx-mod/releases)。下载 `dsh-ctx-mod-0.0.1.tgz`，或从指定 tag 构建：
+发布页：[GitHub Releases](https://github.com/zhu748/dsh-ctx-mod/releases)。本版如作为离线包交付，直接使用其中的 `dsh-ctx-mod-0.0.2.tgz`；发布后也可在该页面下载同名包与校验文件，或从对应 tag 构建：
 
 ```sh
-git clone --branch v0.0.1 https://github.com/zhu748/dsh-ctx-mod.git
+git clone --branch v0.0.2 https://github.com/zhu748/dsh-ctx-mod.git
 cd dsh-ctx-mod
 npm test
 npm pack
@@ -20,11 +20,11 @@ npm pack
 ## 安装
 
 1. 在**运行 DSH 的主机**检查 `dsh --version`、`node --version`。已测 Node 24.24.0、DSH 0.4.1-alpha.2；使用宿主自带包管理器或可运行的 pnpm。如果在用其他 DSH 版本，建议创建独立的测试安装，不要覆盖现有运行时。
-2. 下载交付的 **`dsh-ctx-mod-0.0.1.tgz`**；或者进入本仓库运行 `npm pack` 生成相同格式的包。仓库已经包含可运行的 JS 和 Web 客户端，不需要下载模型、编译 TypeScript 或授予安装脚本权限。
+2. 下载交付的 **`dsh-ctx-mod-0.0.2.tgz`**；或者进入本仓库运行 `npm pack` 生成相同格式的包。仓库已经包含可运行的 JS 和 Web 客户端，不需要下载模型、编译 TypeScript 或授予安装脚本权限。
 3. **在你实际使用的 profile 中**安装。以已有的 Web profile 为例：
 
    ```sh
-   dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz
+   dsh plugin --profile web add ./dsh-ctx-mod-0.0.2.tgz
    dsh --profile web --dump-config
    dsh --profile web
    ```
@@ -33,7 +33,7 @@ npm pack
 
    Headless 则使用自己的 profile：
    ```sh
-   dsh plugin --profile headless add ./dsh-ctx-mod-0.0.1.tgz
+   dsh plugin --profile headless add ./dsh-ctx-mod-0.0.2.tgz
    dsh --profile headless --dump-config
    dsh --profile headless "继续这个项目，每完成一阶段记账。"
    ```
@@ -41,30 +41,30 @@ npm pack
 
 ### 让 DSH 模型自己安装（直接复制给模型）
 
-> 请在当前 DeepSeek Harness 实际使用的 profile 中安装 dsh-ctx-mod v0.0.1。项目地址：https://github.com/zhu748/dsh-ctx-mod ，正式安装包：https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/dsh-ctx-mod-0.0.1.tgz 。先检查 DSH 版本为 0.4.1-alpha.2、Node 版本符合 README 要求；下载该安装包并核对 Release 提供的 SHA-256，再通过原生 plugin_manager 或 `dsh plugin --profile <当前profile> add <本地安装包路径>` 安装。不要重置现有 profile，不要擅自安装到其他 profile。完成后核实插件已启用；Web 告诉我如何选择「CTX 编码」会话，Headless 告诉我如何检查 `/ctx-mod`。如果安装或兼容性检查失败，请报告原始错误而不是强行绕过。
+> 请在当前 DeepSeek Harness 实际使用的 profile 中安装 dsh-ctx-mod v0.0.2。项目地址：https://github.com/zhu748/dsh-ctx-mod ，发行页：https://github.com/zhu748/dsh-ctx-mod/releases 。如果我已提供本地 v0.0.2 安装包，优先用它；否则只有在发行页实际存在 v0.0.2 时才下载该版，不要将旧版误认为包含图片恢复功能。先检查 DSH 版本为 0.4.1-alpha.2、Node 版本符合 README 要求；取得该安装包并核对随包或 Release 提供的 SHA-256，再通过原生 plugin_manager 或 `dsh plugin --profile <当前profile> add <本地安装包路径>` 安装。不要重置现有 profile，不要擅自安装到其他 profile。完成后核实插件已启用；Web 告诉我如何选择「CTX 编码」会话，Headless 告诉我如何检查 `/ctx-mod`。如果安装或兼容性检查失败，请报告原始错误而不是强行绕过。
 
-也可手动执行（以 Web profile 为例）：
+也可手动执行（以 Web profile 为例，只有 v0.0.2 已发布时才使用以下下载地址；离线包直接从校验步骤开始）：
 
 ```sh
-curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/dsh-ctx-mod-0.0.1.tgz
-curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/SHA256SUMS
+curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.2/dsh-ctx-mod-0.0.2.tgz
+curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.2/SHA256SUMS
 sha256sum -c SHA256SUMS
-dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz
+dsh plugin --profile web add ./dsh-ctx-mod-0.0.2.tgz
 dsh --profile web --dump-config
 ```
 
-如果无法下载 Release，可按上面的源码获取方法从 GitHub 的 v0.0.1 tag 克隆、审查并 `npm pack`，再安装生成的本地 tarball。安装插件意味着允许运行包代码，应先核实来源。无需配置 GitHub token 或 npm 发布账户。
+如果无法下载 Release，可按上面的源码获取方法从 GitHub 已存在的 v0.0.2 tag 克隆、审查并 `npm pack`，再安装生成的本地 tarball。安装插件意味着允许运行包代码，应先核实来源。无需配置 GitHub token 或 npm 发布账户。
 
 
-## 从离线 v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 升级（请先备份）
+## 从 GitHub v0.0.1 或离线 v0.1.0–v0.4.0 升级（请先备份）
 
-1. 暂停/退出所有使用该数据目录的 DSH 进程，保留原始 DSH 会话数据与插件 `state.sqlite` 所在的**整个私有目录**的备份（包括 SQLite 辅助文件），不要放进公共 Git 仓。
-2. 在原 profile 安装新版 tarball（`dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz`，Headless 相应替换 profile）。如宿主提示旧版本已安装，先在关闭旧会话后用其原生升级/移除再安装流程，不手动改 profile 数据。
-3. GitHub 0.0.1 与离线 v0.4 共用同一实现，仍使用数据库 schema v3，按需回填派生索引与修复旧版可核实的原始工具参数投影。schema v3 以事务追加结构，保留旧账本和历史；按宿主已持久记录校验，v1 归档按需恢复 PTC 内层原文，v2 归档按需补建检索索引。首次打开极长旧会话可能耗时。冲突时停止压缩并报告，不用索引替代宿主真相。
+1. 暂停/退出所有使用该数据目录的 DSH 进程，保留原始 DSH 会话数据、宿主附件存储（包含图片）与插件 `state.sqlite` 所在的**整个私有目录**的备份（包括 SQLite 辅助文件），不要放进公共 Git 仓。
+2. 在原 profile 安装新版 tarball（`dsh plugin --profile web add ./dsh-ctx-mod-0.0.2.tgz`，Headless 相应替换 profile）。如宿主提示旧版本已安装，先在关闭旧会话后用其原生升级/移除再安装流程，不手动改 profile 数据。
+3. 0.0.2 将旧数据库升级至 schema v4，保留旧账本与文本历史，新增图片索引。原图由 DSH 原始会话事件及宿主附件服务保管；根据已验证的原始事件回填旧图片编号与元数据，不从占位符或文件名猜测。如果原图被删除或原始会话数据缺失，无法保证恢复。首次打开极长旧会话可能耗时。冲突时停止并报告。
 4. 旧全局回退授权不会自动转成新会话的付费摘要授权；新版默认关闭、按会话显式开启。阈值设置仍共享。
-5. 若要退回任一旧发行版，停掉新版，先保留新数据，再恢复相应升级前的备份与旧插件包；**不要让 v0.1/v0.2 直接打开已迁移的 v3 数据库**；v0.3 虽同 schema，也应使用升级前备份还原以避免混用不同版本派生视图。新版产生的账本变更不会凭空合并到旧备份；宿主原文仍由 DSH 保管。
+5. 若要退回任一旧发行版，停掉新版，先保留新数据，再恢复相应升级前的备份与旧插件包；**不要让 GitHub v0.0.1 或更早离线版直接打开已迁移的 v4 数据库**，应使用升级前备份还原，避免混用不同版本的派生索引。新版产生的账本变更不会凭空合并到旧备份；宿主原文仍由 DSH 保管。
 
-见[存储边界与升级](docs/STORAGE-v04.zh.md)，其中包括旧投影修复资格和删除备份处理。
+见[历史图片与升级](docs/IMAGE-RECALL.zh.md)以及[旧存储边界](docs/STORAGE-v04.zh.md)。备份应包括宿主附件存储，不只 SQLite。
 
 ## 使用：确认阈值与观察压缩
 
@@ -90,6 +90,7 @@ dsh --profile web --dump-config
 - **`ctx_ledger_append`**：阶段结束、新要求、生效的决定、文件修改和验证之后记一笔。使用稳定的 `task_id`；`in_progress` 要写或继承 `next_step`；`done` 需要本任务起点之后真实、非错误的工具结果编号。可存 `done_when`、`dead_ends`、证据、`request_ref`、编辑锚点与替代关系。
 - **`ctx_ledger_read`**：首页看活跃任务与请求；`view:"current"` 看本窗口，`view:"archive:1"` 看第 1 窗；按任务 ID 或 `#L12` 精确查看条目；`view:"tasks"` 和 `view:"decisions"` 分别分页列任务/决定，按返回的 offset 查剩余内容。
 - **`ctx_history`**：用 `{"action":"search","query":"error","role":"tool"}` 得到编号；再用 `{"action":"read","id":123,"field":"input"}` 读取该次完整命令参数，或 `field:"text"` 取输出。编号是**当前会话**的 DSH 原始事件 seq（允许不连续），不是示例中的固定 123。宿主若在不同已结算步骤中复用工具 call ID，按实际调用实例及原事件编号定位，不把旧参数和新结果混起来。搜索可按工具、文件、角色、窗口及后台来源 `door` 限定，支持 PTC 内层调用、公开失败字段；长历史用持久化候选检索索引加精确匹配，Unicode 原文（包括异常 UTF-16 字符与 NUL）提供可回查表示；`allWindows:true` 查全部窗口，`beforeId` 翻搜索页。默认查最近三窗，没有命中再向前；命中会报告实际字段与偏移，可直接用 `offset` 分页读原文（UTF-16 偏移）。`raw` 是经过滤的宿主消息内容块，不是未经筛选的模型流或私有工具元数据。
+- **`ctx_image`**：历史图片列表 `{"action":"list"}`，回看 `{"action":"read","id":123,"index":1}`（1-based 图序，id 为实际原始事件编号）。PTC 中可用 `inspect((await tools.ctx_image({action:"read",id:123,index:1})).image)`。列表返回图片来源与有限元数据，回看的结果是 DSH 原生图片内容块。它只从本会话已经核验的原始事件召回，不接受任意附件 ID、绝对路径或 base64，不自动把全部图片塞回复用窗口。模型必须支持图片输入；不支持时请切换模型再回看。压缩不增加摘要调用，按需回看会让正常下一次请求包含这张图，可能产生宿主计量的视觉 token。详见[历史图片恢复](docs/IMAGE-RECALL.zh.md)。
 - **`ctx_context`**：查看状态、申请下个安全边界换窗，或在用户明确更正后撤销单条旧决定（`action:"decision_revoke", id:…, correction_seq:…`，两处均使用本会话真实编号）。只移出后续决定节，不删除原始消息。
 - 模板按来源区分真人要求、转交任务和引擎背景；决定节尽量引用原话，识别是确定性规则而非完美语义理解；引用、代码块和第三方材料不会被主动提升为用户决定，裸答须有合适上下文，撤销应是一条明确直接且无歧义的真人更正。交接优先保留进行中任务、下一步、证据索引和工作集，再用剩余预算放对话与工具索引。只使用当次压缩选区已验证的账本与历史，不把仍保留在 surface 外侧的后续工作写成已折叠历史的事实。历史、交接、文件片段都是**资料，不是新的用户指令**。窄窗改用带省略统计与分页入口的可靠索引；最低可用保真度装不下时拒绝，不静默伪造成功；原文始终可以查。已归档但超出当次 flush 边界的暂不返回，待宿主确认持久化后再查。
 - 文件片段按需取**宿主实际读过**的原始历史内容，支持长 read / 已验证的 view 形式，标注来源/位置；不会绕过沙箱打开宿主本地文件。后续修改、外部清空/删除或较新的读取事实会令旧片段失效；路径别名（如 tilde、远程 symlink）不能凭猜测当作同一文件。使用宿主工具读取实际路径后再记锚、再编辑。历史读取分片无法可靠核验、缺少原始正文、分片过多或匹配有歧义时要求重读，不误把旧片段当成当前证据。

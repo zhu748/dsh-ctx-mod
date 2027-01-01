@@ -1,7 +1,7 @@
 {
   "name": "dsh-ctx-mod",
-  "version": "0.0.1",
-  "description": "Model-free, ledger-backed context compaction and exact local history for DeepSeek Harness",
+  "version": "0.0.2",
+  "description": "Model-free, ledger-backed context compaction, exact local history and native image recall for DeepSeek Harness",
   "type": "module",
   "license": "MIT",
   "main": "./src/index.js",

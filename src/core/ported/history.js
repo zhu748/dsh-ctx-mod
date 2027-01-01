@@ -20,6 +20,7 @@ export const stripInjected = (text)=>{
 };
 export const isOwnRow = (row)=>typeof row.tool === 'string' && (row.tool.startsWith(OWN_TOOL_PREFIX) || [
         'ctx_history',
+        'ctx_image',
         'ctx_ledger_read',
         'ctx_ledger_append',
         'ctx_context',
