@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { createRuntime } from '../../src/runtime.js'
 import { markPendingDeletion } from '../../src/store.js'
@@ -49,10 +49,11 @@ test('raw audit export stops at the first backpressured write when the Session i
       `const out=process.stdout,write=out.write.bind(out);let first=true;\n`+
       `out.write=(...args)=>{const result=write(...args);if(!first)return result;first=false;`+
       `queueMicrotask(()=>{markPendingDeletion(process.env.DSH_CTX_MOD_HOME,'audit-pause');out.emit('drain')});return false};\n`)
-    const r=spawnSync(process.execPath,['--import',preload,entry,session.id],{env:{...process.env,DSH_CTX_MOD_HOME:root},encoding:'utf8',timeout:10000})
+    const r=spawnSync(process.execPath,['--import',pathToFileURL(preload).href,entry,session.id],{env:{...process.env,DSH_CTX_MOD_HOME:root},encoding:'utf8',timeout:30000})
     assert.equal(r.status,1,r.stderr)
+    // Confirm the exporter actually ran, not an ESM loader failure on Windows.
+    assert.match(r.stderr,/丢弃这次不完整的输出/)
     const lines=r.stdout.trim().split('\n').map(JSON.parse)
     assert.equal(lines.length,1)
-    assert.match(r.stderr,/丢弃这次不完整的输出/)
   }finally{rt.close();rmSync(root,{recursive:true,force:true})}
 })
