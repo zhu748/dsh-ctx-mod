@@ -1,0 +1,30 @@
+{
+  "kind": "local component suite (not remote CI)",
+  "os": "Debian GNU/Linux 13 x64",
+  "hostKernel": "6.18.64",
+  "scripts": "node --test test/core/*.test.js test/runtime/*.test.js test/host/*.test.js test/panel/*.test.js",
+  "source": "v0.2.0 release candidate working tree",
+  "runs": [
+    {
+      "node": "24.22.3",
+      "tests": 250,
+      "passed": 250,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "node": "24.24.0",
+      "tests": 250,
+      "passed": 250,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "node": "26.13.1",
+      "tests": 250,
+      "passed": 250,
+      "failed": 0,
+      "skipped": 0
+    }
+  ]
+}

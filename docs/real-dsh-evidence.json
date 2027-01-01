@@ -1,10 +1,12 @@
 {
+  "archiveRelease": "0.1.0",
+  "archivePackageSha256": "b791d9fb96eb37f5b905bb1fbfed59338ba9327ec7ec4b518d37ff6b18f46e0b",
   "kind": "real DSH CLI + deterministic in-process model (no external provider)",
   "dsh": "0.4.1-alpha.2",
   "node": "v24.24.0",
   "platform": "linux",
   "arch": "x64",
-  "sessionId": "session-d8940caa-70ad-4064-afe0-2a3eb71ad796",
+  "sessionId": "session-1a044a15-d330-4196-8c93-c2df32d6afd2",
   "oldThresholdTokens": 180000,
   "newThresholdTokens": 15000,
   "pressureAtChange": 19792,

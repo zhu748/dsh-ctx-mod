@@ -178,14 +178,16 @@ describe('extractDecisions', ()=>{
             '不用发布，我是给 gpt 审查的。'
         ]);
     });
-    test('takes at most three decisions from one message', ()=>{
+    test('DSH-next intentionally keeps every explicit decision in a long message (upstream capped at three)', ()=>{
         const long = '不要用 npm。不要用 yarn。不要用 pnpm。不要用 bun。必须用 node。';
         expect(texts([
             person(1, long)
         ])).toEqual([
             '不要用 npm。',
             '不要用 yarn。',
-            '不要用 pnpm。'
+            '不要用 pnpm。',
+            '不要用 bun。',
+            '必须用 node。'
         ]);
     });
     test('reads an answer that trails off with a particle', ()=>{

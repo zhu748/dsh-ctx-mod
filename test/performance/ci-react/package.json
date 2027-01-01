@@ -1,0 +1,6 @@
+{
+  "name": "dsh-ctx-panel-race-tests",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {"react": "19.2.0", "react-test-renderer": "19.2.0"}
+}

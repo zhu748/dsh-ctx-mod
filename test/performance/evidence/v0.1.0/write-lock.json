@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "node": "v24.24.0",
+  "platform": "linux",
+  "lockMs": 2000,
+  "api": "setSettings",
+  "ok": true,
+  "error": null,
+  "elapsedMs": 2066.96,
+  "heartbeatMaxGapMs": 2106.47
+}

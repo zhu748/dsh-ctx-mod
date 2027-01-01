@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "node": "v24.24.0",
+  "platform": "linux",
+  "lockMs": 2000,
+  "api": "setSettings",
+  "ok": false,
+  "error": "插件数据库正被另一个会话写入，请重试",
+  "elapsedMs": 102.64,
+  "heartbeatMaxGapMs": 102.9
+}

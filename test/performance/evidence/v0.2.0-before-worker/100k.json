@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "source": {
+    "sourceTreeSha256": "b328203d41bb5a1ab27e4a778142e64a6095f6c91f670071eff098fdf56f86fd",
+    "runtimeCoreSha256": "d6d5ffd8653a8969db67670a792d9154b0a3616e6ed88f285951db1a1c4eb904",
+    "version": "0.2.0",
+    "commit": "f4e27c499a0e976d2a6aeb1d3e6fdc8062f86e95",
+    "trackedChanges": true,
+    "unchangedAtExit": false,
+    "runtimeCoreUnchangedAtExit": false
+  },
+  "host": {
+    "node": "v24.24.0",
+    "os": "linux",
+    "arch": "x64",
+    "sqlite": "3.54.1",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "release": "6.18.64",
+    "hostRamMiB": 9967.23
+  },
+  "synthetic": true,
+  "parameters": {
+    "eventsPerSession": 100000,
+    "sessions": 1,
+    "syntheticTasks": 1000,
+    "longFieldKiB": 512,
+    "payload": {
+      "toolArgsChars": 650,
+      "toolOutputChars": 2400,
+      "assistantChars": 800
+    },
+    "heartbeatIntervalMs": 10
+  },
+  "rows": [
+    {
+      "name": "sync.cold.parallel-sessions",
+      "p95GapMs": 135.51,
+      "p99GapMs": 320.95,
+      "ms": 35706.47,
+      "maxHeartbeatGapMs": 546.36,
+      "maxHeartbeatOverdueMs": 536.36,
+      "ticks": 733,
+      "rssBeforeMiB": 40.82,
+      "rssAfterMiB": 88.43,
+      "processPeakRssMiB": 88.79
+    },
+    {
+      "name": "sync.warm.parallel-sessions",
+      "p95GapMs": 10.9,
+      "p99GapMs": 10.9,
+      "ms": 5.18,
+      "maxHeartbeatGapMs": 10.9,
+      "maxHeartbeatOverdueMs": 0.9,
+      "ticks": 2,
+      "rssBeforeMiB": 88.43,
+      "rssAfterMiB": 89.18,
+      "processPeakRssMiB": 89.18
+    },
+    {
+      "name": "sync.incremental.four-events-each",
+      "p95GapMs": 22.21,
+      "p99GapMs": 22.21,
+      "ms": 22.61,
+      "maxHeartbeatGapMs": 22.21,
+      "maxHeartbeatOverdueMs": 12.21,
+      "ticks": 2,
+      "rssBeforeMiB": 89.18,
+      "rssAfterMiB": 89.12,
+      "processPeakRssMiB": 90.06
+    },
+    {
+      "name": "ledger.append",
+      "p95GapMs": 132.71,
+      "p99GapMs": 132.71,
+      "ms": 132.41,
+      "maxHeartbeatGapMs": 132.71,
+      "maxHeartbeatOverdueMs": 122.71,
+      "ticks": 2,
+      "rssBeforeMiB": 89.12,
+      "rssAfterMiB": 89.12,
+      "processPeakRssMiB": 90.06
+    },
+    {
+      "name": "ledger.exact",
+      "p95GapMs": 139.74,
+      "p99GapMs": 139.74,
+      "ms": 133.84,
+      "maxHeartbeatGapMs": 139.74,
+      "maxHeartbeatOverdueMs": 129.74,
+      "ticks": 2,
+      "rssBeforeMiB": 89.12,
+      "rssAfterMiB": 89.25,
+      "processPeakRssMiB": 90.06
+    },
+    {
+      "name": "history.search.tail-hit",
+      "p95GapMs": 20.22,
+      "p99GapMs": 47.06,
+      "ms": 580.05,
+      "maxHeartbeatGapMs": 47.06,
+      "maxHeartbeatOverdueMs": 37.06,
+      "ticks": 36,
+      "rssBeforeMiB": 89.25,
+      "rssAfterMiB": 90.12,
+      "processPeakRssMiB": 90.12
+    },
+    {
+      "name": "history.search.old-hit",
+      "p95GapMs": 27.85,
+      "p99GapMs": 37.43,
+      "ms": 674,
+      "maxHeartbeatGapMs": 37.43,
+      "maxHeartbeatOverdueMs": 27.43,
+      "ticks": 42,
+      "rssBeforeMiB": 90.12,
+      "rssAfterMiB": 90.12,
+      "processPeakRssMiB": 90.12
+    },
+    {
+      "name": "history.search.miss",
+      "p95GapMs": 20.55,
+      "p99GapMs": 35.58,
+      "ms": 458.05,
+      "maxHeartbeatGapMs": 35.58,
+      "maxHeartbeatOverdueMs": 25.58,
+      "ticks": 31,
+      "rssBeforeMiB": 90.12,
+      "rssAfterMiB": 90.12,
+      "processPeakRssMiB": 90.12
+    },
+    {
+      "name": "history.exact.deep-page",
+      "p95GapMs": 10.25,
+      "p99GapMs": 10.25,
+      "ms": 2.47,
+      "maxHeartbeatGapMs": 10.25,
+      "maxHeartbeatOverdueMs": 0.25,
+      "ticks": 2,
+      "rssBeforeMiB": 90.5,
+      "rssAfterMiB": 90.5,
+      "processPeakRssMiB": 90.5
+    },
+    {
+      "name": "history.exact.burst-16",
+      "p95GapMs": 63.72,
+      "p99GapMs": 63.72,
+      "ms": 63.67,
+      "maxHeartbeatGapMs": 63.72,
+      "maxHeartbeatOverdueMs": 53.72,
+      "ticks": 2,
+      "rssBeforeMiB": 91,
+      "rssAfterMiB": 97.75,
+      "processPeakRssMiB": 97.75
+    },
+    {
+      "name": "history.search.burst-8",
+      "p95GapMs": 38,
+      "p99GapMs": 64.21,
+      "ms": 6109.55,
+      "maxHeartbeatGapMs": 114.82,
+      "maxHeartbeatOverdueMs": 104.82,
+      "ticks": 324,
+      "rssBeforeMiB": 97.75,
+      "rssAfterMiB": 54.65,
+      "processPeakRssMiB": 97.78
+    },
+    {
+      "name": "handoff.runtime.large-history",
+      "p95GapMs": 1784.12,
+      "p99GapMs": 1784.12,
+      "ms": 1784.05,
+      "maxHeartbeatGapMs": 1784.12,
+      "maxHeartbeatOverdueMs": 1774.12,
+      "ticks": 2,
+      "rssBeforeMiB": 54.65,
+      "rssAfterMiB": 243.66,
+      "processPeakRssMiB": 243.66
+    },
+    {
+      "name": "ledger.home.many-active",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 3.23,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 243.66,
+      "rssAfterMiB": 243.66,
+      "processPeakRssMiB": 243.66
+    },
+    {
+      "name": "handoff.many-active",
+      "p95GapMs": 9.5,
+      "p99GapMs": 9.5,
+      "ms": 3.99,
+      "maxHeartbeatGapMs": 9.5,
+      "maxHeartbeatOverdueMs": 0,
+      "ticks": 2,
+      "rssBeforeMiB": 243.66,
+      "rssAfterMiB": 246.16,
+      "processPeakRssMiB": 246.16
+    },
+    {
+      "name": "ledger.home.many-done",
+      "p95GapMs": 11.42,
+      "p99GapMs": 11.42,
+      "ms": 11.15,
+      "maxHeartbeatGapMs": 11.42,
+      "maxHeartbeatOverdueMs": 1.42,
+      "ticks": 2,
+      "rssBeforeMiB": 246.28,
+      "rssAfterMiB": 247.91,
+      "processPeakRssMiB": 247.91
+    },
+    {
+      "name": "decisions.render.many",
+      "p95GapMs": 10.71,
+      "p99GapMs": 10.71,
+      "ms": 4.92,
+      "maxHeartbeatGapMs": 10.71,
+      "maxHeartbeatOverdueMs": 0.71,
+      "ticks": 2,
+      "rssBeforeMiB": 248.16,
+      "rssAfterMiB": 248.78,
+      "processPeakRssMiB": 248.78
+    }
+  ],
+  "runtimeHandoffTokens": 1084,
+  "activeHomeTokens": 810,
+  "activeHandoffTokens": 1156,
+  "onDiskMiBBeforeClose": 249.24,
+  "success": true
+}

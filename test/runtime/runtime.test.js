@@ -1,10 +1,11 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,rmSync,statSync,readFileSync,writeFileSync,symlinkSync} from 'node:fs'
-import {tmpdir} from 'node:os'
+import {mkdtempSync,rmSync,statSync,readFileSync,writeFileSync,symlinkSync,readdirSync,mkdirSync} from 'node:fs'
+import {tmpdir,homedir} from 'node:os'
+import {DatabaseSync} from 'node:sqlite'
 import {join} from 'node:path'
 import {createRuntime} from '../../src/runtime.js'
-import {defaultRoot} from '../../src/store.js'
+import {defaultRoot,markPendingDeletion} from '../../src/store.js'
 function setup(t) {
  const dir=mkdtempSync(join(tmpdir(),'dsh-ctx-unit-')), r=createRuntime(dir)
  t.after(()=>{r.close();rmSync(dir,{recursive:true,force:true})})
@@ -85,6 +86,7 @@ test('restart reconciles audit with actual host checkpoint or labels unresolved 
  const {r,dir}=setup(t),s=Session();s.user('x')
  r.audit(s,{attempt:'a',phase:'start',trigger:'pressure',before:4000});assert.equal((await r.logs(s)).length,1)
  s.add('compaction/start',{compactionId:'abc'})
+ s.add('compaction/summary',{compactionId:'abc',shadowedSeqs:[0]})
  s.add('user/message',{role:'user',source:{kind:'compact-checkpoint',compactionId:'abc'},content:[{type:'text',text:'x'}]})
  s.add('compaction/end',{compactionId:'abc'})
  const r2=createRuntime(dir);try{
@@ -100,16 +102,20 @@ test('corrupt database is never replaced; symlink db will not be followed on POS
  rmSync(file);const target=join(dir,'secret');writeFileSync(target,'do-not-touch',{mode:0o600});symlinkSync(target,file)
  assert.throws(()=>r.getSettings());assert.equal(readFileSync(target,'utf8'),'do-not-touch')
 })
-test('revoking a decision never deletes its original and never trusts assistant hints as decisions',async t=>{
+test('revoking a decision requires later human evidence and keeps original',async t=>{
  const {r}=setup(t),s=Session();const id=s.user('以后必须使用 UTC 时间戳，请保留格式。')
- await r.ledgerAppend(s,entry);assert.match(await r.revokeDecision(s,id),/未删除/)
- await assert.rejects(r.revokeDecision(s,id),/不是/);assert.match(await r.history(s,{action:'read',id}),/UTC/)
+ await r.ledgerAppend(s,entry)
+ await assert.rejects(r.revokeDecision(s,{seq:id,correctionSeq:id}),/更正|撤销|决定/)
+ const correction=s.user('撤销之前必须使用 UTC 时间戳的要求。')
+ // Exact correction mapping/ID validation exercised by the core suite.
+ await assert.rejects(r.revokeDecision(s,{id:'unknown-decision-id',correctionSeq:correction}),/更正|撤销|决定/)
+ assert.match(await r.history(s,{action:'read',id}),/UTC/)
 })
 test('only an explicit boolean enables host fallback; only clean archive and stale bookkeeping are eligible',async t=>{
  const {r,dir}=setup(t),s=Session()
  assert.equal(r.getSettings().summaryFallback,false);r.setSettings({thresholdRatio:0.42})
- assert.throws(()=>r.setSettings({summaryFallback:'on'}));r.setSettings({summaryFallback:true});assert.equal(r.getSettings().thresholdRatio,0.42)
- r.close();assert.equal(r.getSettings().summaryFallback,true)
+ assert.throws(()=>r.setSettings({summaryFallback:'on'},s));r.setSettings({summaryFallback:true},s);assert.equal(r.getSettings().thresholdRatio,0.42);assert.equal(r.getSettings(Session('other')).summaryFallback,false)
+ r.close();assert.equal(r.getSettings(s).summaryFallback,true);assert.equal(r.getSettings().summaryFallback,false)
  s.user('必须验证');await assert.rejects(r.handoff(s),{code:'CTX_MOD_LEDGER_STALE'})
  await assert.rejects(r.ledgerAppend(s,{}));await assert.rejects(r.handoff(s),e=>e.code!=='CTX_MOD_LEDGER_STALE')
  s.add('step/start',{});s.add('tool/result',{message:{toolCallId:'orphan',content:[]}})
@@ -119,5 +125,215 @@ test('default search includes delegated work but no fake human attribution',asyn
  const {r}=setup(t),s=Session()
  const id=s.user('转交：必须复核 parser 的输入边界','agent-message')
  assert.match(await r.history(s,{action:'search',query:'复核'}),new RegExp('#'+id+' '))
- await assert.rejects(r.revokeDecision(s,id),/不是当前/)
+ await assert.rejects(r.revokeDecision(s,{seq:id,correctionSeq:id}),/决定|更正|撤销/)
+})
+function ptcStart(s,sub,name,args,root='root'){return s.add('tool/ptc-dispatch-start',{rootCallId:root,parentCallId:root,subCallId:sub,name,arguments:args})}
+function ptcSettle(s,sub,name,args,text,root='root',isError=false){return s.add('tool/ptc-dispatch',{rootCallId:root,parentCallId:root,subCallId:sub,name,arguments:args,content:[{type:'text',text}],isError})}
+test('PTC settled IDs provide exact evidence, pending nested write cannot be compressed, later write requires rebooking',async t=>{
+ const {r}=setup(t),s=Session();s.add('step/start',{});s.user('继续开发')
+ const root=s.add('tool/call',{callId:'root',name:'run_code',arguments:'{}'})
+ const body='原文👩 '+('line '.repeat(1200))+' END_MARKER'
+ ptcStart(s,'sub1','read',{path:'/unmounted/a.js'});const res=ptcSettle(s,'sub1','read',{path:'/unmounted/a.js'},body)
+ assert.match(await r.history(s,{action:'search',tool:'read',query:'END_MARKER'}),new RegExp('#'+res+' .*offset='))
+ assert.match(await r.history(s,{action:'read',id:res,field:'input'}),/unmounted/)
+ assert.match(await r.history(s,{action:'read',id:res,offset:body.length-12}),/END_MARKER/)
+ await r.ledgerAppend(s,entry)
+ ptcStart(s,'sub2','write',{path:'/unmounted/a.js',content:'new'})
+ await assert.rejects(r.handoff(s,{trigger:'manual'}),/未结算/)
+ ptcSettle(s,'sub2','write',{path:'/unmounted/a.js',content:'new'},'ok')
+ s.add('tool/result',{message:{toolCallId:'root',source:{kind:'tool'},content:[{type:'text',text:'wrapper'}]}})
+ await assert.rejects(r.handoff(s,{trigger:'manual'}),/未记账/)
+ await r.ledgerAppend(s,entry);assert.match(await r.handoff(s,{trigger:'manual'}),/解析/)
+ assert.ok(root<res)
+})
+test('long anchor is fetched from exact PTC read after async settlement; not from bounded preview',async t=>{
+ const {r}=setup(t),s=Session();s.add('step/start',{});s.user('修改测试文件')
+ const args={path:'/unmounted/a.js'},body='<path>/unmounted/a.js</path>\n<type>file</type>\n<content>\n'+Array.from({length:100},(_,i)=>(i+1)+': '+('a'.repeat(50))+(i===89?' EXACT_ANCHOR':'' )).join('\n')+'\n</content>'
+ ptcStart(s,'r','read',args);ptcStart(s,'ledger','ctx_ledger_append',{})
+ setTimeout(()=>ptcSettle(s,'r','read',args,body),50)
+ await r.ledgerAppend(s,{...entry,anchors:[{path:'/unmounted/a.js',match:'EXACT_ANCHOR',note:'修改这里'}]})
+ const cp=await r.handoff(s,{budget:2200});assert.match(cp,/EXACT_ANCHOR/)
+})
+test('same length replacement after reopen is blocked and former success invalidated',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('要求必须 UTC');await r.ledgerAppend(s,entry)
+ r.audit(s,{attempt:'a',phase:'start',trigger:'manual'})
+ s.add('compaction/start',{compactionId:'c'});r.audit(s,{attempt:'a',phase:'host-start',hostCompactionId:'c'})
+ s.add('compaction/summary',{compactionId:'c'});s.user('checkpoint','compact-checkpoint');s.e.at(-1).data.source.compactionId='c'
+ s.add('compaction/end',{compactionId:'c'})
+ await r.confirm(s,'c');r.audit(s,{attempt:'a',phase:'success',hostCompactionId:'c',after:100})
+ r.close()
+ const repl=Session();for(const e of structuredClone(s.e))repl.e.push(e);repl.e[0].data.content[0].text='changed same seq'
+ await assert.rejects(r.sync(repl),/前缀分叉/)
+ const logs=await r.logs(repl);assert.equal(logs[0].phase,'archive-conflict');assert.ok(logs.some(x=>x.phase==='unverified-success'&&x.after===null))
+ const other=createRuntime(dir);try{assert.match(await other.history(s,{action:'read',id:0}),/UTC/)}finally{other.close()}
+})
+test('selected prefix ignores newly retained user prompt; later stale ledger cannot grant coverage',async t=>{
+ const {r}=setup(t),s=Session();s.user('旧需求');const id=s.tool('bash',{command:'ok'},'ok');await r.ledgerAppend(s,entry)
+ const newest=s.user('新的要求必须保留 CSV 格式。')
+ assert.match(await r.handoff(s,{trigger:'manual',range:{seqs:[0,id]}}),/旧需求/)
+ await assert.rejects(r.handoff(s,{trigger:'manual'}),/账本/)
+ assert.ok(newest>id)
+})
+test('all-window search cursor, exact UTF16 offsets after surrogate pair and long read paging',async t=>{
+ const {r}=setup(t),s=Session(); const body='👩'.repeat(9100)+'XYZ_UNIQUE👨\tEND'
+ const first=s.tool('bash',{command:'x'},body), second=s.tool('bash',{command:'x'},body)
+ const hit=await r.history(s,{action:'search',query:'XYZ_UNIQUE',limit:1,allWindows:true})
+ assert.match(hit,new RegExp('#'+second+' .*offset=18200'));assert.match(hit,/XYZ_UNIQUE/);assert.match(hit,/beforeId=/)
+ assert.match(await r.history(s,{action:'search',query:'XYZ_UNIQUE',beforeId:second,allWindows:true}),new RegExp('#'+first+' '))
+ let joined='',off=0
+ for(;;){const v=await r.history(s,{action:'read',id:first,offset:off,limit:3033});const index=v.indexOf('\n');joined+=v.slice(index+1);const next=v.slice(0,index).match(/下一页 offset=(\d+)/);if(!next)break;off=+next[1]}
+ assert.equal(joined,body)
+})
+test('delete is idempotent, removes all indexed state and prevents stale session reopening',async t=>{
+ const {r,dir}=setup(t),s=Session(),b=Session('b')
+ s.user('A-PRIVATE');b.user('B-PRIVATE');await r.ledgerAppend(s,entry);await r.sync(b)
+ r.setSettings({summaryFallback:true},s);r.audit(s,{attempt:'a',phase:'start'})
+ await r.removeSessions([s.id]);await r.removeSessions([s.id])
+ await assert.rejects(r.sync(s),/永久删除/)
+ const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+ for(const table of ['history','ledger','audit','event_hash','session_fallback'])assert.equal(db.prepare('SELECT count(*) n FROM '+table+' WHERE sid=?').get(s.id).n,0)
+ }finally{db.close()}
+ assert.match(await r.history(b,{action:'read',id:0}),/B-PRIVATE/)
+ assert.equal(r.getSettings(s).summaryFallback,false)
+})
+test('DSH path tilde separators match host normalization',()=>{
+ assert.equal(defaultRoot({DSH_HOME:'~\\test-home'}),join(homedir(),'test-home','data','ctx-mod'))
+})
+test('v1 migration preserves existing ratio/ledger, backfills missing PTC and fingerprints without re-enabling old fallback',async t=>{
+ const {r,dir}=setup(t),s=Session();const old=s.user('旧任务')
+ await r.ledgerAppend(s,entry);r.setSettings({thresholdRatio:.63,summaryFallback:true},s);r.close()
+ // Emulate v1 schema contents: old tables retained, v2-only projection removed.
+ // SQLite user_version=1 and legacy global fallback are exactly the legacy contract.
+ const db=new DatabaseSync(join(dir,'state.sqlite'))
+ db.exec("DROP TABLE v2_state; DROP TABLE event_hash; DROP TABLE native_call; DROP TABLE ptc; DROP TABLE ptc_closed; DROP TABLE details; DROP TABLE host_summary; DROP TABLE replacement_sources; DROP TABLE audit_final; DROP TABLE session_fallback; DROP TABLE decision_revoked; DROP TABLE tombstone; DROP TABLE field_len; DROP TABLE field_mark; INSERT INTO fallback_policy VALUES(1,1); PRAGMA user_version=1;")
+ db.close()
+ ptcStart(s,'late','read',{path:'a.js'});const res=ptcSettle(s,'late','read',{path:'a.js'},'ORIGINAL_PTC')
+ assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+ assert.equal(r.getSettings(s).thresholdRatio,.63);assert.equal(r.getSettings(s).summaryFallback,false)
+ assert.match(await r.history(s,{action:'read',id:old}),/旧任务/)
+ assert.match(await r.history(s,{action:'read',id:res}),/ORIGINAL_PTC/)
+})
+test('settings CAS never overwrites a concurrently updated threshold or fallback',t=>{
+ const {r}=setup(t),s=Session()
+ r.setSettings({thresholdRatio:.63},s)
+ assert.throws(()=>r.setSettings({thresholdRatio:.72,expectedThresholdRatio:.8},s),/另一客户端/)
+ assert.equal(r.getSettings(s).thresholdRatio,.63)
+ r.setSettings({summaryFallback:true,expectedSummaryFallback:false},s)
+ assert.throws(()=>r.setSettings({summaryFallback:false,expectedSummaryFallback:false},s),/另一客户端/)
+ assert.equal(r.getSettings(s).summaryFallback,true)
+})
+test('projection honors flush snapshot cutoff rather than indexing live tail',async t=>{
+ const {r}=setup(t),s=Session();s.user('DURABLE');s.user('LIVE_TAIL')
+ assert.equal((await r.sync(s,{maxSeq:1})).cursor,1)
+ assert.doesNotMatch(await r.history(s,{action:'search',query:'LIVE_TAIL'},{maxSeq:1}),/#1 /)
+ assert.match(await r.history(s,{action:'search',query:'LIVE_TAIL'},{flush:async()=>2}),/#1 /)
+})
+test('late checkpoint lineage never includes earlier-seq unread prompt',async t=>{
+ const {r}=setup(t),s=Session()
+ s.user('旧需求');const work=s.tool('bash',{command:'ok'},'ok');await r.ledgerAppend(s,entry)
+ const unread=s.user('尚未阅读的新用户需求 MUST_NOT_IN_HANDOFF')
+ s.add('compaction/start',{compactionId:'c'})
+ const summary=s.add('compaction/summary',{compactionId:'c',shadowedSeqs:[0,work]})
+ const cp=s.user('previous checkpoint','compact-checkpoint')
+ s.e[cp].data.source.compactionId='c';s.e[cp].surfaceOp={op:'replace',startSeq:0,endSeq:work};s.e[cp].sourceEventSeqs=[summary,0,work]
+ s.add('compaction/end',{compactionId:'c'})
+ // Explicit emergency permits no new window record but still cannot summarize unread input.
+ const out=await r.handoff(s,{trigger:'emergency',emergency:true,budget:1500,range:{seqs:[cp]}})
+ assert.doesNotMatch(out,/MUST_NOT_IN_HANDOFF/);assert.ok(unread<cp)
+})
+test('host failed root closure marks unobserved PTC writes uncertain; fresh verification record can resume',async t=>{
+ const {r}=setup(t),s=Session();s.add('step/start',{});s.user('继续修改')
+ s.add('tool/call',{callId:'root',name:'run_code',arguments:'{}'})
+ await r.ledgerAppend(s,entry)
+ const pending=ptcStart(s,'pending','write',{path:'/unmounted/a.js',content:'unknown'})
+ s.add('tool/result',{message:{toolCallId:'root',source:{kind:'tool'},isError:true,content:[{type:'text',text:'host aborted'}]}})
+ assert.match(await r.history(s,{action:'read',id:pending,field:'error'}),/未结算/)
+ assert.match(await r.history(s,{action:'search',query:'可能已修改',tool:'write'}),new RegExp('#'+pending+' '))
+ await assert.rejects(r.handoff(s,{trigger:'manual'}),/未记账/)
+ s.add('step/start',{});s.tool('read',{path:'/unmounted/a.js'},'checked actual file after interruption')
+ await r.ledgerAppend(s,{...entry,text:'已再次读取确认宿主中断后的实际文件内容'})
+ assert.match(await r.handoff(s,{trigger:'manual'}),/中断/)
+})
+test('legacy backfill rejects old message seq reused for non-message event',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('PRIVATE ORIGINAL');await r.ledgerAppend(s,entry);r.close()
+ const db=new DatabaseSync(join(dir,'state.sqlite'));db.exec('DROP TABLE v2_state;DROP TABLE event_hash;DROP TABLE native_call;PRAGMA user_version=1');db.close()
+ const replacement=Session();replacement.add('step/start',{})
+ await assert.rejects(r.sync(replacement),/旧档案|冲突/)
+ const inspect=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+ assert.equal(inspect.prepare('SELECT body FROM history WHERE sid=? AND seq=0').get(s.id).body,'PRIVATE ORIGINAL')
+ }finally{inspect.close()}
+})
+test('long stale worker error is fenced after concurrent ledger mutation (no fallback authorization)',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('需要完成任务')
+ // Log-only events force the worker path without materializing a huge string.
+ for(let i=1;i<8200;i++)s.add('step/start',{})
+ await r.sync(s)
+ const cross=new DatabaseSync(join(dir,'state.sqlite'));t.after(()=>cross.close())
+ const result=r.handoff(s,{trigger:'pressure',budget:1200})
+ // Host session lock is per process; this append represents another writer
+ // changing the durable ledger revision while the read-only worker runs.
+ const mutation=new Promise(resolve=>setImmediate(()=>{
+   cross.prepare('INSERT INTO ledger VALUES (?,?,?)').run(s.id,1,JSON.stringify({...entry,seq:1,ts:Date.now(),window:1,request_ref:0,through:0}))
+   resolve()
+ }))
+ await assert.rejects(result,e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/改变|更改|变更/.test(e.message))
+ await mutation
+ assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+})
+test('concurrent writer cannot advance an unrelated same-length host prefix without verification',async t=>{
+ const {r,dir}=setup(t),a=Session(),b=Session()
+ a.user('A_ONLY_REQUIREMENT');b.user('B_ONLY_REQUIREMENT');a.user('shared tail');b.user('shared tail')
+ let resume,entered
+ const waiting=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>resume=resolve),reader=a.readEvents
+ a.readEvents=async(...args)=>{entered();await gate;return reader(...args)}
+ const pending=r.sync(a);await waiting
+ const other=createRuntime(dir)
+ try{
+   await other.sync(b);resume()
+   await assert.rejects(pending,/前缀分叉/)
+   await assert.rejects(r.history(a,{action:'read',id:0}),/前缀分叉/)
+   assert.match(await other.history(b,{action:'read',id:0}),/B_ONLY_REQUIREMENT/)
+ }finally{resume();other.close()}
+})
+test('session erase retries a blocked COMMIT, not just BEGIN lock contention',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('erase me');await r.sync(s)
+ const reader=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});reader.exec('BEGIN');reader.prepare('SELECT body FROM history').all()
+ const release=new Promise(resolve=>setTimeout(()=>{reader.exec('COMMIT');reader.close();resolve()},250))
+ try{await r.removeSessions([s.id]);await release;await assert.rejects(r.sync(s),/永久删除/)}finally{await release}
+})
+test('handoff witness detects metadata append occurring during optional model fallback',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('进行任务')
+ const {text,witness}=await r.handoff(s,{emergency:true,budget:1500,returnWitness:true})
+ assert.match(text,/账本|LEDGER INCOMPLETE/)
+ assert.equal(await r.validateWitness(s,witness),true)
+ const other=createRuntime(dir)
+ try{await other.ledgerAppend(s,entry);await assert.rejects(r.validateWitness(s,witness),/改变/)}finally{other.close()}
+})
+test('durable deletion marker replays after process restart and never erases another sid',async t=>{
+ const {r,dir}=setup(t),s=Session(),b=Session('b');s.user('PRIVATE A');b.user('PRIVATE B')
+ await r.sync(s);await r.sync(b);r.close()
+ markPendingDeletion(dir,s.id) // equivalent to interruption after marker fsync, before DB cleanup
+ const restarted=createRuntime(dir)
+ try{
+  await assert.rejects(restarted.sync(s),/永久删除/)
+  assert.match(await restarted.history(b,{action:'read',id:0}),/PRIVATE B/)
+ }finally{restarted.close()}
+ const check=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{assert.equal(check.prepare('SELECT count(*) n FROM history WHERE sid=?').get(s.id).n,0)}finally{check.close()}
+})
+test('mismatched pending marker cannot delete another session; symlink directory is rejected',async t=>{
+ const {r,dir}=setup(t),a=Session(),b=Session('b');a.user('A SIDE');b.user('B SIDE')
+ await r.sync(a);await r.sync(b);r.close()
+ markPendingDeletion(dir,a.id)
+ const pending=join(dir,'pending-deletions'),file=join(pending,readdirSync(pending).find(x=>x.endsWith('.json')))
+ writeFileSync(file,JSON.stringify({v:1,sid:b.id}))
+ assert.throws(()=>r.getSettings(),/待删除标记内容与名称不匹配/)
+ const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+ assert.equal(db.prepare('SELECT body FROM history WHERE sid=?').get(b.id).body,'B SIDE')
+ assert.equal(db.prepare('SELECT body FROM history WHERE sid=?').get(a.id).body,'A SIDE')
+ }finally{db.close()}
+ if(process.platform!=='win32'){
+   rmSync(pending,{recursive:true});const target=join(dir,'target');mkdirSync(target,{mode:0o700});symlinkSync(target,pending)
+   assert.throws(()=>markPendingDeletion(dir,a.id),/私有目录/)
+   assert.equal(readdirSync(target).length,0)
+ }
 })

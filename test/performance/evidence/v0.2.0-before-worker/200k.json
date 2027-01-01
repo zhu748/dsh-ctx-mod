@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "source": {
+    "sourceTreeSha256": "0bb3bc0147b18138983d21e4b244522df3e3d7339cfce123463b117355d896a1",
+    "runtimeCoreSha256": "75a3e1b2ae0c61f1a9bfd4d58e022abbe4c9d4465826aea97a0e23809805bc39",
+    "version": "0.2.0",
+    "commit": "f4e27c499a0e976d2a6aeb1d3e6fdc8062f86e95",
+    "trackedChanges": true,
+    "unchangedAtExit": false,
+    "runtimeCoreUnchangedAtExit": false
+  },
+  "host": {
+    "node": "v24.24.0",
+    "os": "linux",
+    "arch": "x64",
+    "sqlite": "3.54.1",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "release": "6.18.64",
+    "hostRamMiB": 9967.23
+  },
+  "synthetic": true,
+  "parameters": {
+    "eventsPerSession": 200000,
+    "sessions": 1,
+    "syntheticTasks": 1500,
+    "longFieldKiB": 512,
+    "payload": {
+      "toolArgsChars": 650,
+      "toolOutputChars": 2400,
+      "assistantChars": 800
+    },
+    "heartbeatIntervalMs": 10
+  },
+  "rows": [
+    {
+      "name": "sync.cold.parallel-sessions",
+      "p95GapMs": 53.61,
+      "p99GapMs": 203.47,
+      "ms": 37273.98,
+      "maxHeartbeatGapMs": 1173.85,
+      "maxHeartbeatOverdueMs": 1163.85,
+      "ticks": 1297,
+      "rssBeforeMiB": 40.45,
+      "rssAfterMiB": 120.02,
+      "processPeakRssMiB": 120.02
+    },
+    {
+      "name": "sync.warm.parallel-sessions",
+      "p95GapMs": 13.61,
+      "p99GapMs": 13.61,
+      "ms": 5.7,
+      "maxHeartbeatGapMs": 13.61,
+      "maxHeartbeatOverdueMs": 3.61,
+      "ticks": 2,
+      "rssBeforeMiB": 120.02,
+      "rssAfterMiB": 120.9,
+      "processPeakRssMiB": 120.9
+    },
+    {
+      "name": "sync.incremental.four-events-each",
+      "p95GapMs": 12.57,
+      "p99GapMs": 12.57,
+      "ms": 12.19,
+      "maxHeartbeatGapMs": 12.57,
+      "maxHeartbeatOverdueMs": 2.57,
+      "ticks": 2,
+      "rssBeforeMiB": 120.9,
+      "rssAfterMiB": 120.77,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "ledger.append",
+      "p95GapMs": 239.36,
+      "p99GapMs": 239.36,
+      "ms": 239.27,
+      "maxHeartbeatGapMs": 239.36,
+      "maxHeartbeatOverdueMs": 229.36,
+      "ticks": 2,
+      "rssBeforeMiB": 120.77,
+      "rssAfterMiB": 120.77,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "ledger.exact",
+      "p95GapMs": 10.38,
+      "p99GapMs": 10.38,
+      "ms": 2.88,
+      "maxHeartbeatGapMs": 10.38,
+      "maxHeartbeatOverdueMs": 0.38,
+      "ticks": 2,
+      "rssBeforeMiB": 120.77,
+      "rssAfterMiB": 120.89,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "history.search.tail-hit",
+      "p95GapMs": 22.87,
+      "p99GapMs": 58.24,
+      "ms": 1271.91,
+      "maxHeartbeatGapMs": 58.24,
+      "maxHeartbeatOverdueMs": 48.24,
+      "ticks": 79,
+      "rssBeforeMiB": 120.89,
+      "rssAfterMiB": 121.52,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "history.search.old-hit",
+      "p95GapMs": 34.59,
+      "p99GapMs": 59.35,
+      "ms": 1606.96,
+      "maxHeartbeatGapMs": 59.35,
+      "maxHeartbeatOverdueMs": 49.35,
+      "ticks": 90,
+      "rssBeforeMiB": 121.52,
+      "rssAfterMiB": 121.52,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "history.search.miss",
+      "p95GapMs": 29.96,
+      "p99GapMs": 35.88,
+      "ms": 1652.18,
+      "maxHeartbeatGapMs": 35.88,
+      "maxHeartbeatOverdueMs": 25.88,
+      "ticks": 94,
+      "rssBeforeMiB": 121.52,
+      "rssAfterMiB": 121.52,
+      "processPeakRssMiB": 121.77
+    },
+    {
+      "name": "history.exact.deep-page",
+      "p95GapMs": 10.38,
+      "p99GapMs": 10.38,
+      "ms": 2.41,
+      "maxHeartbeatGapMs": 10.38,
+      "maxHeartbeatOverdueMs": 0.38,
+      "ticks": 2,
+      "rssBeforeMiB": 121.89,
+      "rssAfterMiB": 121.89,
+      "processPeakRssMiB": 121.89
+    },
+    {
+      "name": "history.exact.burst-16",
+      "p95GapMs": 38.63,
+      "p99GapMs": 38.63,
+      "ms": 35.53,
+      "maxHeartbeatGapMs": 38.63,
+      "maxHeartbeatOverdueMs": 28.63,
+      "ticks": 2,
+      "rssBeforeMiB": 122.27,
+      "rssAfterMiB": 129.02,
+      "processPeakRssMiB": 129.02
+    },
+    {
+      "name": "history.search.burst-8",
+      "p95GapMs": 23.77,
+      "p99GapMs": 47.2,
+      "ms": 9572.61,
+      "maxHeartbeatGapMs": 161.16,
+      "maxHeartbeatOverdueMs": 151.16,
+      "ticks": 582,
+      "rssBeforeMiB": 129.02,
+      "rssAfterMiB": 54.62,
+      "processPeakRssMiB": 129.14
+    },
+    {
+      "name": "handoff.runtime.large-history",
+      "p95GapMs": 6045.41,
+      "p99GapMs": 6045.41,
+      "ms": 6045.36,
+      "maxHeartbeatGapMs": 6045.41,
+      "maxHeartbeatOverdueMs": 6035.41,
+      "ticks": 2,
+      "rssBeforeMiB": 54.62,
+      "rssAfterMiB": 385.25,
+      "processPeakRssMiB": 407.49
+    },
+    {
+      "name": "ledger.home.many-active",
+      "p95GapMs": 10.16,
+      "p99GapMs": 10.16,
+      "ms": 6.8,
+      "maxHeartbeatGapMs": 10.16,
+      "maxHeartbeatOverdueMs": 0.16,
+      "ticks": 2,
+      "rssBeforeMiB": 385.25,
+      "rssAfterMiB": 385.25,
+      "processPeakRssMiB": 407.49
+    },
+    {
+      "name": "handoff.many-active",
+      "p95GapMs": 10.98,
+      "p99GapMs": 10.98,
+      "ms": 10.56,
+      "maxHeartbeatGapMs": 10.98,
+      "maxHeartbeatOverdueMs": 0.98,
+      "ticks": 2,
+      "rssBeforeMiB": 385.25,
+      "rssAfterMiB": 385.38,
+      "processPeakRssMiB": 407.49
+    },
+    {
+      "name": "ledger.home.many-done",
+      "p95GapMs": 30.1,
+      "p99GapMs": 30.1,
+      "ms": 30.03,
+      "maxHeartbeatGapMs": 30.1,
+      "maxHeartbeatOverdueMs": 20.1,
+      "ticks": 2,
+      "rssBeforeMiB": 385.38,
+      "rssAfterMiB": 385.38,
+      "processPeakRssMiB": 407.49
+    },
+    {
+      "name": "decisions.render.many",
+      "p95GapMs": 12.43,
+      "p99GapMs": 12.43,
+      "ms": 5.05,
+      "maxHeartbeatGapMs": 12.43,
+      "maxHeartbeatOverdueMs": 2.43,
+      "ticks": 2,
+      "rssBeforeMiB": 385.38,
+      "rssAfterMiB": 385.38,
+      "processPeakRssMiB": 407.49
+    }
+  ],
+  "runtimeHandoffTokens": 1085,
+  "activeHomeTokens": 825,
+  "activeHandoffTokens": 1190,
+  "onDiskMiBBeforeClose": 497.88,
+  "success": true
+}

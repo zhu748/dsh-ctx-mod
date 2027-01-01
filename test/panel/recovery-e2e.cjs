@@ -1,0 +1,87 @@
+/* Optional Web uninstall/reinstall acceptance. Run web-e2e.cjs first and
+ * pass ONLY its printed disposable lab. This script deliberately refuses
+ * other directories so it cannot operate on a user's ordinary DSH_HOME.
+ */
+'use strict'
+const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),os=require('node:os'),assert=require('node:assert/strict')
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright')
+if(!process.env.DSH_WEB_EVIDENCE_LAB||!process.env.DSH_CLI_BIN)throw Error('Set DSH_WEB_EVIDENCE_LAB to the temporary lab from web-e2e.cjs and DSH_CLI_BIN')
+const lab=fs.realpathSync(process.env.DSH_WEB_EVIDENCE_LAB),tmp=fs.realpathSync(os.tmpdir())
+assert.equal(path.dirname(lab),tmp)
+assert.match(path.basename(lab),/^dsh-ctx-web-[A-Za-z0-9]+$/)
+const safeDir=rel=>{
+ const dir=path.join(lab,rel)
+ assert.equal(fs.realpathSync(dir),dir);assert.ok(fs.statSync(dir).isDirectory())
+ return dir
+}
+const home=safeDir('dsh-home'),profile=safeDir('dsh-home/profiles/web'), work=safeDir('work')
+assert.ok(JSON.parse(fs.readFileSync(path.join(lab,'web-evidence.json'),'utf8')).concurrentClientCas,'Use the successful disposable integrated Web acceptance lab')
+const bin=fs.realpathSync(process.env.DSH_CLI_BIN),state=safeDir('state')
+const manifest=()=>JSON.parse(fs.readFileSync(path.join(profile,'package.json'),'utf8'))
+const original=manifest();assert.ok(original.dsh.profile.bundles.includes('dsh-ctx-mod'))
+const spec=original.dependencies['dsh-ctx-mod'];assert.ok(spec.startsWith('file:'))
+const tgz=path.resolve(profile,spec.slice(5));assert.ok(fs.statSync(tgz).isFile());assert.match(tgz,/\.tgz$/)
+const env={...process.env,HOME:safeDir('home'),DSH_HOME:home,DSH_CTX_MOD_HOME:state,DSH_AGENTS_HOME:path.join(lab,'agents'),
+ DSH_TELEMETRY_DISABLED:'1',DEEPSEEK_API_KEY:'',E2E_PLAN:'{"phase":"smoke"}',
+ E2E_TRACE:path.join(lab,'recovery-fixture.jsonl'),E2E_DSH_BIN:bin}
+for(const k of ['XDG_DATA_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','XDG_RUNTIME_DIR','PNPM_HOME'])env[k]=safeDir(k)
+for(const k of Object.keys(env))if(/^(DSH_DEFAULT|DSH_USER|DSH_PROFILE|DSH_MODEL|DSH_PROVIDER|DSH_SETTINGS)/.test(k))delete env[k]
+const plugin=(...args)=>{
+ const r=cp.spawnSync(process.execPath,[bin,'plugin','--profile','web',...args],{env,cwd:work,encoding:'utf8',timeout:180000,maxBuffer:16*1024*1024})
+ assert.equal(r.status,0,r.stderr)
+}
+const listenPort=async()=>{
+ const server=require('node:net').createServer()
+ await new Promise((ok,no)=>server.on('error',no).listen(0,'127.0.0.1',ok))
+ const port=server.address().port;await new Promise(ok=>server.close(ok));return port
+}
+async function withWeb(fn){
+ const port=await listenPort()
+ const host=cp.spawn(process.execPath,[bin,'web','--port',String(port),'--no-open'],{env,cwd:work,stdio:['ignore','pipe','pipe']})
+ let browser
+ try {
+   const url=await new Promise((ok,no)=>{
+     let tail='';const timer=setTimeout(()=>no(Error('DSH Web startup timeout')),90000)
+     const read=v=>{tail=(tail+v).slice(-8192);const m=tail.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/);if(m){clearTimeout(timer);ok(m[1])}}
+     host.stdout.on('data',read);host.stderr.on('data',read);host.once('close',n=>{clearTimeout(timer);no(Error('Host exited '+n))})
+   })
+   browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_BIN?{executablePath:process.env.CHROMIUM_BIN}:{}),args:['--disable-dev-shm-usage']})
+   const page=await browser.newPage({locale:'en-US',viewport:{width:1400,height:900}})
+   await page.goto(url,{waitUntil:'domcontentloaded'})
+   const btn=n=>page.getByRole('button',{name:n,exact:true}).first(),notice=btn('Continue')
+   await notice.waitFor({state:'visible',timeout:4000}).catch(()=>{});if(await notice.isVisible())await notice.click()
+   await page.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+   await page.getByText('OK',{exact:true}).first().waitFor()
+   await fn(page,btn)
+ } finally {
+   try{if(browser)await browser.close()}finally{
+      if(host.exitCode===null){
+       host.kill('SIGTERM')
+       await new Promise(ok=>{const timer=setTimeout(()=>{host.kill('SIGKILL');ok()},10000);host.once('close',()=>{clearTimeout(timer);ok()})})
+      }
+   }
+ }
+}
+;(async()=>{
+ plugin('remove','dsh-ctx-mod')
+ assert.ok(!manifest().dsh.profile.bundles.includes('dsh-ctx-mod'));assert.ok(fs.existsSync(path.join(state,'state.sqlite')))
+ try{
+   await withWeb(async(page,btn)=>{
+     await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation after uninstall')
+     await btn('Send message').click()
+     await page.getByRole('alert').filter({hasText:/Unknown agent preset: ctx-mod/}).waitFor()
+   })
+ }finally{
+   // Even a rejected test must restore the disposable profile's dependency.
+   plugin('add',tgz)
+ }
+ assert.ok(manifest().dsh.profile.bundles.includes('dsh-ctx-mod'))
+ await withWeb(async(page,btn)=>{
+   await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation after reinstall')
+   await btn('Send message').click()
+   await page.getByText('OK',{exact:true}).nth(1).waitFor()
+ })
+ const value={uninstallBlockedHistoricalResume:true,historyAndSidecarRetained:true,samePackageReinstallRestoresSameSession:true,provider:'local scripted model'}
+ fs.writeFileSync(path.join(lab,'web-recovery-evidence.json'),JSON.stringify(value,null,2)+'\n')
+ console.log(JSON.stringify(value,null,2))
+})().catch(e=>{console.error(String(e?.message||e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})

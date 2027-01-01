@@ -1,5 +1,8 @@
 # 设计与上游对照
 
+> 本文保留 v0.1.0 原始设计与宿主源码定位，部分行为已在 v0.2.0 改进（包括 PTC、压力、回退、阈值与面板、持久化和预设派生）。**新版行为参见 [CHANGELOG.zh.md](CHANGELOG.zh.md)、[README](../README.md) 和回归证据。**
+
+
 源基线：[ctx-mod 0.2.0](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod)；[DSH 0.4.1-alpha.2](https://github.com/deepseek-ai/deepseek-harness/tree/361c7c02f1cdfd9afb63042cbbdf7f909d127754)。两个项目都是 MIT。可执行 JS 形式保留原版的 ledger、decisions、history helper、flow、handoff、workset 和 types 等纯逻辑；其余按宿主约束重写。没有打补丁到 DSH 源码。
 
 | 能力 | 此移植的处理 |

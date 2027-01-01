@@ -1,16 +1,18 @@
-# 验证清单
+# v0.2.0 验证清单
 
-**结论：插件在发行版 DSH 中可安装、运行、续接并卸载；本项目没有向付费或公网模型发送测试请求。** 模拟的是供应商的响应，不是宿主的压缩、持久化、工具与命令系统。
+正式交付的验收记录与校验值随离线包附带（避免在 tarball 内写入其自身 SHA-256 造成循环）。检查时区分 **真实宿主**、**合成模型/事件** 和 **实际公网模型**。
 
-| 层次 | 入口 | 能证明什么 |
+| 层次 | 入口 | 核验范围 |
 |---|---|---|
-| 代码回归 | `npm test`（Node 自带 test runner，无需安装第三方测试框架） | 原版移植用例、DSH 适配、账本证据、跨窗用户决定、近期对话/工作集、SQLite 读写与异常、阈值/路由、Web 插槽与命令契约。纯测试中的 Session/权限/浏览器对象不是实际外部模型。 |
-| 真实 DSH CLI + 确定性本地模型 | [运行记录、数值与重现步骤](VERIFICATION.zh.md)；[JSON 证据](real-dsh-evidence.json) | 正式 tarball 安装入口、运行中改变阈值、同一个会话跨两次压缩、切到不同容量模型、原文检索与继续、手动压缩、中断恢复、附加模型请求计数、卸载。独立 tokenMeter 和宿主事件与插件日志核对。 |
-| 真实 DSH 编码续作 | [文件内容核验](real-coding-evidence.json) | 在合成工作区用真实 write/read 工具写文件、按源码行记锚点，走原生 /compact，断言新请求中的锚点与下一步，再经 read/edit 继续修改文件并逐字核对。模型响应是本地夹具。 |
-| 真实 DSH Web + Chromium | [Web 验收与重跑](WEB-PANEL.zh.md)、[Web JSON 证据](web-evidence.json) | 使用真实 Web 会话的「CTX 编码」预设与设置卡；在浏览器改比例并读回宿主实际阈值，发出需确认的手动压缩，查看日志。此处只验证 UI 和宿主交互，不验证自然语言模型的决策质量。 |
+| 代码回归 | `npm test` | 原版核心、决定来源、任务/历史分页、紧急索引/硬预算、PTC/SQLite v2、归档冲突、路径、阈值/原生压缩策略、设置并发。 |
+| 真实 DSH CLI 旧流程 | `node test/real-dsh/run.mjs` | 安装、热阈值、多次压缩、原文恢复、模型切换、/compact、正常和中断恢复、卸载。 |
+| 真实 DSH 编码续作 | `E2E_CODING_ONLY=1 node test/real-dsh/run.mjs` | 原生 write/read，压缩后继续 edit 并核对磁盘。 |
+| 新增故障回归 | `node test/real-dsh/regressions.mjs` | PTC 内部证据及写门槛、长输入、同回合双溢出与无模型裁剪、压缩提交后 SIGKILL、计费回退退避、明确应急索引、v1→v2 归档回填。 |
+| 真实 Web 浏览器 | `node test/panel/web-e2e.cjs` | 用户安装包、Web 预设、只读状态、阈值控制、无变化/错误审计。React 竞态/跨客户端等额外行为见 Web 文档及复跑脚本。 |
+| 性能 | `node test/performance/run.mjs`（参数/分级见性能文档） | 合成海量历史、查找、交接和并发锁压力、心跳与 RSS，不把基准当生产通量。 |
 
-复现命令与依赖：CLI 详见上方运行记录。Web 用例另外需要可运行的 Chromium 和 Playwright；从仓库执行 `DSH_CLI_BIN=/绝对路径/到/dsh/lib/bin.js node test/panel/web-e2e.cjs`。两者均支持 `DSH_TEST_TARBALL` 指向要验证的安装包。Web 可用 `PLAYWRIGHT_MODULE` / `CHROMIUM_BIN` 指定本机安装。夹具使用临时根目录和本地脚本化路由，不需要在线模型密钥。npm 或 DSH 的依赖安装本身可能访问 npm 注册表。
+上表脚本使用隔离配置与本地脚本化模型，真实运行 DSH 的 Cordis、Session、模型路由、CLI/Web、原生工具和事务。详细复跑指令见 [REGRESSION-VALIDATION.zh.md](REGRESSION-VALIDATION.zh.md)、[WEB-PANEL.zh.md](WEB-PANEL.zh.md)、[PERFORMANCE.md](PERFORMANCE.md)。可通过 `DSH_TEST_TARBALL` 指向正式安装包，并使用官方固定版 CLI。
 
-发行前独立运行 `npm test`：**201 个通过，0 个失败，0 个跳过**（其中 168 个移植自上游测试）。
+v0.1.0 原始 201 项通过、旧真实宿主数字和编码证据是**历史归档**（[VERIFICATION.zh.md](VERIFICATION.zh.md)、real-dsh-evidence.json、real-coding-evidence.json）；新增负向测试在该旧安装包真实复现失败，不能混作新版数据。正式 v0.2.0 验收由离线包中的独立记录说明。
 
-未验证：真实外部模型理解账本和主动记账的成功率、长期生产工作负载、所有工具/多媒体变体、多机协同、Windows、macOS、Desktop 发布版和其他 DSH 版本；本地单次 SIGKILL 测试也不是对所有文件系统每个断电边界的保证。没有测试缓存成本或额度优化。CI 工作流供新仓库运行，此离线交付不假称 GitHub Actions 已在远端执行。
+未验证：真实外部模型的自主记账、理解交接和在线编码质量、全量生产历史规模、所有 API 供应商与多模态、所有机器/文件系统断电边界、其他 DSH 预发布版本。CI 工作流供仓库后续运行，本机验证不能冒称已在 GitHub Actions 执行。

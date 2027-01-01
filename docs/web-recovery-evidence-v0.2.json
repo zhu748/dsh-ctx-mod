@@ -1,0 +1,6 @@
+{
+  "uninstallBlockedHistoricalResume": true,
+  "historyAndSidecarRetained": true,
+  "samePackageReinstallRestoresSameSession": true,
+  "provider": "local scripted model"
+}

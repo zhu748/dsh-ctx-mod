@@ -1,0 +1,25 @@
+{
+  "host": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "browser": "158.0.8127.0",
+  "mode": "real DSH Web + Chromium, in-process scripted model; no external provider",
+  "invalidRatioRejected": true,
+  "hostAuditMatched": true,
+  "noReadCommandPollution": true,
+  "fallbackConfirmControls": true,
+  "immediateFailureLog": true,
+  "concurrentClientCas": true,
+  "ratioBefore": 0.8,
+  "ratioAfter": 0.63,
+  "window": 200000,
+  "thresholdBefore": 160000,
+  "thresholdAfter": 126000,
+  "manual": {
+    "phase": "no-change",
+    "before": 0,
+    "after": 0,
+    "reason": "没有可安全替换且有收益的历史；保留当前上下文"
+  }
+}

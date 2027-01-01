@@ -44,6 +44,10 @@ let host,browser,page
   disabled: true
 - id: session-title-llm
   disabled: true
+- id: session-persistence-jsonl
+  config:
+    root: ${JSON.stringify(path.join(home,'sessions'))}
+    compression: none
 - insert:
     - id: panel-local-fixture
       name: ${JSON.stringify(pathToFileURL(path.join(checkout,'test/real-dsh/fixture.mjs')).href)}
@@ -95,19 +99,67 @@ let host,browser,page
   await button('Refresh from host').click();await expectText('126,000 tokens')
   await button('Compact now').click();await button('Confirm').click()
   await panel.getByRole('row',{name:/manual no-change 0 0/}).waitFor()
-  assert.match(await panel.getByRole('row',{name:/manual no-change 0 0/}).innerText(), /没有可安全替换的已回答历史；保留当前上下文/)
+  assert.match(await panel.getByRole('row',{name:/manual no-change 0 0/}).innerText(), /没有可安全替换.*保留当前上下文/)
   await panel.getByRole('row',{name:/manual start 0/}).waitFor()
   const db=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
   const saved=db.prepare('SELECT event FROM audit ORDER BY id DESC LIMIT 2').all().map(row=>JSON.parse(row.event))
   db.close()
   assert.deepEqual(saved.map(e=>[e.trigger,e.phase,e.thresholdTokens,e.before]),[['manual','no-change',126000,0],['manual','start',126000,0]])
   assert.equal(saved[0].after,0);assert.equal(saved[0].surfaceChanged,false)
+  // Native read-only panel should not write /ctx-mod json into the chat.
+  const logPath=fs.readdirSync(path.join(home,'sessions'),{recursive:true}).find(x=>x.endsWith('session.v4.jsonl'))
+  assert.ok(logPath,'host session log exists')
+  const events=()=>fs.readFileSync(path.join(home,'sessions',logPath),'utf8').trim().split('\n').filter(Boolean).map(x=>JSON.parse(x))
+  assert.ok(!events().some(e=>e.type==='command/run'&&e.data.name==='ctx-mod'&&e.data.args==='json'))
+  // Explicit enable is per Session, disabled immediately here without any
+  // model summary request. Only authenticated control commands are used.
+  await button('Allow model fallback').click()
+  await page.getByText(/Enable model-summary fallback only for this Session/).waitFor()
+  await button('Confirm').click()
+  await panel.getByText(/On for this Session only/).waitFor()
+  await button('Disable model fallback').click()
+  await panel.getByText(/Off for this Session/).waitFor()
   await panel.screenshot({path:path.join(lab,'web-panel.png')})
+  // Create a real user/assistant exchange without a ledger. Manual compaction
+  // must reject deterministically, and the panel must refresh the failure log
+  // without a second click. This also creates a non-blank persisted CTX Session.
+  await page.getByRole('treeitem',{name:'New Session',exact:true}).click()
+  const synthetic='Panel integration fixture; please retain confirmed requirements. '+Array.from({length:350},(_,n)=>'line '+n+' Synthetic trace of a completed review.').join(' ')
+  await page.locator('[contenteditable][role=textbox]').fill(synthetic)
+  await button('Send message').click();await page.getByText('OK',{exact:true}).last().waitFor()
+  await button('Plugins').click();await button('dsh-ctx-mod').click();await expectText('63%')
+  await button('Compact now').click();await button('Confirm').click()
+  await panel.getByRole('row',{name:/manual failure/}).first().waitFor()
+  const refusal=panel.getByRole('alert').filter({hasText:/Operation failed/})
+  await refusal.waitFor()
+
+  // A second genuine browser connection reads the same old accepted ratio.
+  // Its unsaved draft should not be overwritten by a timer. If A changes the
+  // ratio first, B's CAS fails and immediately reads the actual 64%.
+  const peer=await browser.newPage({locale:'en-US',viewport:{width:1440,height:900}})
+  peer.setDefaultTimeout(20000)
+  const pb=name=>peer.getByRole('button',{name,exact:true}).first()
+  await peer.goto(url,{waitUntil:'domcontentloaded'})
+  const pnotice=pb('Continue');await pnotice.waitFor({state:'visible',timeout:4000}).catch(()=>{})
+  if(await pnotice.isVisible())await pnotice.click()
+  await peer.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+  await pb('Plugins').click();await pb('dsh-ctx-mod').click()
+  const peerPanel=peer.getByRole('region',{name:'Context compaction'})
+  await peerPanel.getByText('63%',{exact:true}).waitFor()
+  await peerPanel.getByRole('spinbutton',{name:'Automatic trigger (%)'}).fill('61')
+  await ratio.fill('64');await save.click();await expectText('64%')
+  await pb('Save ratio').click()
+  await peerPanel.getByRole('alert').filter({hasText:/设置在另一客户端已改变/}).waitFor()
+  await peerPanel.getByText('64%',{exact:true}).waitFor()
+  assert.equal(await peerPanel.getByRole('spinbutton',{name:'Automatic trigger (%)'}).inputValue(),'64')
+  await peer.close()
+  await button('Refresh from host').click();await expectText('64%')
+  assert.ok(!events().some(e=>e.type==='command/run'&&e.data.name==='ctx-mod'&&e.data.args==='json'))
   const result={host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
     platform:process.platform,arch:process.arch,browser:browser.version(),
     mode:'real DSH Web + Chromium, in-process scripted model; no external provider',
-    invalidRatioRejected:true,hostAuditMatched:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
-    manual:{phase:'no-change',before:0,after:0,reason:'没有可安全替换的已回答历史；保留当前上下文'}}
+    invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
+    manual:{phase:'no-change',before:0,after:0,reason:saved[0].reason}}
   fs.writeFileSync(path.join(lab,'web-evidence.json'),JSON.stringify(result,null,2)+'\n')
   console.log(JSON.stringify(result,null,2),'\nDiscardable evidence:',lab)
 })().catch(async e=>{if(page)console.error((await page.locator('body').ariaSnapshot().catch(()=>'' )).slice(-3000));console.error(String(e?.message || e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})

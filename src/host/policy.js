@@ -24,37 +24,74 @@ export function routeHeader(previous, selected) {
 // Select a surface-position prefix of answered exchanges. Never split a tool call,
 // include a system message, or consume the newest unanswered prompt/tool results.
 // A high checkpoint seq can precede a lower raw seq; numeric min/max is invalid.
-export async function answeredSpan(session, measurement, balancedAfter) {
+// DSH exposes async range reads. Group near-adjacent positions to avoid reading
+// the full immutable transcript or issuing one request per surface item.
+export async function readSurfaceEvents(session, seqs) {
+  const requested=[...new Set(seqs)].sort((a,b)=>a-b), bySeq=new Map();
+  for(let at=0;at<requested.length;){
+    const first=requested[at];let end=at+1;
+    while(end<requested.length && requested[end]-requested[end-1]<=32 && requested[end]-first<1024)end++;
+    const stop=requested[end-1]+1, rows=await session.readEvents(first,stop);
+    for(const event of rows) if(event&&event.seq>=first&&event.seq<stop)bySeq.set(event.seq,event);
+    for(let i=at;i<end;i++)if(!bySeq.has(requested[i]))throw Error('会话历史存在缺口，未改动上下文');
+    at=end;
+  }
+  return bySeq;
+}
+export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true) {
   const seqs = [...session.surface.nodes];
   if (!seqs.length) return null;
   const matches = () => seqs.length===session.surface.nodes.length && seqs.every((s,i)=>session.surface.nodes[i]===s);
   if (seqs.length !== measurement.nodes.length || !seqs.every((s,i)=>measurement.nodes[i]?.seq===s))
     throw Error('宿主计量与 surface 不一致，未改动上下文');
-  const events = await session.readEvents();
+  const events=await readSurfaceEvents(session,seqs);
   if (!matches()) throw Error('选区计算时会话已更改，未改动上下文');
-  const first = events[seqs[0]]?.type==='system/message' ? 1 : 0;
-  if (seqs.some(s=>events[s]?.seq!==s)) throw Error('会话历史存在缺口，未改动上下文');
-  // Stop at the latest model-visible assistant message. Tool groups immediately
-  // after that message have not yet been observed by another assistant step.
-  for (let i=seqs.length-1; i>=first; --i) {
-    const ev=events[seqs[i]];
-    if (ev.type!=='assistant/message' || !session.deriveEventMessage(ev)) continue;
-    if (balancedAfter(session,seqs[i])) return {
+  const first=events.get(seqs[0])?.type==='system/message'?1:0;
+  const isReply=i=>events.get(seqs[i]).type==='assistant/message'&&session.deriveEventMessage(events.get(seqs[i]))!==null;
+  const ai=seqs.findLastIndex((_seq,i)=>isReply(i)), ti=seqs.findLastIndex(seq=>events.get(seq).type==='tool/result');
+  const unread=keepUnread&&ai>=0&&ti>=ai&&balancedAfter(session,seqs[ti])?ai:undefined;
+  for(let cutoff=unread??seqs.length;cutoff>first;cutoff--){
+    const i=cutoff-1, ev=events.get(seqs[i]);
+    const answered=isReply(i)||ev.type==='tool/result'||(cutoff===unread&&!(ev.type==='user/message'&&ev.data?.source?.kind==='compact-checkpoint'));
+    if(answered&&balancedAfter(session,seqs[i]))return {
       start:seqs[first],end:seqs[i],seqs:seqs.slice(first,i+1),
       tokens:measurement.nodes.slice(first,i+1).reduce((a,v)=>a+v.tokens,0)
     };
-    // This assistant requested tools. Its preceding answered tool-result
-    // group is now safe, without taking the unread call into the checkpoint.
-    for (let j=i-1;j>=first;j--) {
-      const prev=events[seqs[j]];
-      if (prev.type==='tool/result' && balancedAfter(session,seqs[j])) return {
-        start:seqs[first],end:seqs[j],seqs:seqs.slice(first,j+1),
-        tokens:measurement.nodes.slice(first,j+1).reduce((a,v)=>a+v.tokens,0)
-      };
-      if (prev.type==='assistant/message') break;
-    }
   }
   return null;
+}
+export function explicitRange(session,measurement,start,end){
+  const seqs=[...session.surface.nodes], a=seqs.indexOf(start), b=seqs.indexOf(end);
+  if(a<0||b<a||measurement.nodes.length!==seqs.length||seqs.some((seq,i)=>measurement.nodes[i].seq!==seq))throw Error('明确压缩选区已变化');
+  return {start,end,seqs:seqs.slice(a,b+1),tokens:measurement.nodes.slice(a,b+1).reduce((n,x)=>n+x.tokens,0)};
+}
+// Captured tool declarations are the exact step-owned registry, not a stale
+// previous request catalog. Canonicalize both declarations so a mere sort
+// difference doesn't lose the previous provider-usage anchor.
+export function routeTools(header,tools) {
+  if(!header||!Array.isArray(tools))return header;
+  const same=JSON.stringify([...(header.tools??[])].sort((a,b)=>a.name.localeCompare(b.name)))===JSON.stringify([...tools].sort((a,b)=>a.name.localeCompare(b.name)));
+  if(same)return header;
+  const current={...header};if(tools.length)current.tools=tools;else delete current.tools;
+  return current;
+}
+export function toolDeclarations(list) {
+  return Array.isArray(list)?list.map(({name,description,parameters,deferLoading})=>({
+    name,description,parameters,...(deferLoading===true?{deferLoading:true}:{})
+  })):undefined;
+}
+export function projectPressure(surfaceTokens,{admissionTokens=0,systemDeltaTokens=0}={}) {
+  return Math.max(0,surfaceTokens+admissionTokens+systemDeltaTokens);
+}
+export function fallbackKey(p,session,ledgerVersion) {
+  return JSON.stringify([p.provider,p.model,p.thresholdRatio,p.thresholdTokens,p.summaryFallback,session.surface.replaceGeneration,ledgerVersion??0]);
+}
+export function failedAttempt(previous,key,now=Date.now()) {
+  const count=previous?.key===key?Math.min(8,previous.count+1):1;
+  return {key,count,until:now+Math.min(120000,10000*2**(count-1)),reported:false};
+}
+export function canRetryRecovery({before,after,generationBefore,generationAfter,durable,aborted}) {
+  return !aborted&&durable===true&&generationAfter>generationBefore&&after<before;
 }
 export function causeText(error) {
   const parts=[];const seen=new Set();let e=error;
@@ -83,4 +120,52 @@ export function modelRequestGate(events, pressure, now=Date.now()) {
 }
 export function allowsHostFallback(enabled,error,signal) {
   return enabled===true && error?.code==='CTX_MOD_LEDGER_STALE' && !signal?.aborted;
+}
+
+// Mutating commands must arrive through DSH's human-facing registry. This is
+// provenance validation, not a privilege claim about arbitrary owner-approved
+// third-party host code, which DSH itself must authorize.
+export async function requireHumanCommand(inv) {
+  const s=inv.agent?.session,end=s?.seq;
+  if(!Number.isSafeInteger(end)||typeof inv.commandId!=='string')throw Error('仅接受宿主人类命令');
+  const rows=await s.readEvents(Math.max(0,end-256),end);
+  const match=rows.findLast(e=>e.type==='command/run'&&e.data?.commandId===inv.commandId);
+  if(!match||match.data.name!=='ctx-mod'||match.data.source?.kind!=='user'||match.data.args!==inv.rawInput||
+    rows.some(e=>e.type==='command/done'&&e.data?.commandId===inv.commandId))throw Error('未查到有效的宿主人类命令记录');
+  inv.signal?.throwIfAborted();
+}
+
+export const HISTORY_FIELDS=Object.freeze(['text','input','raw','error','path']);
+
+// A persisted effective maxTokens marked adapter-owned is not a fixed user
+// cap. A live same-route default change must also affect the next threshold.
+export function hydrateDefaultOutput(header, modelInfo) {
+  if(!header||!modelInfo)return header;
+  const old=header.config.maxTokens, owned=header.adapterDefaults?.maxTokens===true;
+  if(old!==undefined&&!owned)return header;
+  const value=modelInfo.defaultMaxTokens;
+  if(value===old&&((value!==undefined)===owned))return header;
+  const config={...header.config},defaults={...header.adapterDefaults};
+  if(value!==undefined){config.maxTokens=value;defaults.maxTokens=true;}
+  else{delete config.maxTokens;delete defaults.maxTokens;}
+  const next={...header,config};
+  if(Object.keys(defaults).length)next.adapterDefaults=defaults;else delete next.adapterDefaults;
+  return next;
+}
+
+// A model summary can outlive the deterministic index's revision. Both
+// permission and the witness are checked before dispatch and after response;
+// a now-stale result is never committed or used for another fallback request.
+export async function guardedModelFallback({signal,validate,enabled,invoke}) {
+  const fence=async()=>{
+    signal?.throwIfAborted();
+    if(enabled()!==true)throw Error('本会话已关闭模型回退；不采用模型摘要');
+    await validate();
+    signal?.throwIfAborted();
+    if(enabled()!==true)throw Error('本会话已关闭模型回退；不采用模型摘要');
+  };
+  await fence();
+  const result=await invoke();
+  await fence();
+  return result;
 }

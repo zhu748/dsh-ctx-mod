@@ -1,5 +1,8 @@
 # DSH 宿主接入设计
 
+> 本文保留 v0.1.0 原始设计与宿主源码定位，部分行为已在 v0.2.0 改进（包括 PTC、压力、回退、阈值与面板、持久化和预设派生）。**新版行为参见 [CHANGELOG.zh.md](CHANGELOG.zh.md)、[README](../README.md) 和回归证据。**
+
+
 针对上游 [0.4.1-alpha.2，commit `361c7c0`](https://github.com/deepseek-ai/deepseek-harness/tree/361c7c02f1cdfd9afb63042cbbdf7f909d127754)。这是开发预览 API，不是对全部版本的兼容承诺。所有改动均在本独立插件；不改 DSH、不修改上游的包文件。实际运行结果另见项目验证报告。
 
 | 宿主证据 | 本插件的处理 |

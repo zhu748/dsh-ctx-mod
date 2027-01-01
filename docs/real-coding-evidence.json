@@ -1,5 +1,7 @@
 {
-  "sessionId": "session-ca3a7595-42f3-4fb7-bd2d-381efc67c982",
+  "archiveRelease": "0.1.0",
+  "archivePackageSha256": "b791d9fb96eb37f5b905bb1fbfed59338ba9327ec7ec4b518d37ff6b18f46e0b",
+  "sessionId": "session-1cebbc79-6ede-4312-8672-4938bb5d9dc3",
   "cli": "0.4.1-alpha.2",
   "stage": "actual native write/read -> active ledger with source anchor -> native /compact -> checkpoint -> native read/edit",
   "model": "local scripted",

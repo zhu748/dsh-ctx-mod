@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "source": {
+    "sourceTreeSha256": "a838df543352ab75df3760af18ef5e50401e5072b35da26f43b0c57691788f97",
+    "runtimeCoreSha256": "667690ffbe4591df5ee089123c06026e2b29a1858f6c9ee5c9d6680f2577c39a",
+    "version": "0.2.0",
+    "commit": "f4e27c499a0e976d2a6aeb1d3e6fdc8062f86e95",
+    "trackedChanges": true,
+    "unchangedAtExit": false,
+    "runtimeCoreUnchangedAtExit": false
+  },
+  "host": {
+    "node": "v24.24.0",
+    "os": "linux",
+    "arch": "x64",
+    "sqlite": "3.54.1",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "release": "6.18.64",
+    "hostRamMiB": 9967.23
+  },
+  "synthetic": true,
+  "parameters": {
+    "eventsPerSession": 200000,
+    "sessions": 1,
+    "syntheticTasks": 1500,
+    "longFieldKiB": 512,
+    "payload": {
+      "toolArgsChars": 650,
+      "toolOutputChars": 2400,
+      "assistantChars": 800
+    },
+    "heartbeatIntervalMs": 10
+  },
+  "rows": [
+    {
+      "name": "sync.cold.parallel-sessions",
+      "p95GapMs": 102.16,
+      "p99GapMs": 281.53,
+      "ms": 53773.39,
+      "maxHeartbeatGapMs": 691.25,
+      "maxHeartbeatOverdueMs": 681.25,
+      "ticks": 1464,
+      "rssBeforeMiB": 40.57,
+      "rssAfterMiB": 122.26,
+      "processPeakRssMiB": 122.64
+    },
+    {
+      "name": "sync.warm.parallel-sessions",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 5.22,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 122.26,
+      "rssAfterMiB": 123.01,
+      "processPeakRssMiB": 123.01
+    },
+    {
+      "name": "sync.incremental.four-events-each",
+      "p95GapMs": 31.26,
+      "p99GapMs": 31.26,
+      "ms": 31.64,
+      "maxHeartbeatGapMs": 31.26,
+      "maxHeartbeatOverdueMs": 21.26,
+      "ticks": 2,
+      "rssBeforeMiB": 123.01,
+      "rssAfterMiB": 122.93,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "ledger.append",
+      "p95GapMs": 432.52,
+      "p99GapMs": 432.52,
+      "ms": 432.42,
+      "maxHeartbeatGapMs": 432.52,
+      "maxHeartbeatOverdueMs": 422.52,
+      "ticks": 2,
+      "rssBeforeMiB": 122.93,
+      "rssAfterMiB": 122.93,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "ledger.exact",
+      "p95GapMs": 10.2,
+      "p99GapMs": 10.2,
+      "ms": 3.35,
+      "maxHeartbeatGapMs": 10.2,
+      "maxHeartbeatOverdueMs": 0.2,
+      "ticks": 2,
+      "rssBeforeMiB": 122.93,
+      "rssAfterMiB": 122.93,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.search.tail-hit",
+      "p95GapMs": 102.37,
+      "p99GapMs": 201.49,
+      "ms": 5544.61,
+      "maxHeartbeatGapMs": 303.62,
+      "maxHeartbeatOverdueMs": 293.62,
+      "ticks": 143,
+      "rssBeforeMiB": 122.93,
+      "rssAfterMiB": 55.37,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.search.old-hit",
+      "p95GapMs": 44.89,
+      "p99GapMs": 101.27,
+      "ms": 2506.81,
+      "maxHeartbeatGapMs": 274.64,
+      "maxHeartbeatOverdueMs": 264.64,
+      "ticks": 100,
+      "rssBeforeMiB": 55.5,
+      "rssAfterMiB": 55.87,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.search.miss",
+      "p95GapMs": 70.28,
+      "p99GapMs": 140.67,
+      "ms": 2545.72,
+      "maxHeartbeatGapMs": 198.27,
+      "maxHeartbeatOverdueMs": 188.27,
+      "ticks": 106,
+      "rssBeforeMiB": 55.87,
+      "rssAfterMiB": 56,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.exact.deep-page",
+      "p95GapMs": 10.92,
+      "p99GapMs": 10.92,
+      "ms": 6.78,
+      "maxHeartbeatGapMs": 10.92,
+      "maxHeartbeatOverdueMs": 0.92,
+      "ticks": 2,
+      "rssBeforeMiB": 56.5,
+      "rssAfterMiB": 56.5,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.exact.burst-16",
+      "p95GapMs": 68.04,
+      "p99GapMs": 68.04,
+      "ms": 67.95,
+      "maxHeartbeatGapMs": 68.04,
+      "maxHeartbeatOverdueMs": 58.04,
+      "ticks": 2,
+      "rssBeforeMiB": 56.87,
+      "rssAfterMiB": 57.44,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "history.search.burst-8",
+      "p95GapMs": 39.72,
+      "p99GapMs": 65.68,
+      "ms": 17921,
+      "maxHeartbeatGapMs": 166.87,
+      "maxHeartbeatOverdueMs": 156.87,
+      "ticks": 860,
+      "rssBeforeMiB": 57.44,
+      "rssAfterMiB": 57.47,
+      "processPeakRssMiB": 123.89
+    },
+    {
+      "name": "handoff.runtime.large-history",
+      "p95GapMs": 17.94,
+      "p99GapMs": 36.8,
+      "ms": 3980.04,
+      "maxHeartbeatGapMs": 54.32,
+      "maxHeartbeatOverdueMs": 44.32,
+      "ticks": 342,
+      "rssBeforeMiB": 57.47,
+      "rssAfterMiB": 425.23,
+      "processPeakRssMiB": 446.28
+    },
+    {
+      "name": "ledger.home.many-active",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 8.28,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 425.36,
+      "rssAfterMiB": 425.48,
+      "processPeakRssMiB": 446.28
+    },
+    {
+      "name": "handoff.many-active",
+      "p95GapMs": 15.34,
+      "p99GapMs": 15.34,
+      "ms": 15.27,
+      "maxHeartbeatGapMs": 15.34,
+      "maxHeartbeatOverdueMs": 5.34,
+      "ticks": 2,
+      "rssBeforeMiB": 425.48,
+      "rssAfterMiB": 425.61,
+      "processPeakRssMiB": 446.28
+    },
+    {
+      "name": "ledger.home.many-done",
+      "p95GapMs": 10.67,
+      "p99GapMs": 10.67,
+      "ms": 4.95,
+      "maxHeartbeatGapMs": 10.67,
+      "maxHeartbeatOverdueMs": 0.67,
+      "ticks": 2,
+      "rssBeforeMiB": 425.61,
+      "rssAfterMiB": 425.73,
+      "processPeakRssMiB": 446.28
+    },
+    {
+      "name": "decisions.render.many",
+      "p95GapMs": 9.65,
+      "p99GapMs": 9.65,
+      "ms": 2.87,
+      "maxHeartbeatGapMs": 9.65,
+      "maxHeartbeatOverdueMs": 0,
+      "ticks": 2,
+      "rssBeforeMiB": 425.73,
+      "rssAfterMiB": 425.73,
+      "processPeakRssMiB": 446.28
+    }
+  ],
+  "runtimeHandoffTokens": 1106,
+  "activeHomeTokens": 825,
+  "activeHandoffTokens": 1170,
+  "onDiskMiBBeforeClose": 502.2,
+  "success": true
+}

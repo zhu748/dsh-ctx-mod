@@ -1,0 +1,44 @@
+{
+  "kind": "real official DSH + local scripted model",
+  "host": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "installed": {
+    "version": "0.1.0",
+    "sha256": "b791d9fb96eb37f5b905bb1fbfed59338ba9327ec7ec4b518d37ff6b18f46e0b"
+  },
+  "uninstalled": true,
+  "results": [
+    {
+      "case": "ptc",
+      "pass": false,
+      "error": "Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ [\n+   'nested read search lost #23',\n+   'nested raw read unavailable',\n+   'nested verified read cannot support ledger anchor',\n+   'strict /compact accepted a nested post-ledger write',\n+   'nested error evidence missing',\n+   'verified latest nested write cannot be rebooked with source anchor',\n+   'fresh ledger did not permit native manual checkpoint',\n+   'resume checkpoint omits latest verified file/anchor',\n+   'original nested read not recoverable across restart/compaction'\n+ ]\n- []\n"
+    },
+    {
+      "case": "input",
+      "pass": false,
+      "error": "recoverable new input must not fail\n\n1 !== 0\n"
+    },
+    {
+      "case": "overflow",
+      "pass": false,
+      "error": "recoverable native tool overflow must not end the turn\n\n1 !== 0\n"
+    },
+    {
+      "case": "crash",
+      "pass": false,
+      "error": "the plugin must not report a successful checkpoint absent from the durable host log\n+ actual - expected\n\n+ [\n+   {\n+     after: 6257,\n+     attempt: 'ab216a4f-32cf-4c33-8c1a-745a1bc59a2d',\n+     before: 19805,\n+     startSeq: 37\n+   }\n+ ]\n- []\n"
+    },
+    {
+      "case": "backoff",
+      "pass": false,
+      "error": "persistent identical summary failure must be bounded, got 6 auxiliary requests"
+    },
+    {
+      "case": "migration",
+      "pass": false,
+      "error": "v1 database migration must backfill historical nested results from the authoritative DSH log"
+    }
+  ]
+}

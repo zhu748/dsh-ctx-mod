@@ -402,12 +402,22 @@ export const renderHome = (input, config)=>{
     const tasks = tasksOf(input.entries);
     const active = tasks.filter((task)=>task.status === 'in_progress' || task.status === 'blocked');
     const archived = input.archived === undefined ? [] : tasksOf(input.archived);
-    const pool = [
-        ...archived.filter((task)=>!tasks.some((open)=>open.taskId === task.taskId)),
-        ...tasks
-    ];
-    const activeIds = active.map((task)=>task.taskId);
-    const relatesToOpen = (taskId)=>activeIds.some((id)=>isFamily(id, taskId));
+    const currentIds=new Set(tasks.map(task=>task.taskId));
+    const pool=[...archived.filter(task=>!currentIds.has(task.taskId)),...tasks];
+    const keys=id=>{
+        const parts=id.split('-').filter(Boolean);
+        return ['family:'+familyKey(id),...(parts.length>=2?['prefix:'+parts.slice(0,2).join('-')]:[])];
+    };
+    const activeKeys=new Set(active.flatMap(t=>keys(t.taskId)));
+    const relatesToOpen=id=>keys(id).some(k=>activeKeys.has(k));
+    // A sorted bounded family index answers each family lookup without walking
+    // the full task ledger (including huge histories sharing one family).
+    const siblings=new Map();
+    for(const task of newestFirst(pool))for(const k of keys(task.taskId)){
+        const list=siblings.get(k)??[];
+        if(list.length<=MAX_FAMILY_SHOWN)list.push(task);
+        siblings.set(k,list);
+    }
     const now = input.now ?? input.entries.reduce((latest, entry)=>Math.max(latest, entry.ts), 0);
     const doneTasks = newestFirst(tasks.filter((task)=>task.status === 'done'));
     const doneLines = doneTasks.map((task)=>`- ${task.title}`);
@@ -430,7 +440,7 @@ export const renderHome = (input, config)=>{
         const when = `最后实质更新：第 ${last.window} 窗口，${days} 天前${isStale ? '，可能已过时，提之前先确认' : ''}`;
         return `- ${task.taskId}：${task.title}（${STATUS_LABEL[task.status]}；${when}）`;
     };
-    const familyLinesOf = (task)=>newestFirst(pool.filter((other)=>other.taskId !== task.taskId && isFamily(task.taskId, other.taskId))).slice(0, MAX_FAMILY_SHOWN).map((other)=>`  - 同族：${other.taskId} ${STATUS_LABEL[other.status]} #L${other.latest.seq}`);
+    const familyLinesOf=task=>newestFirst([...new Map(keys(task.taskId).flatMap(k=>siblings.get(k)??[]).filter(other=>other.taskId!==task.taskId&&isFamily(task.taskId,other.taskId)).map(other=>[other.taskId,other])).values()]).slice(0,MAX_FAMILY_SHOWN).map(other=>`  - 同族：${other.taskId} ${STATUS_LABEL[other.status]} #L${other.latest.seq}`);
     const head = [];
     head.push(input.window === 1 ? '当前是第 1 个窗口。' : `当前是第 ${input.window} 个窗口（上一个是第 ${input.window - 1} 个）。`);
     head.push('', '## 最近的用户请求');
@@ -457,7 +467,7 @@ export const renderHome = (input, config)=>{
         const short = current.slice(MAX_FULL_ACTIVE);
         for (const task of full){
             head.push(headerOf(task));
-            const notes = windowNotesOf(task, input.entries);
+            const notes = windowNotesOf(task, task.entries);
             if (notes.length <= 1) {
                 head.push(`  - 最新：${task.latest.text}`);
             } else {
@@ -502,41 +512,44 @@ export const renderHome = (input, config)=>{
             head.push(`（以上 ${stale.length} 个任务很久没有实质更新，只列一行：可能已在别处做完。确认做完的标 done 或 superseded；要接着做先用 ctx_ledger_read 按 task_id 看全文）`);
         }
     }
-    let trimmed = 0;
-    const build = ()=>{
-        const lines = [
-            ...head
-        ];
-        if (superLines.length > 0) lines.push('', '## 不要继续这些（已被取代）', ...superLines);
-        if (doneLines.length > 0) lines.push('', '## 已完成', ...doneLines);
-        if (archiveLines.length > 0) lines.push('', '## 归档目录', ...archiveLines);
-        const omitted = trimmed + pastCap;
-        if (omitted > 0) lines.push('', `（已省略 ${omitted} 条，用 ctx_ledger_read 查看）`);
-        return lines.join('\n');
+    // Count the exact same characters once; the old loop joined and scanned
+    // all remaining lines after each removal. Preserve trim order and costs.
+    const count=text=>{
+      let ascii=0,other=0;for(const ch of text)(ch.charCodeAt(0)<128?ascii++:other++);
+      return [ascii,other];
     };
-    const trimFree = (lines, kept)=>{
-        for(let at = lines.length - 1; at >= 0; at -= 1){
-            if (kept[at] === true) continue;
-            lines.splice(at, 1);
-            kept.splice(at, 1);
-            return true;
-        }
-        return false;
-    };
-    let text = build();
-    while(estimateTokens(text) > config.homeTokens && doneLines.length + archiveLines.length + superLines.length > 0){
-        if (trimFree(doneLines, doneKept)) {} else if (archiveLines.length > 0) archiveLines.shift();
-        else if (trimFree(superLines, superKept)) {} else if (doneLines.length > 0) {
-            doneLines.pop();
-            doneKept.pop();
-        } else if (superLines.length > 0) {
-            superLines.pop();
-            superKept.pop();
-        } else break;
-        trimmed += 1;
-        text = build();
+    const groups=[
+      {heading:'## 已完成',lines:doneLines,protected:doneKept,drop:new Set()},
+      {heading:'## 归档目录',lines:archiveLines,drop:new Set()},
+      {heading:'## 不要继续这些（已被取代）',lines:superLines,protected:superKept,drop:new Set()}
+    ];
+    let [ascii,other]=count(head.join('\n')),trimmed=0;
+    for(const g of groups){
+      g.cost=count('\n\n'+g.heading);g.live=g.lines.length;g.rows=g.lines.map(l=>count('\n'+l));
+      if(g.live){ascii+=g.cost[0];other+=g.cost[1]}
+      for(const row of g.rows){ascii+=row[0];other+=row[1]}
     }
-    return text;
+    const note=n=>`（已省略 ${n} 条，用 ctx_ledger_read 查看）`;
+    const estimate=()=>{
+      const omitted=trimmed+pastCap,[a,o]=omitted?count('\n\n'+note(omitted)):[0,0];
+      return Math.ceil((ascii+a)/4)+other+o;
+    };
+    const reverse=(g,protectedValue)=>g.lines.map((_,i)=>i).reverse().filter(i=>g.protected?.[i]===protectedValue).map(i=>[g,i]);
+    const removals=[
+      ...reverse(groups[0],false),...groups[1].lines.map((_,i)=>[groups[1],i]),
+      ...reverse(groups[2],false),...reverse(groups[0],true),...reverse(groups[2],true)
+    ];
+    for(const [g,i] of removals){
+      if(estimate()<=config.homeTokens)break;
+      if(g.drop.has(i))continue;
+      g.drop.add(i);trimmed++;g.live--;ascii-=g.rows[i][0];other-=g.rows[i][1];
+      if(g.live===0){ascii-=g.cost[0];other-=g.cost[1]}
+    }
+    const output=[...head];
+    for(const g of [groups[2],groups[0],groups[1]])if(g.live)output.push('',g.heading,...g.lines.filter((_,i)=>!g.drop.has(i)));
+    const omitted=trimmed+pastCap;if(omitted)output.push('',note(omitted));
+    return output.join('\n');
+
 };
 const isClosed = (task)=>{
     if (task.status === 'superseded') return true;

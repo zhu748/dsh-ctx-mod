@@ -1,0 +1,219 @@
+// Test-only scripted adapter. Actual official DSH host, native/PTC tool dispatch,
+// command control plane and persistence; never contacts a provider.
+import {createRequire} from 'node:module'
+import {appendFileSync} from 'node:fs'
+import {pathToFileURL} from 'node:url'
+import {createHook} from 'node:async_hooks'
+const reqModule=createRequire(process.env.E2E_DSH_BIN)
+const {LlmAdapter,CONTEXT_WINDOW_EXCEEDED_CODE}=await import(pathToFileURL(reqModule.resolve('@deepseek-ai/dsh-llm')))
+const {defineTool}=await import(pathToFileURL(reqModule.resolve('@deepseek-ai/dsh-tools')))
+export const name='ctx-mod-regression-fixture'
+export const inject=['llm','commands','tokenMeter','tools']
+const plan=JSON.parse(process.env.E2E_PLAN)
+const trace=d=>appendFileSync(process.env.E2E_TRACE,JSON.stringify({phase:plan.phase,...d})+'\n')
+const marker='ORIGINAL_PTC_A', line="export const originalMarker = 'ORIGINAL_PTC_A';"
+const latest="export const omittedLatestWrite = 'AFTER_LEDGER_PTC_B';"
+const req='UTC timestamps are mandatory', next='Continue parser in original order.'
+const overflowMarker='CENTER_ONLY_α_EXIT_19: preserve  both  spaces'
+const textOf=m=>m?.content?.filter(b=>b.type==='text').map(b=>b.text).join('\n')||''
+let agent,calls=0,normal=0,idleControls,readSeq,pruneSeq,checkpointEnded=false,overflowStage=0,inCompaction=false,workerThreads=0,fixtureSettled=0
+const workerMarker='WORKER_ORIGINAL_α: preserve  both  spaces'
+const command=async(ctx,line)=>{
+  const run=await ctx.commands.execute(agent,line,[],AbortSignal.timeout(18000))
+  trace({kind:'command',line,result:run?.result,pressure:ctx.tokenMeter.measure(agent.session).totalTokens})
+  if(!run||run.result.kind!=='success'&&!(plan.allowCommandFailure||[]).includes(line))throw Error('Command failed '+line+': '+JSON.stringify(run))
+}
+function* out(text){yield {type:'block-start',index:0,blockType:'text'};yield {type:'text-delta',index:0,text};yield {type:'block-end',index:0,block:{type:'text',text}};yield {type:'finish',reason:{kind:'stop'}}}
+function* fail(code,message){yield {type:'finish',reason:{kind:'error',failure:{code,message}}}}
+function* tool(name,args){
+  const id='fixture-'+plan.phase+'-'+calls,arg=JSON.stringify(args)
+  yield {type:'block-start',index:0,blockType:'tool-call'}
+  yield {type:'tool-call-delta',index:0,id,name,argumentsDelta:arg}
+  yield {type:'block-end',index:0,block:{type:'tool-call',id,name,arguments:arg}}
+  yield {type:'finish',reason:{kind:'tool-calls'}}
+}
+const ptc=code=>tool('run_code',{code,description:'PTC integration fixture'})
+const book=(extra={})=>({task_id:'parser',title:'Timestamp parser',status:'in_progress',text:'Confirmed '+req+'; examined diagnostic.',next_step:next,...extra})
+const ptcBook=(extra={})=>book({text:'Created the timestamp parser.',...extra})
+const probe=(name,args)=>'try { inspect(await tools.'+name+'('+JSON.stringify(args)+')); } catch(e) { inspect(String(e)); }'
+const result=(kind,m)=>trace({kind,text:textOf(m).slice(0,20000)})
+const idOf=s=>Number(s.match(/^#(\d+)\b/m)?.[1])
+const cap=id=>id==='tiny'?12000:id==='medium'?40000:id==='small'||id==='wide-but-rejects'?100000:200000
+class Adapter extends LlmAdapter{
+  constructor(ctx){super();this.ctx=ctx}
+  async resolveModel(provider,id){return {provider,id,name:id,context:{contextWindow:cap(id)},defaultMaxTokens:id==='tiny'||id==='medium'||id==='wide-but-rejects'?1000:20000}}
+  async *stream(options){
+    const last=options.messages.findLast(m=>m.role==='tool')
+    const checkpoint=options.messages.filter(m=>m.source?.kind==='compact-checkpoint').map(textOf).join('\n')
+    const pressure=this.ctx.tokenMeter.measure(agent.session).totalTokens
+    ++calls
+    trace({kind:'request',purpose:options.purpose||'conversation',calls,pressure,model:options.model,checkpoint:checkpoint.slice(0,26000),lastToolLength:textOf(last).length,toolNames:calls===1?options.tools?.map(t=>t.name):undefined})
+    if(options.purpose==='compaction'){
+      if(plan.phase==='fallbackRevoke'){
+        // Actual owner command during the in-flight optional summary.
+        // The result is synthetic, but approval withdrawal and checkpoint
+        // admission pass through real DSH host services and the plugin.
+        await command(this.ctx,'/ctx-mod fallback off')
+        yield* out('SUMMARY_RETURNED_AFTER_CONSENT_REVOKED');return
+      }
+      yield* fail('BAD_REQUEST','Scripted provider refuses summary');return
+    }
+    if(options.purpose)throw Error('Unexpected auxiliary purpose: '+options.purpose)
+    if(idleControls)await idleControls
+    ++normal
+    if(normal>25)throw Error('Unexpected model loop')
+    if(plan.phase==='bookSeed'){
+      if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
+      if(normal===2){yield* tool('ctx_ledger_append',book());return}
+      result('book-result',last);yield* out('BOOKED');return
+    }
+    if(plan.phase==='largePrompt'){
+      if(pressure>=40000){
+        trace({kind:'provider-overflow',pressure})
+        yield* fail(CONTEXT_WINDOW_EXCEEDED_CODE,'Synthetic provider rejects over-capacity request');return
+      }
+      trace({kind:'large-input-preserved',hasMarker:options.messages.some(m=>textOf(m).includes('ADMISSION_END_MARKER'))})
+      yield* out('LARGE_INPUT_DONE');return
+    }
+    if(plan.phase==='overflow'){
+      // The assistant issues TWO large reads in the same turn. Each can cause a
+      // rejection; successful assistant tool-call settlement must re-arm recovery.
+      if(overflowStage===0){overflowStage=1;yield* tool('read',{file_path:'original.log',limit:1000});return}
+      if(pressure>=12000){
+        trace({kind:'provider-overflow',pressure,stage:overflowStage})
+        yield* fail(CONTEXT_WINDOW_EXCEEDED_CODE,'Synthetic provider rejects over-capacity request');return
+      }
+      if(overflowStage===1){overflowStage=2;yield* tool('read',{file_path:'second.log',limit:1000});return}
+      if(overflowStage===2){overflowStage=3;yield* tool('ctx_history',{action:'search',role:'tool',tool:'read',query:overflowMarker});return}
+      if(overflowStage===3){
+        result('pruned-original-search',last)
+        const id=idOf(textOf(last));if(!id){yield* out('MISSING_ORIGINAL');return}
+        // The marker sits deep in the otherwise long tool result. Read the
+        // exact source ID with a deterministic offset from the durable event.
+        const ev=agent.session.eventAt(id)
+        const raw=JSON.stringify(ev?.data?.message?.content??[])
+        const off=raw.indexOf(overflowMarker)
+        trace({kind:'pruned-original-id',id,off,pruneSeq})
+        overflowStage=4;yield* tool('ctx_history',{action:'read',id,field:'raw',offset:Math.max(0,off-80),limit:300});return
+      }
+      result('pruned-original-read',last);yield* out('OVERFLOW_RECOVERED');return
+    }
+    if(plan.phase==='ptcSeed'||plan.phase==='migrationSeed'){
+      if(normal===1){yield* ptc('await tools.write('+JSON.stringify({file_path:'ptc-fixture.js',content:line+'\n'})+');await tools.read({file_path:"ptc-fixture.js"});');return}
+      if(normal===2){yield* ptc(probe('ctx_history',{action:'search',role:'tool',tool:'read',query:marker}));return}
+      if(normal===3){result('ptc-search',last);yield* ptc(probe('ctx_history',{action:'read',id:readSeq,field:'raw'}));return}
+      if(normal===4){result('ptc-read',last);yield* ptc(probe('ctx_ledger_append',ptcBook({anchors:[{path:'ptc-fixture.js',match:line,note:'read source line'}]})));return}
+      if(normal===5){
+        result('ptc-anchor',last)
+        yield* ptc(probe('ctx_ledger_append',ptcBook())+';await tools.write('+JSON.stringify({file_path:'ptc-fixture.js',content:latest+'\n'})+');');return
+      }
+      if(normal===6){result('ptc-book',last);yield* ptc('try{await tools.read({file_path:"missing-ptc-file.txt"})}catch(e){}');return}
+      if(normal===7){yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
+      yield* out('PTC_SEED_DONE');return
+    }
+    if(plan.phase==='ptcRebook'){
+      if(normal===1){yield* ptc(probe('ctx_history',{action:'search',tool:'read',path:'missing-ptc-file.txt'}));return}
+      if(normal===2){result('ptc-error-search',last);yield* ptc(probe('ctx_history',{action:'read',id:plan.errorSeq,field:'raw'}));return}
+      if(normal===3){result('ptc-error-raw',last);yield* ptc('await tools.read({file_path:"ptc-fixture.js"});');return}
+      if(normal===4){yield* ptc(probe('ctx_ledger_append',ptcBook({text:'Latest write verified: AFTER_LEDGER_PTC_B.',anchors:[{path:'ptc-fixture.js',match:latest,note:'latest source line'}]})));return}
+      result('ptc-rebook',last);yield* out('PTC_REBOOKED');return
+    }
+    if(plan.phase==='ptcResume'||plan.phase==='migrationReport'){
+      if(normal===1){yield* ptc(probe('ctx_history',{action:'read',id:plan.readSeq,field:'raw'}));return}
+      if(normal===2){result('ptc-restored-raw',last);yield* ptc(probe('ctx_ledger_read',{view:'home'}));return}
+      result('ptc-restored-ledger',last);yield* out('PTC_RESUMED');return
+    }
+    if(plan.phase==='workerSeed'){
+      // Four real, bounded PTC programs: every subcall traverses the official
+      // bridge and emits its own durable start/result events. A synthetic
+      // read-only fixture binding returns tiny text; no huge prompt generated.
+      if(normal<=4){
+        const b=(normal-1)*1050
+        const code='for(let i=0;i<1050;i+=25){await Promise.all(Array.from({length:25},(_,j)=>tools.fixture_echo({value:'+
+          (normal===1?'(i+j===0?'+JSON.stringify(workerMarker)+':"event-"+(i+j))':'"event-"+('+b+'+i+j)')+'})));}'
+        yield* tool('run_code',{code,description:'Generate real nested PTC dispatch events',timeoutMs:120000});return
+      }
+      if(normal===5){yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
+      if(normal===6){yield* ptc(probe('ctx_ledger_append',book()));return}
+      result('worker-book',last);trace({kind:'nested-dispatch-count',count:fixtureSettled});yield* out('WORKER_SEED_DONE');return
+    }
+    if(plan.phase==='workerResume'){
+      if(normal===1){trace({kind:'worker-checkpoint',workerThreads,req:checkpoint.includes(req),next:checkpoint.includes(next)})
+        yield* ptc(probe('ctx_history',{action:'read',id:plan.readSeq,field:'raw'}));return}
+      result('worker-original',last);yield* out('WORKER_RESUMED');return
+    }
+    if(plan.phase==='migrationNativeReport'){
+      if(normal===1){yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'raw',offset:0,limit:1000});return}
+      if(normal===2){result('native-restored-raw',last);yield* tool('ctx_ledger_read',{view:'home'});return}
+      result('native-restored-ledger',last);yield* out('NATIVE_RESUMED');return
+    }
+    if(plan.phase==='emergencySeed'){
+      if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
+      if(normal===2){yield* tool('ctx_context',{action:'emergency'});return}
+      result('model-emergency-probe',last);yield* out('EMERGENCY_SEED_DONE');return
+    }
+    if(plan.phase==='emergencyResume'){
+      if(normal===1){yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'raw',offset:0,limit:1200});return}
+      result('emergency-original',last);yield* out('EMERGENCY_RESUMED');return
+    }
+    if(plan.phase==='noBookSeed'){
+      if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
+      yield* out('NO_LEDGER');return
+    }
+    if(plan.phase==='repeat'){
+      if(normal<=5){yield* tool('read',{file_path:'original.log',limit:1});return}
+      yield* out('REPEATED_READS_DONE');return
+    }
+    if(plan.phase==='postAuditKill')throw Error('Should terminate child before next model call')
+    yield* out('REPORT_DONE')
+  }
+}
+export function apply(ctx){
+  ctx.llm.registerAdapter(['ctx-regression'],new Adapter(ctx))
+  if(plan.phase==='workerSeed'){
+    ctx.tools.register(defineTool({
+      name:'fixture_echo',description:'Test-only read-only synthetic observation',
+      host:'independent',parameters:{value:{type:'string',required:true}},
+      output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},
+      isConcurrencySafe:()=>true,
+      execute:async({value})=>value,
+    }))
+  }
+  if(plan.phase==='workerResume'){
+    // No patch to the plugin, host or worker. Observe the actual worker_threads
+    // async resource synchronously and attest its constructor callsite.
+    const hook=createHook({init(_id,type){
+      if(type==='WORKER'&&inCompaction&&/[/\\]performance[/\\]dispatch\.js/.test(new Error().stack||''))workerThreads++
+    }})
+    hook.enable();ctx.effect(()=>()=>hook.disable(),'observe test handoff worker')
+  }
+  ctx.on('agent/created',async({agent:a})=>{
+    agent=a
+    const control=async()=>{for(const line of plan.commands||[])await command(ctx,line)}
+    if((plan.commands||[]).some(x=>x==='/compact'||x==='/ctx-mod compact'||x==='/ctx-mod emergency confirm')){
+      idleControls=agent.whenIdle().then(control);void idleControls.catch(()=>{});return
+    }
+    await control()
+  })
+  ctx.on('session/event',(session,e)=>{
+    if(e.type==='compaction/start')inCompaction=true
+    if(e.type==='compaction/end')inCompaction=false
+    if(plan.phase==='workerSeed'&&['tool/ptc-dispatch','tool/ptc-dispatch-start'].includes(e.type)&&e.data.name==='fixture_echo'){
+      if(e.type==='tool/ptc-dispatch')fixtureSettled++
+      if(e.data.arguments?.value!==workerMarker)return // counts are audited against durable host log
+    }
+    if(e.type==='tool/ptc-dispatch'||e.type==='tool/ptc-dispatch-start'){
+      trace({kind:'ptc-event',type:e.type,seq:e.seq,name:e.data.name,args:e.data.arguments,error:e.data.isError,content:JSON.stringify(e.data.content||[]).slice(0,500)})
+      if(e.type==='tool/ptc-dispatch'&&e.data.name==='read'&&e.data.arguments?.file_path==='ptc-fixture.js')readSeq=e.seq
+    }
+    if(e.type==='compaction/prune'&&pruneSeq===undefined)pruneSeq=e.data.shadowedSeqs[0]
+    if(e.type==='compaction/end'&&!e.data.error)checkpointEnded=true
+    if(plan.phase==='postAuditKill'&&checkpointEnded&&e.type==='step/start'){
+      trace({kind:'killed-after-audit',seq:e.seq,pressure:ctx.tokenMeter.measure(session).totalTokens})
+      process.kill(process.pid,'SIGKILL') // disposable host process only
+    }
+    if(e.type.startsWith('compaction/')||e.type==='user/message'&&e.data?.source?.kind==='compact-checkpoint'){
+      trace({kind:'host-event',type:e.type,seq:e.seq,id:e.data?.compactionId,error:e.data?.error,shadowed:e.data?.shadowedSeqs,pressure:ctx.tokenMeter.measure(session).totalTokens})
+    }
+  })
+}

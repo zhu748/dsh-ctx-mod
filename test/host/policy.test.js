@@ -18,7 +18,7 @@ test('route switch discards old adapter defaults; keeps explicit cap; never muta
 });
 const ev=(seq,type)=>({seq,type});
 function make(surfaceNodes,events) {
-  return [{surface:{nodes:surfaceNodes},readEvents:async()=>events,
+  return [{surface:{nodes:surfaceNodes},readEvents:async(a,b)=>events.slice(a,b),
     deriveEventMessage:e=>e.type==='assistant/message'?{}:null},
     {nodes:surfaceNodes.map(seq=>({seq,tokens:100}))}];
 }
@@ -30,7 +30,7 @@ test('after a prior replacement, positional range keeps tail and high seq checkp
 test('unread tool request+result and newest prompt stay verbatim',async()=>{
   const events=[ev(0,'system/message'),ev(1,'user/message'),ev(2,'assistant/message'),ev(3,'user/message'),ev(4,'assistant/message'),ev(5,'tool/result')];
   const [s,m]=make([0,1,2,3,4,5],events);
-  assert.equal((await answeredSpan(s,m,(_s,seq)=>seq!==4)).end,2);
+  assert.equal((await answeredSpan(s,m,(_s,seq)=>seq!==4)).end,3);
 });
 test('safe no-op, mismatched meter and incomplete audit sources',async()=>{
   const [s,m]=make([1],[,ev(1,'user/message')]);

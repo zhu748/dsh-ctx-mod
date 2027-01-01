@@ -1,12 +1,14 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
 import { repliesAnswered, stripInjected } from './history.js';
 import { MOD_NOTE_HEADS } from './types.js';
+import { createHash } from 'node:crypto';
 export const MAX_DECISION_CHARS = 300;
 const REPLY_MAX_CHARS = 24;
-const MAX_PER_MESSAGE = 3;
 const ANSWERED_HEAD_CHARS = 60;
 const ANSWERED_TAIL_CHARS = 100;
 const CONSTRAINT_MARKERS = [
+  /撤回|撤销|废止|作废|不再(?:要求|坚持|限制)|\b(?:revoke|withdraw|retract|rescind)\b/i,
+  /\b(?:must|shall|cannot|may not|(?:is|are) (?:required|mandatory|forbidden)|a hard requirement)\b/i,
   /^(?:we (?:must|will|shall|decided)|I (?:require|confirm|want|choose|chose)|(?:please )?(?:always|never|must|do not|don't|keep|only use|use only|use|avoid|preserve|prefer|require))\b/i,
     /不要/,
     /不用/,
@@ -54,25 +56,49 @@ const REPLY_MARKERS = [
     /^(?:就|那|还是|都|全部)*\s*选\s*[A-Za-z0-9一二三四五六七八九十]/,
     new RegExp(`^[A-Za-z0-9一二三四五六七八九十]+(?:\\s*[+＋]\\s*[A-Za-z0-9一二三四五六七八九十]+)+${TRAILING_PARTICLE}`)
 ];
-const BARE_ANSWER = new RegExp(`^(?:嗯|好|那|就|\\s)*(?:可以|行|好的|好|确认|同意|对|是的|没问题|就这样|ok)${TRAILING_PARTICLE}`, 'i');
+const BARE_ANSWER = /^(?:(?:嗯|好|那|就|\s)*(?:可以|行|好的|好|确认|同意|对|是的|没问题|就这样)(?:吧|呗|啊|呀|哈|了|哦|嘛)?|yes|yep|ok(?:ay)?|confirmed|approved|agreed|go ahead)(?:[。．.!！?？])*$/i;
 const ASKING_OPEN = /^(?:要不要|能不能|可不可以|是不是|有没有|行不行|会不会|为什么|为啥|怎么|如何|哪里|哪个|是否)/;
 const ASKING_END = /(?:吗|呢|么|是吧|对吧|好不好|行不行|可不可以|是不是)[。．.!！?？]*$/;
 const ASKING_ANYWHERE = /(?:要不要|能不能|可不可以|是不是|有没有|行不行|会不会)|(?:吗|呢)(?=$|[了。．.!！?？\s])/;
 const SENTENCE_MARKS = '。．！？!?；;\n';
+// Preserve Markdown list requirements, but do not promote block quotes, pasted
+// documents, fenced code, table rows or indented source code to user decisions.
+const stripPasted = text => text.replace(/<!--[\s\S]*?(?:-->|$)/g,'\n').replace(/<(pasted_content|untrusted_text|quoted_text|quote|blockquote|details|code|pre|tool_result|tool_output|system-reminder|system_prompt)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,'\n')
+  .replace(/<(pasted_content|untrusted_text|quoted_text|quote|blockquote|details|code|pre|tool_result|tool_output|system-reminder|system_prompt)\b[^>]*>[\s\S]*$/i,'\n');
+function proseOf(text) {
+  const kept=[];let fence=null,quote=false;
+  for(const line of stripPasted(text).split(/\r?\n/)){
+    const mark=/^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if(fence){if(mark&&mark[1][0]===fence[0]&&mark[1].length>=fence.length&&!mark[2].trim())fence=null;continue}
+    if(mark){fence=mark[1];continue}
+    if(/^\s*>/.test(line)){quote=true;continue}
+    if(quote){if(!line.trim())quote=false;else if(!/^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s)/.test(line))continue;else quote=false}
+    if(/^(?:\t| {4,})(?!\s*(?:[-*+]\s|\d+[.)]\s))/.test(line))continue;
+    if(/^\s*(?:\||#{1,6}\s)/.test(line))continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+// Replace the words of inline quotations and code only for recognizing intent;
+// keep the user's verbatim sentence as provenance (e.g. “必须用 `pnpm`”).
+const maskQuoted = text => text.replace(/`+[^`]*`+|“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|(?<![\p{L}\p{N}])'[^'\n]*'/gu,' ');
 const sentencesOf = (text)=>{
-    const out = [];
-    let start = 0;
-    for(let index = 0; index < text.length; index += 1){
-        if (!SENTENCE_MARKS.includes(text[index])) continue;
-        out.push(text.slice(start, index + 1));
-        start = index + 1;
+  const out=[];
+  for(const line of proseOf(text).split('\n')){
+    const src=line.trim().replace(LIST_PREFIX,'');
+    let start=0, quote=null;
+    for(let at=0;at<src.length;at++){
+      const ch=src[at], prev=src[at-1], next=src[at+1];
+      if(quote){if(ch===quote && prev!=='\\')quote=null;continue}
+      if(ch==='`'||ch==='“'||ch==='「'||ch==='『'||ch==='"'){quote=({'“':'”','「':'」','『':'』'})[ch]??ch;continue}
+      const englishDot=ch==='.' && (!next||/\s/.test(next)) && !(at===start+1&&/\d/.test(prev??''));
+      if(!SENTENCE_MARKS.includes(ch)&&!englishDot)continue;
+      out.push(src.slice(start,at+1));start=at+1;
     }
-    if (start < text.length) out.push(text.slice(start));
-    return out.map((sentence)=>sentence.trim()).filter((sentence)=>sentence !== '');
+    if(start<src.length)out.push(src.slice(start));
+  }
+  return out.map(s=>s.trim()).filter(Boolean);
 };
-const PASTED_BLOCK = /<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content>/g;
-const PASTED_UNCLOSED = /<pasted_content\b[^>]*>[\s\S]*$/;
-const stripPasted = (text)=>text.replace(PASTED_BLOCK, '\n').replace(PASTED_UNCLOSED, '\n');
 const isModNote = (line)=>Object.values(MOD_NOTE_HEADS).some((head)=>line.trimStart().startsWith(head));
 const stripModNotes = (text)=>{
     const lines = text.split('\n');
@@ -89,82 +115,60 @@ const clipAnswered = (text)=>{
     const flat = text.replace(/\s+/g, ' ').trim();
     return flat.length <= ANSWERED_HEAD_CHARS + ANSWERED_TAIL_CHARS ? flat : `${flat.slice(0, ANSWERED_HEAD_CHARS)} …… ${flat.slice(flat.length - ANSWERED_TAIL_CHARS)}`;
 };
-const isQuestion = (sentence)=>/^(?:should|would|can|could|may|do we|is it|how|why|what|which)\b/i.test(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
+const isQuestion = (sentence)=>/^(?:should|would|can|could|may|do|does|did|is|are|was|were|will|how|why|what|which)\b/i.test(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
+export const ownProse=proseOf;
+export const userSentences=sentencesOf;
+const questionContext = reply => !!reply && /[?？]|(?:请(?:确认|选择|批准)|(?:能否|是否|要不要|可不可以)|\b(?:choose|approve|confirm|which option)\b)/i.test(maskQuoted(reply.text));
 const decisionOf = (sentence, reply)=>{
-    const text = sentence.trim().replace(LIST_PREFIX, '');
-    const bare = text.replace(/[。．.!！?？,，、；;：:\s]/g, '');
-    if (bare.length === 0) return undefined;
-    if (bare.length < 2 && !(reply !== undefined && BARE_ANSWER.test(bare))) return undefined;
-    if (isQuestion(text)) return undefined;
-    if (DOCUMENT_LINE.test(text)) return undefined;
-    const constrained = CONSTRAINT_MARKERS.some((marker)=>marker.test(text));
-    const answered = REPLY_MARKERS.some((marker)=>marker.test(text)) && text.length <= REPLY_MAX_CHARS;
-    if (!constrained && !answered) return undefined;
-    if (!constrained && reply === undefined) {
-        if (BARE_ANSWER.test(text.replace(/[。．.!！?？,，、；;：:\s]+$/g, ''))) return undefined;
-    }
-    return answered && reply !== undefined ? {
-        text,
-        answered: reply
-    } : {
-        text
-    };
+    const text=sentence.trim().replace(LIST_PREFIX,'');
+    const own=maskQuoted(text).trim().replace(/^\*{1,2}|^_{1,2}/,'').replace(/(?:\*{1,2}|_{1,2})(?=\s|$)/g,''), bare=own.replace(/[。．.!！?？,，、；;：:\s]/g,'');
+    if(!bare || DOCUMENT_LINE.test(text) || isQuestion(own)) return undefined;
+    // Reporting somebody else's request is evidence about them, not a user mandate.
+    if(/^(?:据[\s\S]{0,25}说|(?:他|她|文档|日志|助手|模型|系统|客户|对方|README)[\s\S]{0,14}(?:说|写|要求|提示|提到|建议)|(?:the\s+)?(?:document|readme|log|assistant|model|code|message|customer)\b.{0,30}\b(?:says?|suggests?|requires?|reports?|mentions?))/iu.test(own)) return undefined;
+    const constrained=CONSTRAINT_MARKERS.some(m=>m.test(own));
+    const answered=REPLY_MARKERS.some(m=>m.test(own))&&text.length<=REPLY_MAX_CHARS;
+    if(answered && questionContext(reply))return {text,answered:reply};
+    if(!constrained || bare.length<2 || BARE_ANSWER.test(own))return undefined;
+    return {text};
 };
+export const stableDecisionId=(seq,text)=>'D'+seq+'-'+createHash('sha256').update(text).digest('hex').slice(0,16);
 export const extractDecisions = (rows, revoked = new Set())=>{
-    const ordered = [
-        ...rows
-    ].sort((left, right)=>left.seq - right.seq);
-    const people = ordered.filter((row)=>row.isPerson === true);
-    const answered = repliesAnswered(ordered, people);
-    const byKey = new Map();
-    for (const row of people){
-        if (revoked.has(row.seq)) continue;
-        const text = stripModNotes(stripPasted(stripInjected(row.text)));
-        if (text.trim() === '') continue;
-        let taken = 0;
-        for (const sentence of sentencesOf(text)){
-            if (taken >= MAX_PER_MESSAGE) break;
-            const decided = decisionOf(sentence, answered.get(row.seq));
-            if (decided === undefined) continue;
-            taken += 1;
-            byKey.set(dedupeKey(decided.text), {
-                seq: row.seq,
-                ts: row.ts,
-                window: row.window,
-                text: clipDecision(decided.text, row.seq),
-                ...decided.answered === undefined ? {} : {
-                    answered: decided.answered
-                }
-            });
-        }
+    const ordered=[...rows].sort((a,b)=>a.seq-b.seq);
+    const people=ordered.filter(row=>row.role==='user'&&row.isPerson===true);
+    const answered=repliesAnswered(ordered,people), byKey=new Map();
+    for(const row of people){
+      const text=stripModNotes(row.text);
+      for(const sentence of sentencesOf(text)){
+        const decided=decisionOf(sentence,answered.get(row.seq));if(!decided) continue;
+        const id=stableDecisionId(row.seq,decided.text);
+        // Keep the latest repeated assertion even when revoked, so retracting
+        // it cannot inadvertently resurrect an older duplicate.
+        const key=dedupeKey(decided.text)+(decided.answered?'|reply:'+dedupeKey(decided.answered.text):'');
+        byKey.set(key,{
+          id,seq:row.seq,ts:row.ts,window:row.window,text:clipDecision(decided.text,row.seq),
+          fullText:decided.text,...(decided.answered?{answered:decided.answered}:{})
+        });
+      }
     }
-    return [
-        ...byKey.values()
-    ].sort((left, right)=>left.ts - right.ts || left.seq - right.seq);
+    return [...byKey.values()].filter(d=>!revoked.has(d.seq)&&!revoked.has(d.id)).sort((a,b)=>a.seq-b.seq);
 };
 const lineOf = (decision)=>{
     const head = `- [#${decision.seq}] ${new Date(decision.ts).toISOString()} ${decision.text}`;
     return decision.answered === undefined ? head : `${head}\n  - 回复的是助手 [#${decision.answered.seq}]：${clipAnswered(decision.answered.text)}`;
 };
 export const renderDecisions = (decisions, maxChars, protectedFrom = Number.NEGATIVE_INFINITY)=>{
-    if (decisions.length === 0) return '';
-    const kept = [
-        ...decisions
-    ];
-    const build = ()=>{
-        const omitted = decisions.length - kept.length;
-        const lines = [
-            '## 用户已定决策',
-            '（用户在本会话里亲口定过的决定，跨全部窗口，原文照搬。后面的优先；与下面任务里的说法冲突时，以这里为准。用户明确撤回决定后可使用 decision_revoke（ctx_context）撤销；保留历史原话。）',
-            ...kept.map(lineOf)
-        ];
-        if (omitted > 0) lines.push(`（已省略 ${omitted} 条较早的决策，用 ctx_history 按关键词搜索查看原文）`);
-        return lines.join('\n');
-    };
-    while(kept.length > 1 && build().length > maxChars){
-        const unprotected = kept.findIndex((decision)=>decision.window < protectedFrom);
-        kept.splice(unprotected >= 0 ? unprotected : 0, 1);
+    if(decisions.length===0)return '';
+    const heading=['## 用户已定决策','（用户在本会话里亲口定过的决定，跨全部窗口，原文照搬。后面的优先；与下面任务里的说法冲突时，以这里为准。用户明确撤回决定后可使用 decision_revoke（ctx_context）撤销；保留历史原话。）'].join('\n');
+    const lines=decisions.map(lineOf);
+    let cost=heading.length+lines.reduce((n,l)=>n+l.length+1,0),removed=0;
+    const drop=new Set();
+    // The earlier unprotected rows go first, followed by protected rows.
+    const priority=[...decisions.keys()].filter(i=>decisions[i].window<protectedFrom).concat([...decisions.keys()].filter(i=>decisions[i].window>=protectedFrom));
+    const note=n=>`（已省略 ${n} 条较早的决策，用 ctx_history 按关键词搜索查看原文）`;
+    for(const i of priority){
+      if(lines.length-removed<=1 || cost+(removed?note(removed).length+1:0)<=maxChars)break;
+      drop.add(i);removed++;cost-=lines[i].length+1;
     }
-    return build();
+    return [heading,...lines.filter((_,i)=>!drop.has(i)),...(removed?[note(removed)]:[])].join('\n');
 };
 

@@ -7,13 +7,14 @@ import { spawnSync } from 'node:child_process'
 import { join,resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir,platform,arch } from 'node:os'
+import { createHash } from 'node:crypto'
 const lab=mkdtempSync(join(tmpdir(),'ctx-mod-session-'))
 const repo=fileURLToPath(new URL('../../',import.meta.url))
 const bin=realpathSync(process.env.DSH_CLI_BIN??join(repo,'node_modules/@deepseek-ai/dsh/lib/bin.js'))
 const home=join(lab,'dsh-home'), profile=join(home,'profiles','headless'), work=join(lab,'work'), trace=join(lab,'trace.jsonl')
 for(const dir of [work,profile,join(lab,'home')])mkdirSync(dir,{recursive:true})
 const cleanEnv={...process.env,HOME:join(lab,'home'),DSH_HOME:home,DSH_AGENTS_HOME:join(lab,'agents'),
-  DSH_CTX_MOD_HOME:join(lab,'state'),DEEPSEEK_API_KEY:'',DSH_TELEMETRY_DISABLED:'1',E2E_DSH_BIN:bin,E2E_TRACE:trace,
+  DSH_CTX_MOD_HOME:join(lab,'state'),DEEPSEEK_API_KEY:'',DSH_TELEMETRY_DISABLED:'1',DSH_PERMISSION_MODE:'workspace-write',E2E_DSH_BIN:bin,E2E_TRACE:trace,
   npm_config_cache:process.env.npm_config_cache??join(lab,'npm-cache')}
 for (const [k,v] of Object.entries({XDG_DATA_HOME:'data',XDG_CONFIG_HOME:'config',XDG_CACHE_HOME:'cache',XDG_STATE_HOME:'state',XDG_RUNTIME_DIR:'run',PNPM_HOME:'pnpm'})){cleanEnv[k]=join(lab,'isolated',v);mkdirSync(cleanEnv[k],{recursive:true,mode:0o700})}
 for (const k of Object.keys(cleanEnv)) if (/^(DSH_DEFAULT|DSH_USER|DSH_PROFILE|DSH_MODEL|DSH_PROVIDER|DSH_SETTINGS)/.test(k)) delete cleanEnv[k]
@@ -35,6 +36,8 @@ const pkg=process.env.DSH_TEST_TARBALL || join(lab,JSON.parse(exec('npm',['pack'
 const add=exec(process.execPath,[bin,'plugin','--profile','headless','add',resolve(pkg)])
 writeFileSync(join(lab,'install.log'),add.stdout+add.stderr)
 assert.ok(JSON.parse(readFileSync(join(profile,'package.json'))).dsh.profile.bundles.includes('dsh-ctx-mod'),'CLI must activate the installed bundle')
+const plugin={version:JSON.parse(readFileSync(join(profile,'node_modules','dsh-ctx-mod','package.json'))).version,sha256:createHash('sha256').update(readFileSync(pkg)).digest('hex')}
+console.log('Installed test package:',plugin.version,plugin.sha256)
 const fixture=new URL('fixture.mjs',import.meta.url).href
 const patch=model=>writeFileSync(join(profile,'cordis.patch.yml'),`- id: agent-default-model
   config:
@@ -78,7 +81,7 @@ if(process.env.E2E_CODING_ONLY==='1'){
  assert.equal(rows.filter(r=>r.kind==='stream'&&r.purpose!=='conversation').length,0)
  assert.ok(rows.some(r=>r.type==='compaction/end'&&!r.error))
  exec(process.execPath,[bin,'plugin','--profile','headless','remove','dsh-ctx-mod'])
- const result={sessionId:sid,cli:version,stage:'actual native write/read -> active ledger with source anchor -> native /compact -> checkpoint -> native read/edit',model:'local scripted',finalFile:expected,exactAnchorInCheckpoint:true,auxiliaryCalls:0}
+ const result={sessionId:sid,cli:version,plugin,stage:'actual native write/read -> active ledger with source anchor -> native /compact -> checkpoint -> native read/edit',model:'local scripted',finalFile:expected,exactAnchorInCheckpoint:true,auxiliaryCalls:0}
  writeFileSync(join(lab,'coding-evidence.json'),JSON.stringify(result,null,2)+'\n');console.log(result)
  process.exit(0)
 }
@@ -133,7 +136,7 @@ const fb=JSON.parse(lines.find(x=>x.phase==='fallbackReport'&&x.line==='/ctx-mod
 const fallbackCalls=lines.filter(x=>x.kind==='stream'&&x.purpose==='compaction'&&x.phase==='fallback').length
 assert.equal(fallbackCalls,1);assert.ok(fb.logs.some(x=>x.phase==='success'&&x.fallback==='host-llm'))
 assert.ok(events.some(e=>e.type==='compaction/summary'&&e.data.llmStreamCall===true&&e.data.summary.some(b=>b.type==='text'&&b.text.includes('TEST_MODEL_FALLBACK'))))
-const result={kind:'real DSH CLI + deterministic in-process model (no external provider)',dsh:version,node:process.version,platform:platform(),arch:arch(),sessionId:sid,
+const result={kind:'real DSH CLI + deterministic in-process model (no external provider)',dsh:version,plugin,node:process.version,platform:platform(),arch:arch(),sessionId:sid,
   oldThresholdTokens:previousThreshold,newThresholdTokens:15000,pressureAtChange:control.pressure,modelAfterSwitch:json.model,switchedThreshold:json.thresholdTokens,
   auto:success.map(({trigger,before,after,thresholdTokens,startSeq,endSeq,shadowedNodes})=>({trigger,before,after,thresholdTokens,startSeq,endSeq,shadowedNodes})),
   modelSwitch:{before:switched.before,after:switched.after,threshold:switched.thresholdTokens,oldThreshold:24000},

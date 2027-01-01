@@ -1,0 +1,24 @@
+{
+  "kind": "real official DSH + local scripted model",
+  "host": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "installed": {
+    "version": "0.1.0",
+    "sha256": "b791d9fb96eb37f5b905bb1fbfed59338ba9327ec7ec4b518d37ff6b18f46e0b"
+  },
+  "uninstalled": true,
+  "results": [
+    {
+      "case": "overflow",
+      "pass": false,
+      "error": "recoverable native tool overflow must not end the turn\n\n1 !== 0\n"
+    },
+    {
+      "case": "emergency",
+      "pass": false,
+      "error": "human explicitly confirmed local recovery\n\n'error' !== 'success'\n"
+    }
+  ]
+}

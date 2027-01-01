@@ -1,9 +1,10 @@
 import { defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools';
+import {HISTORY_FIELDS} from './policy.js';
 const s=(description,required=false)=>({type:'string',description,...(required?{required:true}:{})});
 const n=description=>({type:'integer',description});
 const list=items=>({type:'array',items});
 const choice=(description,values,required=false)=>({...s(description,required),enum:values});
-export function registerTools(ctx,runtime,contextTool,noted) {
+export function registerTools(ctx,runtime,contextTool,noted,prepare) {
   const tool=(name,description,parameters,run,readonly=true)=>{
     ctx.tools.register(defineTool({
       name,description,host:'independent',parameters,
@@ -14,7 +15,8 @@ export function registerTools(ctx,runtime,contextTool,noted) {
       async execute(args,exec) {
         if (!exec.agent) throw new ToolContextUnavailableError(name+' requires an owning session');
         exec.signal?.throwIfAborted();
-        const result=await run(exec.agent,args,exec.signal);
+        const opts=prepare&&!(name==='ctx_context'&&(args.action??'status')==='status')?await prepare(exec.agent,exec.signal):{};
+        const result=await run(exec.agent,args,exec.signal,opts);
         return typeof result==='string'? result : JSON.stringify(result);
       }
     }));
@@ -23,11 +25,11 @@ export function registerTools(ctx,runtime,contextTool,noted) {
     action:choice('search or read',['search','read'],true),
     query:s('Literal text to search'),role:choice('Restrict role',['user','assistant','tool']),
     tool:s('Tool name filter'),path:s('Path text filter'),door:s('Optional index clue'),
-    window:n('Optional history window'),id:n('DSH seq from a search hit'),
-    field:choice('Source representation',['text','input','raw']),
+    window:n('Optional history window'),allWindows:{type:'boolean',description:'Search all windows rather than only recent ones'},beforeId:n('For the next search page, use the previous last matching seq'),id:n('DSH seq from a search hit'),
+    field:choice('Source representation',HISTORY_FIELDS),
     offset:n('Read offset in UTF-16 code units, default 0'),
     limit:n('Read: up to 8192 characters. Search: up to 100 hits.')
-  },(agent,args)=>runtime.history(agent.session,args));
+  },(agent,args,_signal,opts)=>runtime.history(agent.session,args,opts));
   tool('ctx_ledger_append','Maintain durable task status. Record established user requirements, significant decisions, verified progress, failed approaches and next steps with source IDs before context pressure. Use one stable task_id per task. Never represent your own inference as a confirmed user instruction.',{
     task_id:s('Stable task key',true),title:s('Task title',true),
     status:choice('Current state',['in_progress','done','blocked','superseded'],true),
@@ -36,12 +38,12 @@ export function registerTools(ctx,runtime,contextTool,noted) {
     superseded_by:s('Task replacing this task'),request_ref:n('Source user message seq'),
     evidence:list({type:'integer'}),anchors:list({type:'object',additionalProperties:false,
       properties:{path:s('Workspace relative path',true),match:s('Code or command fragment',true),note:s('Explanation')}})
-  },async(agent,args)=>{const value=await runtime.ledgerAppend(agent.session,args,{cwd:agent.session.header.cwd});noted(agent);return value;},false);
+  },async(agent,args,_signal,opts)=>{const value=await runtime.ledgerAppend(agent.session,args,{...opts,cwd:agent.session.header.cwd});noted(agent);return value;},false);
   tool('ctx_ledger_read','Read task ledger entries (current work, archive, verified milestones) for THIS session.',{
-    view:s('home, current, or archive:N'),query:s('Search phrase'),limit:n('Number of records, maximum 100')
-  },(agent,args)=>runtime.ledgerRead(agent.session,args));
+    view:s('home, current, tasks, decisions, or archive:N'),query:s('Search phrase'),offset:n('Next page offset: UTF-16 character offset for #L exact query; list position for other views/queries'),limit:n('Number of records, maximum 100')
+  },(agent,args,_signal,opts)=>runtime.ledgerRead(agent.session,args,opts));
   tool('ctx_context','Inspect active model pressure; request a safe checkpoint for the next model step only after fresh ledger evidence, or mark a prior confirmed decision corrected. Revocation suppresses a decision in future handoffs, never edits its original message.',{
-    action:choice('Default status; new queues a checkpoint; decision_revoke requires seq',['status','new','decision_revoke']),
-    seq:n('Original human decision seq for decision_revoke')
+    action:choice('Default status; new queues a checkpoint; decision_revoke requires exact id or unambiguous seq and a newer human correction_seq',['status','new','decision_revoke']),
+    id:s('Exact decision ID from ctx_ledger_read view decisions'),seq:n('Legacy decision seq if unambiguous'),correction_seq:n('A later actual human correction in this session; required for decision_revoke')
   },contextTool,false);
 }

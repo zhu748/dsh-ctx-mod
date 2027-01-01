@@ -53,7 +53,11 @@ export const repliesAnswered = (rows, requests)=>{
   for (const row of rows) {
     if(targets.has(row.seq) && reply) answered.set(row.seq,reply);
     if(row.isPerson) reply=undefined;
-    else if(row.role==='assistant' && !row.door && row.text.trim()) reply=row;
+    else if(row.role==='assistant' && !row.door) {
+      // Tool placeholders are log indices, not a spoken question the user approved.
+      const spoken=(row.dialogueText??row.text).split('\n').filter(line=>!/^\s*\[tool-call [^\]]+\]\s*$/.test(line)).join('\n').trim();
+      if(spoken)reply={...row,text:spoken};
+    }
   }
   return answered;
 };
