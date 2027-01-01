@@ -58,12 +58,16 @@ jobs:
           file=$(npm pack --json --pack-destination "$RUNNER_TEMP" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
           echo "DSH_TEST_TARBALL=$RUNNER_TEMP/$file" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/old-ctx" "$RUNNER_TEMP/old-pack"
-          git archive v0.1.0 | tar -xC "$RUNNER_TEMP/old-ctx"
+          git archive f4e27c499a0e976d2a6aeb1d3e6fdc8062f86e95 | tar -xC "$RUNNER_TEMP/old-ctx"
           old=$(cd "$RUNNER_TEMP/old-ctx" && npm pack --json --pack-destination "$RUNNER_TEMP/old-pack" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
           echo "DSH_TEST_OLD_TARBALL=$RUNNER_TEMP/old-pack/$old" >> "$GITHUB_ENV"
           for version in 0.2.0 0.3.0; do
             mkdir "$RUNNER_TEMP/ctx-$version" "$RUNNER_TEMP/pack-$version"
-            git archive "v$version" | tar -xC "$RUNNER_TEMP/ctx-$version"
+            case "$version" in
+              0.2.0) baseline=7d9c420d58291b1c2a7e407dd56a7116c6475c0b ;;
+              0.3.0) baseline=8391c5828d7ea4eb9ecabe66f15f3741aeb87155 ;;
+            esac
+            git archive "$baseline" | tar -xC "$RUNNER_TEMP/ctx-$version"
             prev=$(cd "$RUNNER_TEMP/ctx-$version" && npm pack --json --pack-destination "$RUNNER_TEMP/pack-$version" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
             if [ "$version" = 0.2.0 ]; then
               echo "DSH_TEST_V02_TARBALL=$RUNNER_TEMP/pack-$version/$prev" >> "$GITHUB_ENV"
@@ -106,6 +110,11 @@ jobs:
           lab=$(sed -n 's/^Discardable evidence: //p' "$RUNNER_TEMP/web.txt" | tail -1)
           test -n "$lab"
           DSH_WEB_EVIDENCE_LAB="$lab" node test/panel/recovery-e2e.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installable-plugin
+          path: ${{ env.DSH_TEST_TARBALL }}
+          if-no-files-found: error
   performance-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 8

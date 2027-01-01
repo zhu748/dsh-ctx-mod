@@ -1,6 +1,6 @@
 {
   "name": "dsh-ctx-mod",
-  "version": "0.4.0",
+  "version": "0.0.1",
   "description": "Model-free, ledger-backed context compaction and exact local history for DeepSeek Harness",
   "type": "module",
   "license": "MIT",
@@ -48,5 +48,13 @@
   },
   "scripts": {
     "test": "node --test test/core/*.test.js test/runtime/*.test.js test/host/*.test.js test/panel/*.test.js"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhu748/dsh-ctx-mod.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zhu748/dsh-ctx-mod/issues"
+  },
+  "homepage": "https://github.com/zhu748/dsh-ctx-mod#readme"
 }

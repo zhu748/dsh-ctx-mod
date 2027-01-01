@@ -2,29 +2,29 @@
 
 **在同一个 DSH 会话里继续长任务。** 模型把阶段进展、证据和下一步写进账本；上下文到阈值时，插件用代码把账本、用户决定、文件工作集和最近对话拼成交接，交由宿主替换已经回答的历史。通常不需要第二次模型调用。报错原文和命令参数仍可按稳定编号检索，不必重跑命令。
 
-这是 [Claude Code ctx-mod](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod) 的非官方 DSH 移植，不是截断器、代理服务器或模型供应商。版本 **0.4.0**（全新独立团队复审版）。兼容范围刻意锁在 **DSH 0.4.1-alpha.2**；别在未验证的版本上强制忽略兼容性检查。真实宿主、模拟模型和未验证项见[验证报告](docs/VALIDATION.md)；[变更日志](docs/CHANGELOG.zh.md)与[新增故障回归](docs/REGRESSION-VALIDATION.zh.md)。
+这是 [Claude Code ctx-mod](https://github.com/wdsewdser-bit/claude-code-mods/tree/46128c34c31caf3a52fc49cc1cd8499ed7db3f56/ctx-mod) 的非官方 DSH 移植，不是截断器、代理服务器或模型供应商。版本 **0.0.1**（首个 GitHub 发行版，完整继承离线 v0.4.0 独立团队复审代码）。兼容范围刻意锁在 **DSH 0.4.1-alpha.2**；别在未验证的版本上强制忽略兼容性检查。真实宿主、模拟模型和未验证项见[验证报告](docs/VALIDATION.md)；[变更日志](docs/CHANGELOG.zh.md)与[新增故障回归](docs/REGRESSION-VALIDATION.zh.md)。
 
-## 解开独立 Git 仓库
+## 获取源码和安装包
 
-若收到的是离线交付包，先解压最外层 ZIP。`dsh-ctx-mod-0.4.0.bundle` 是可克隆的完整 Git 仓库，不需要 GitHub 或联网：
+发布页：[GitHub Releases](https://github.com/zhu748/dsh-ctx-mod/releases)。下载 `dsh-ctx-mod-0.0.1.tgz`，或从指定 tag 构建：
 
 ```sh
-git clone ./dsh-ctx-mod-0.4.0.bundle dsh-ctx-mod
+git clone --branch v0.0.1 https://github.com/zhu748/dsh-ctx-mod.git
 cd dsh-ctx-mod
-git log -1 --oneline
 npm test
+npm pack
 ```
 
-另附的 `-source.zip` 适合只浏览文件；要安装插件，直接用同一交付包里的 `.tgz`，不必先克隆。
+历史文档中 v0.1.0–v0.4.0 指公开前的离线开发快照，并非 GitHub 已发布版本。若之前用过离线包，见下文备份升级说明。
 
 ## 安装
 
 1. 在**运行 DSH 的主机**检查 `dsh --version`、`node --version`。已测 Node 24.24.0、DSH 0.4.1-alpha.2；使用宿主自带包管理器或可运行的 pnpm。如果在用其他 DSH 版本，建议创建独立的测试安装，不要覆盖现有运行时。
-2. 下载交付的 **`dsh-ctx-mod-0.4.0.tgz`**；或者进入本仓库运行 `npm pack` 生成相同格式的包。仓库已经包含可运行的 JS 和 Web 客户端，不需要下载模型、编译 TypeScript 或授予安装脚本权限。
+2. 下载交付的 **`dsh-ctx-mod-0.0.1.tgz`**；或者进入本仓库运行 `npm pack` 生成相同格式的包。仓库已经包含可运行的 JS 和 Web 客户端，不需要下载模型、编译 TypeScript 或授予安装脚本权限。
 3. **在你实际使用的 profile 中**安装。以已有的 Web profile 为例：
 
    ```sh
-   dsh plugin --profile web add ./dsh-ctx-mod-0.4.0.tgz
+   dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz
    dsh --profile web --dump-config
    dsh --profile web
    ```
@@ -33,19 +33,19 @@ npm test
 
    Headless 则使用自己的 profile：
    ```sh
-   dsh plugin --profile headless add ./dsh-ctx-mod-0.4.0.tgz
+   dsh plugin --profile headless add ./dsh-ctx-mod-0.0.1.tgz
    dsh --profile headless --dump-config
    dsh --profile headless "继续这个项目，每完成一阶段记账。"
    ```
    对已有 Headless 会话用原来的 `--session-id` 恢复；已有的原始宿主事件按需导入，**不会编造安装前的账本**。以上两种安装择其一，除非两边都需要。环境的模型、授权、网络、支付设置仍由 DSH 管理。
 
-**让 DSH 模型帮你装：**把 tarball 放到宿主上的已知路径，告诉模型：“请在当前 DSH profile 安装这个本地 bundle：`/绝对路径/dsh-ctx-mod-0.4.0.tgz`，安装后核实已启用，并告诉我如何进入 CTX 编码。”有 DSH 的 `plugin_manager` 时走原生安装和批准流程；没有时用上述 CLI。在宿主上安装插件意味着允许运行该包代码，应先核实来源。也可在已发布仓库中使用**自己的实际仓库地址和已审阅的 commit**作为 pnpm 的 Git 安装目标；无需 npm 发布。
+**让 DSH 模型帮你装：**把 tarball 放到宿主上的已知路径，告诉模型：“请在当前 DSH profile 安装这个本地 bundle：`/绝对路径/dsh-ctx-mod-0.0.1.tgz`，安装后核实已启用，并告诉我如何进入 CTX 编码。”有 DSH 的 `plugin_manager` 时走原生安装和批准流程；没有时用上述 CLI。在宿主上安装插件意味着允许运行该包代码，应先核实来源。也可在已发布仓库中使用**自己的实际仓库地址和已审阅的 commit**作为 pnpm 的 Git 安装目标；无需 npm 发布。
 
-## 从 v0.1.0 / v0.2.0 / v0.3.0 升级（请先备份）
+## 从离线 v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 升级（请先备份）
 
 1. 暂停/退出所有使用该数据目录的 DSH 进程，保留原始 DSH 会话数据与插件 `state.sqlite` 所在的**整个私有目录**的备份（包括 SQLite 辅助文件），不要放进公共 Git 仓。
-2. 在原 profile 安装新版 tarball（`dsh plugin --profile web add ./dsh-ctx-mod-0.4.0.tgz`，Headless 相应替换 profile）。如宿主提示旧版本已安装，先在关闭旧会话后用其原生升级/移除再安装流程，不手动改 profile 数据。
-3. v4 发行版仍使用数据库 schema v3，按需回填派生索引与修复旧版可核实的原始工具参数投影。schema v3 以事务追加结构，保留旧账本和历史；按宿主已持久记录校验，v1 归档按需恢复 PTC 内层原文，v2 归档按需补建检索索引。首次打开极长旧会话可能耗时。冲突时停止压缩并报告，不用索引替代宿主真相。
+2. 在原 profile 安装新版 tarball（`dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz`，Headless 相应替换 profile）。如宿主提示旧版本已安装，先在关闭旧会话后用其原生升级/移除再安装流程，不手动改 profile 数据。
+3. GitHub 0.0.1 与离线 v0.4 共用同一实现，仍使用数据库 schema v3，按需回填派生索引与修复旧版可核实的原始工具参数投影。schema v3 以事务追加结构，保留旧账本和历史；按宿主已持久记录校验，v1 归档按需恢复 PTC 内层原文，v2 归档按需补建检索索引。首次打开极长旧会话可能耗时。冲突时停止压缩并报告，不用索引替代宿主真相。
 4. 旧全局回退授权不会自动转成新会话的付费摘要授权；新版默认关闭、按会话显式开启。阈值设置仍共享。
 5. 若要退回任一旧发行版，停掉新版，先保留新数据，再恢复相应升级前的备份与旧插件包；**不要让 v0.1/v0.2 直接打开已迁移的 v3 数据库**；v0.3 虽同 schema，也应使用升级前备份还原以避免混用不同版本派生视图。新版产生的账本变更不会凭空合并到旧备份；宿主原文仍由 DSH 保管。
 

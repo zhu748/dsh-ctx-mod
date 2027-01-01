@@ -19,7 +19,7 @@
 
 ```sh
 export DSH_CLI_BIN=/path/to/@deepseek-ai/dsh/lib/bin.js
-export DSH_TEST_TARBALL=/path/to/dsh-ctx-mod-0.4.0.tgz
+export DSH_TEST_TARBALL=/path/to/dsh-ctx-mod-0.0.1.tgz
 export DSH_TEST_SHA256="替换为冻结包的已知SHA256"
 export DSH_TEST_OLD_TARBALL=/path/to/dsh-ctx-mod-0.1.0.tgz
 export DSH_TEST_V02_TARBALL=/path/to/dsh-ctx-mod-0.2.0.tgz
