@@ -653,29 +653,37 @@ test('clipped assistant previews keep both ends, mark omissions, and a short res
  const no=q.user('yes');assert.doesNotMatch(await r.ledgerRead(q,{view:'decisions'}),new RegExp('D'+no+'-'))
 })
 test('a second active runtime cannot close another runtime’s audit or claim an unrelated same-boundary compaction',async t=>{
- const {r,dir}=setup(t),s=Session(),observer=createRuntime(dir);t.after(()=>observer.close())
- s.user('original');r.audit(s,{attempt:'a',phase:'start',trigger:'manual'})
- assert.deepEqual((await observer.logs(s)).map(e=>e.phase),['start'])
- s.add('compaction/start',{compactionId:'unrelated'});s.add('compaction/summary',{compactionId:'unrelated'})
- s.add('user/message',{source:{kind:'compact-checkpoint',compactionId:'unrelated'},content:[{type:'text',text:'other policy'}]})
- s.add('compaction/end',{compactionId:'unrelated'});r.close()
- const rows=await observer.logs(s)
- assert.equal(rows[0].phase,'interrupted');assert.equal(rows[0].hostCompactionId,undefined)
+ const {r,dir}=setup(t),s=Session(),observer=createRuntime(dir)
+ try{
+  s.user('original');r.audit(s,{attempt:'a',phase:'start',trigger:'manual'})
+  assert.deepEqual((await observer.logs(s)).map(e=>e.phase),['start'])
+  s.add('compaction/start',{compactionId:'unrelated'});s.add('compaction/summary',{compactionId:'unrelated'})
+  s.add('user/message',{source:{kind:'compact-checkpoint',compactionId:'unrelated'},content:[{type:'text',text:'other policy'}]})
+  s.add('compaction/end',{compactionId:'unrelated'});r.close()
+  const rows=await observer.logs(s)
+  assert.equal(rows[0].phase,'interrupted');assert.equal(rows[0].hostCompactionId,undefined)
+ }finally{
+  // setup()'s earlier after hook removes the directory. Windows cannot
+  // unlink an open SQLite connection, so release this observer first.
+  observer.close()
+ }
 })
 test('task status counts only the latest status per task, scoped through verified host and archive identity',async t=>{
- const {r,dir}=setup(t),writer=createRuntime(dir),s=Session(),other=Session('other');t.after(()=>writer.close())
- s.user('do the work')
- const get=()=>r.taskCounts(s,{maxSeq:s.seq})
- assert.deepEqual(await get(),{window:1,activeTasks:0})
- await writer.ledgerAppend(s,entry)
- await writer.ledgerAppend(s,{...entry,task_id:'second',status:'blocked'})
- assert.deepEqual(await get(),{window:1,activeTasks:2})
- const evidence=s.tool('bash',{command:'unit-test'},'all pass');s.e[evidence].time=Date.now()+10
- await writer.ledgerAppend(s,{...entry,status:'done',evidence:[evidence]})
- assert.equal((await get()).activeTasks,1)
- assert.equal((await r.taskCounts(other)).activeTasks,0)
- await assert.rejects(r.taskCounts(Session(s.id,s.header.createdAt+1)),{code:'CTX_SESSION_IDENTITY_CHANGED'})
- await writer.deleteSession(s.id);await assert.rejects(get(),{code:'CTX_SESSION_DELETED'})
+ const {r,dir}=setup(t),writer=createRuntime(dir),s=Session(),other=Session('other')
+ try{
+  s.user('do the work')
+  const get=()=>r.taskCounts(s,{maxSeq:s.seq})
+  assert.deepEqual(await get(),{window:1,activeTasks:0})
+  await writer.ledgerAppend(s,entry)
+  await writer.ledgerAppend(s,{...entry,task_id:'second',status:'blocked'})
+  assert.deepEqual(await get(),{window:1,activeTasks:2})
+  const evidence=s.tool('bash',{command:'unit-test'},'all pass');s.e[evidence].time=Date.now()+10
+  await writer.ledgerAppend(s,{...entry,status:'done',evidence:[evidence]})
+  assert.equal((await get()).activeTasks,1)
+  assert.equal((await r.taskCounts(other)).activeTasks,0)
+  await assert.rejects(r.taskCounts(Session(s.id,s.header.createdAt+1)),{code:'CTX_SESSION_IDENTITY_CHANGED'})
+  await writer.deleteSession(s.id);await assert.rejects(get(),{code:'CTX_SESSION_DELETED'})
+ }finally{writer.close()}
 })
 test('optimized append still resolves all official relay origins and explicit older human refs without reading every human body',async t=>{
  const {r}=setup(t),s=Session(),first=s.user('original')
