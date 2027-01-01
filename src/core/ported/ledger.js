@@ -486,6 +486,11 @@ export const renderHome = (input, config)=>{
         head.push('', '## 派发来的任务（协调者等转交的，不是用户亲口说的）');
         head.push(`- [#${relay.seq}] ${new Date(relay.ts).toISOString()} ${clipRequest(relay.text, relay.seq)}`);
     }
+    if(input.activeRelay){
+        const relay=input.activeRelay;
+        head.push('', '## 未完任务引用的派发（非用户亲口）');
+        head.push(`- [#${relay.seq}] ${new Date(relay.ts).toISOString()} ${clipRequest(relay.text, relay.seq)}`);
+    }
     head.push('', '## 进行中 / 受阻的任务');
     if (active.length === 0) {
         head.push('无');

@@ -9,7 +9,7 @@ const ANSWERED_TAIL_CHARS = 100;
 const CONSTRAINT_MARKERS = [
   /撤回|撤销|收回|废止|作废|不再(?:要求|坚持|限制|适用)|改用|改为|换成|\b(?:revoke|withdraw|retract|rescind)\b/i,
   /\b(?:must|shall|cannot|may not|(?:is|are) (?:required|mandatory|forbidden)|a hard requirement)\b/i,
-  /^(?:we (?:must|will|shall|decided)|I (?:require|confirm|want|choose|chose)|(?:please )?(?:always|never|must|do not|don't|keep|only use|use only|use|avoid|preserve|prefer|require))\b/i,
+  /^(?:we (?:must|will|shall|decided)|I (?:require|confirm|want|choose|chose)|(?:please )?(?:always|never|must|do not|don['’]t|keep|only use|use only|use|avoid|preserve|prefer|require))\b/i,
     /不要/,
     /不用/,
     /别再?[用把在给写改动碰删加调弄]/,
@@ -173,7 +173,13 @@ const clipAnswered = (text)=>{
     const flat = text.replace(/\s+/g, ' ').trim();
     return flat.length <= ANSWERED_HEAD_CHARS + ANSWERED_TAIL_CHARS ? flat : `${flat.slice(0, ANSWERED_HEAD_CHARS)} …… ${flat.slice(flat.length - ANSWERED_TAIL_CHARS)}`;
 };
-const isQuestion = (sentence)=>/^(?:should|would|can|could|may|do|does|did|is|are|was|were|will|how|why|what|which)\b/i.test(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
+// 'Do not change it' is an imperative, not auxiliary inversion. English
+// tag questions and tentative proposals remain questions even if they use a
+// constraint marker. Preserve upstream's separate Chinese rhetorical rule.
+const englishQuestion = sentence=>/^(?:should|would|can|could|may|do(?!\s+not\b)|does|did|is|are|was|were|will|how|why|what|which)\b/i.test(sentence)||
+    /^(?:must|shall)\s+(?:i|we|you|they|he|she|it|the|this|that|these|those)\b/i.test(sentence)||
+    /^[a-z]/i.test(sentence)&&/[？?]\s*$/.test(sentence);
+const isQuestion = (sentence)=>englishQuestion(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
 export const ownProse=proseOf;
 export const userSentences=sentencesOf;
 // Only a current, genuine question or request for input can give a short

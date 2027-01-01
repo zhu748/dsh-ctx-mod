@@ -135,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,replyTailRecovery,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -256,6 +256,20 @@ await test('coreParity',()=>{
     olderProofRejected:/早于/.test(sample(response,'parity-premature-done')),
     auxiliaryCalls:[...seed.rows,...response.rows].filter(x=>x.kind==='request'&&x.purpose!=='conversation').length};
   assert.ok(detail.staleAnchorRejected&&detail.withdrawnQuestionNotPromoted&&detail.olderProofRejected&&detail.auxiliaryCalls===0,JSON.stringify(detail));return detail;
+})
+
+// Real native ledger, persisted assistant reply and a separate CLI process
+// asking for deterministic compaction; check what actually reached the model.
+await test('replyTailRecovery',()=>{
+  const seed=run('replyTailSeed','Read the fixture and record the blocker.',{commands:['/ctx-mod threshold 95%']});
+  assert.match(sample(seed,'tail-book'),/已记账 #L1/);
+  assert.ok(final(seed).endsWith('ASSISTANT_FINAL_DISPOSITION'));
+  const probe=run('replyTailProbe','Resume work.',{commands:['/ctx-mod switch']});
+  assert.equal(command(probe,'/ctx-mod switch')?.kind,'success');
+  const request=traceKind(probe,'request').find(r=>r.purpose==='conversation');
+  assert.ok(request.checkpoint.includes('ASSISTANT_FINAL_DISPOSITION'),'long prior assistant conclusion must survive the checkpoint');
+  assert.ok(durable().some(successful));assert.equal(traceKind(probe,'request').filter(r=>r.purpose!=='conversation').length,0);
+  return {persistedTailInCheckpoint:true,auxiliaryCalls:0};
 })
 
 await test('sourceObservations',()=>{

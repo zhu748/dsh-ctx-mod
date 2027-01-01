@@ -627,10 +627,16 @@ export function createRuntime(root) {
     })},
     ledgerRead(session,input={},opts={}) {return serial(session,async(db,sid)=>{
       const verified=await durableProject(db,session,opts);assertVerifiedView(db,sid,verified)
-      const seq=typeof input.query==='string'?/^#?l(\d+)$/i.exec(input.query.trim()):null
+      const decisionView=input.view==='decisions'
+      const seq=!decisionView&&typeof input.query==='string'?/^#?l(\d+)$/i.exec(input.query.trim()):null
       let result
       if(seq){const r=sql(db,'SELECT entry FROM ledger WHERE sid=? AND num=?').get(sid,Number(seq[1]));result=readLedger({ledger:r?[JSON.parse(r.entry)]:[],history:[],window:verified.win},input)}
-      else result=readLedger(snapshot(db,sid,{},input.query||input.view&&!['home','decisions'].includes(input.view)?'ledger':'home'),input)
+      else {
+        // Decision filtering (even by ID) needs the same verified human and
+        // assistant sources as the unfiltered page, not just ledger records.
+        const mode=decisionView||(!input.query&&(!input.view||input.view==='home'))?'home':'ledger'
+        result=readLedger(snapshot(db,sid,{},mode),input)
+      }
       assertVerifiedView(db,sid,verified);opts.signal?.throwIfAborted();return result
     })},
     history(session,input={},opts={}) {return serial(session,async(db,sid)=>{

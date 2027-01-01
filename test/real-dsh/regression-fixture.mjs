@@ -147,6 +147,12 @@ class Adapter extends LlmAdapter{
       if(normal===2){result('parity-decisions',last);yield* tool('ctx_ledger_append',book({status:'done',evidence:[plan.proof]}));return}
       result('parity-premature-done',last);yield* out('CORE_PARITY_DONE');return
     }
+    if(plan.phase==='replyTailSeed'){
+      if(normal===1){yield* tool('read',{file_path:'original.log',limit:650});return}
+      if(normal===2){yield* tool('ctx_ledger_append',book({status:'blocked',text:'Waiting for the report review.'}));return}
+      result('tail-book',last);yield* out('Initial findings: '+('item inspected. '.repeat(650))+'ASSISTANT_FINAL_DISPOSITION');return
+    }
+    if(plan.phase==='replyTailProbe'){yield* out('TAIL_RECOVERY_CHECKED');return}
     if(plan.phase==='sourceSeed'){
       if(normal===1){yield* ptc('for(const file_path of ["empty-source.js","missing-source.js","long-source.js"]) await tools.read({file_path});');return}
       if(normal===2){yield* ptc(probe('ctx_ledger_append',book({anchors:[{path:'empty-source.js',match:'EMPTY_OLD_MARKER'},{path:'missing-source.js',match:'MISSING_OLD_MARKER'},{path:'long-source.js',match:'LONG_OLD_MARKER'}]})));return}
