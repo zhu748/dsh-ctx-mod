@@ -163,6 +163,13 @@ await test('fixedEnvelopeRepeat',()=>{
     const starts=seed.rows.filter(r=>r.type==='compaction/start'), ends=seed.rows.filter(r=>r.type==='compaction/end');
     assert.equal(starts.length,ends.length);
     assert.ok(starts.length<=4,'a 4,800-token soft trigger below the fixed system cost must not open a new native window for every tiny ledger write');
+    let requests=0,lastStart=-Infinity;
+    for(const r of seed.rows){
+      if(r.kind==='request')requests++;
+      if(r.type==='compaction/start'){
+        assert.ok(requests-lastStart>=2,'no back-to-back pressure windows on tiny book-only steps');lastStart=requests;
+      }
+    }
     // Durable plugin audit, not the last-20 panel slice, checks every native window.
     // An automatic transaction which commits must have an actual benefit.
     const db=new DatabaseSync(join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true});
