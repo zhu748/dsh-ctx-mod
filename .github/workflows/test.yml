@@ -142,7 +142,10 @@ jobs:
         run: node test/real-dsh/image-recall.mjs
       - name: Historical media recovery after earlier 0.0.2 same-version upgrade
         shell: bash
-        run: DSH_TEST_IMAGE_OLD_TARBALL="$DSH_TEST_REVIEW_OLD_TARBALL" node test/real-dsh/image-recall.mjs
+        run: DSH_TEST_IMAGE_OLD_V4_EXPECTATION=legacy DSH_TEST_IMAGE_OLD_TARBALL="$DSH_TEST_REVIEW_OLD_TARBALL" node test/real-dsh/image-recall.mjs
+      - name: Historical media recovery from the already-fixed published predecessor
+        shell: bash
+        run: DSH_TEST_IMAGE_OLD_V4_EXPECTATION=fixed DSH_TEST_IMAGE_OLD_TARBALL="$DSH_TEST_DEFAULTS_OLD_TARBALL" node test/real-dsh/image-recall.mjs
       - run: node test/panel/profile-e2e.cjs
       - name: Native Typert owner-only and archive identity boundaries
         run: node test/panel/remote-host.cjs

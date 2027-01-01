@@ -143,6 +143,24 @@ class Adapter extends LlmAdapter{
       yield*output('IMAGE_SEED_DONE '+phase);return
     }
     const originals=plan.originals??[],source=plan.control
+    if(phase==='oldV4Correct'){
+      if(step===1){yield*call('ctx_image',{action:'list',role:'tool'},'json');return}
+      if(step===2){
+        const v=jsonResult(last)
+        assert.deepEqual(sourceKeys(v.items).sort(),plan.canonicalControlEvents.map(e=>e.id+':1').sort())
+        assert.equal(v.total,plan.canonicalControlEvents.length,'fixed predecessor deduplicates PTC forwarding')
+        trace({kind:'old-v4-canonical-tool-images',total:v.total})
+        yield*call('ctx_image',{action:'list',role:'user'},'json');return
+      }
+      const v=jsonResult(last)
+      assert.deepEqual(sourceKeys(v.items).sort(),sourceKeys(originals).sort())
+      assert.equal(v.total,originals.length,'fixed predecessor retains the host-admitted third upload')
+      const truncated=originals.at(-1),restored=v.items.find(x=>x.id===truncated.id&&x.index===truncated.index)
+      assert.ok(!truncated.ref.name.isWellFormed())
+      assert.equal(restored.name,truncated.ref.name,'fixed predecessor preserves exact truncated display name')
+      trace({kind:'old-v4-complete-uploads',total:v.total,exactDisplayName:true})
+      yield*output('OLD_V4_CORRECT');return
+    }
     if(phase==='oldV4Mismatch'){
       if(step===1){yield*call('ctx_image',{action:'list',role:'tool'},'json');return}
       if(step===2){

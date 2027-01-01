@@ -180,6 +180,20 @@ function assertShadowed(sessionId,sourceIds){
 }
 const installed=old?install(old,'sdk-preset','old'):install(target,'sdk-preset','target-seed')
 if(old)assert.ok(['0.0.1','0.0.2'].includes(installed.version))
+const knownV4={
+  'e7ed8afdecf2c06dac69c9dfa89d7b20fb44e85af8a86a8fd46d8e82cea57e9d':'legacy',
+  '4f1f8370e6270f1b4e279a44b51e0afe68b5d05a57ca676b4d4bfc5cdf94e4d3':'fixed'
+}
+// v0.0.2 is reused for two genuinely different prior packages. Exercise
+// a positive baseline on the already-fixed release, not an expected failure
+// borrowed from the earlier name-truncation/forwarding bug. For a locally
+// rebuilt v4 artifact callers must choose its expectation explicitly.
+const v4Override=process.env.DSH_TEST_IMAGE_OLD_V4_EXPECTATION
+const v4Expectation=knownV4[oldSha]??v4Override
+if(old&&installed.version==='0.0.2'){
+  assert.ok(['legacy','fixed'].includes(v4Expectation),'Unknown v4 predecessor SHA; set DSH_TEST_IMAGE_OLD_V4_EXPECTATION=legacy or fixed for this exact input.')
+  if(v4Override!==undefined)assert.equal(v4Override,v4Expectation,'Explicit expectation conflicts with frozen predecessor SHA')
+}
 await withSdk('seed',{},async({turn,command})=>{
   await turn(sid,'seedA','IMAGE_SEED_DONE seedA',[img('first-screenshot.png',A),{type:'file',attachment:rows().find(r=>r.host==='seed'&&r.kind==='saved-file').ref},img('second-screenshot.png',B)])
   await command(sid,'/compact')
@@ -202,9 +216,11 @@ assert.equal(plan.canonicalControlEvents.length,1);plan.forwarded={...control,id
 if(old){
   await withSdk('legacy',{plan},async({rpc,turn})=>{
     await rpc('session/resume',{sessionId:sid})
-    if(installed.version==='0.0.1')await turn(sid,'legacyProbe','OLD_REFERENCE_ONLY');else await turn(sid,'oldV4Mismatch','OLD_V4_MISMATCH')
+    if(installed.version==='0.0.1')await turn(sid,'legacyProbe','OLD_REFERENCE_ONLY')
+    else if(v4Expectation==='fixed')await turn(sid,'oldV4Correct','OLD_V4_CORRECT')
+    else await turn(sid,'oldV4Mismatch','OLD_V4_MISMATCH')
   })
-  console.log('PASS frozen baseline image limitations: '+installed.version)
+  console.log('PASS frozen baseline image expectation:',installed.version,v4Expectation??'legacy-v0.0.1')
 }
 const finalInstalled=old?install(target,'sdk-preset','upgraded'):installed
 await withSdk('recall',{plan},async({rpc,turn,command})=>{
@@ -259,7 +275,7 @@ assert.equal(verified.length,8);assert.equal(traceRows.filter(r=>r.kind==='resto
 assert.equal(traceRows.filter(r=>r.kind==='verified-denial').length,4)
 assert.equal(shaFile(target),targetSha)
 const evidence={kind:'Actual official DSH SDK + native/PTC tools and scripted local image-capable adapter',host:version,node:process.version,platform:process.platform,arch:process.arch,
-  installed:finalInstalled,old:old?installed:null,nativeInstalled,uninstalled:true,sourceImages:originalUploads,control,
+  installed:finalInstalled,old:old?installed:null,oldExpectation:v4Expectation??(old?'legacy-v0.0.1':null),nativeInstalled,uninstalled:true,sourceImages:originalUploads,control,
   originalEventsUnchanged:previousWitnesses.length,compactions:after.filter(e=>e.type==='compaction/end'&&!e.data.error).length,
   offload:{seq:offload.seq,targets:offload.data.targets},fileHandles:traceRows.filter(r=>r.kind==='restored-file-handle'),frozenFindings:traceRows.filter(r=>r.kind.startsWith('old-v4-')),canonicalPTCSourceCount:plan.canonicalControlEvents.length,recovered:verified,refusals:traceRows.filter(r=>r.kind==='verified-denial'),ordinaryModelCalls:modelCalls.length,auxiliaryCalls:0}
 writeFileSync(join(lab,'image-recall-evidence.json'),JSON.stringify(evidence,null,2)+'\n')
