@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
       current: 'Applied ratio', model: 'Model', capacity: 'Context window', effective: 'Effective trigger',
       projected:'Comparison estimate', admitted:'Admitted input estimate', reserve: 'Reserved output', fallback: 'Model-summary fallback', fallbackOn: 'On for this Session only (may use model quota if the ledger is incomplete)', fallbackOff: 'Off for this Session (retain context on failure)', usage: 'Estimated context', unknown: 'Not reported', tokens: 'tokens', sample: 'Read at',
       compact: 'Compact now', confirm: 'Compact this Session now?', yes: 'Confirm', cancel: 'Cancel',
-      log: 'Recent compactions', none: 'No compaction recorded for this Session.',
+      log: 'Recent compactions', handoffGuide: 'To read a checkpoint, open this Session’s chat. Expand the completed turn and its activity if needed, then select the compaction row to read the handoff in the right sidebar. Tool-output pruning and unsuccessful attempts do not create a handoff.', comparisonAtExecution:'Projected request, before → after', none: 'No compaction recorded for this Session.',
       time: 'Time', trigger: 'Trigger', phase: 'Result', before: 'Before (est.)', after: 'After (est.)', detail: 'Details',
       forbidden: 'You do not have permission to view compaction data for this Session.',
       updated: 'Settings saved.', submitted: 'Command completed. See the latest host log below.',
@@ -48,8 +48,8 @@ window.__ModuleLoader__.load({
       window:'Current window',settledRequestsSinceSwitch:'Settled model requests since last switch',switchesLastHour:'Window switches in the last hour',hourlySwitchLimit:'Hourly model-requested switch limit',requestCooldown:'Normal model-request cooldown (requests)',activeTasks:'Active tasks',atLeast:'At least',
       measurement:'Host measurement', source:'Projection basis', systemDelta:'System prompt delta', hostEstimate:'Host estimate, not provider billing',
       'projection.current-surface':'Current retained context only (not future queued input)', 'projection.idle-surface':'Idle retained context', 'projection.next-step-captured':'Captured upcoming request', 'projection.last-envelope-plus-admission':'Last known request envelope plus admitted input',
-      'phase.host-start':'Host transaction started','phase.skipped':'Skipped','phase.archive-conflict':'Archive conflict','phase.archive-unavailable':'Archive unavailable','phase.unverified-success':'Unverified success',
-      'trigger.clipped-output':'Clipped model output','trigger.integrity':'Archive integrity','trigger.explicit-region':'Host manual region','trigger.model':'Model request','trigger.user':'User request',
+      'phase.host-start':'Host transaction started','phase.skipped':'Skipped','phase.archive-conflict':'Archive conflict','phase.archive-unavailable':'Archive unavailable','phase.unverified-success':'Unverified success','phase.unverified-recovery':'Unverified recovery',
+      'trigger.manual-switch':'Manual template switch','trigger.emergency':'User-confirmed emergency','trigger.request-controls':'Changed request limits','trigger.clipped-output':'Clipped model output','trigger.integrity':'Archive integrity','trigger.explicit-region':'Host manual region','trigger.model':'Model request','trigger.user':'User request',
       'strategy.template':'Deterministic checkpoint','strategy.tool-result-prune':'Tool output pruning','strategy.host-llm-plus-index':'Opt-in model fallback plus index','strategy.emergency-index':'User-confirmed emergency index','strategy.policy':'Pressure policy','strategy.backoff':'Retry backoff',
 
     }
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
       current: '已生效比例', model: '模型', capacity: '上下文容量', effective: '实际触发阈值',
       projected:'压力比较估算', admitted:'新输入估算', reserve: '输出预留', fallback: '宿主模型摘要回退', fallbackOn: '本会话开启（记录不全时可能产生模型调用和费用）', fallbackOff: '本会话关闭（失败时保留原上下文）', usage: '上下文估算', unknown: '宿主未报告', tokens: 'token', sample: '读取时间',
       compact: '立即压缩', confirm: '确认立即压缩此会话？', yes: '确认压缩', cancel: '取消',
-      log: '最近的压缩记录', none: '此会话尚无压缩记录。',
+      log: '最近的压缩记录', handoffGuide:'要看交接正文，请回到这个会话的聊天。如果该轮已折叠，先展开已完成的轮次和其中的活动，再点压缩记录，在右侧栏阅读。只裁剪工具输出、跳过或失败都不会生成交接。', comparisonAtExecution:'预计请求占用（前 → 后）', none: '此会话尚无压缩记录。',
       time: '时间', trigger: '触发原因', phase: '执行状态', before: '压缩前（估算）', after: '压缩后（估算）', detail: '说明',
       forbidden: '当前账户没有查看此会话压缩数据的权限。',
       updated: '设置已保存。', submitted: '命令已完成，请查看下方最新宿主记录。',
@@ -78,7 +78,7 @@ window.__ModuleLoader__.load({
       readOnly:'可查看状态，但不能调整设置或压缩。',
       sessionDeleted:'此会话已删除或待删除；已清除缓存的设置和日志。',
       sessionReplaced:'此会话与归档会话的身份不符；已清除缓存的设置和日志。',
-      oldSuccess:'此条旧成功记录无法由当前档案核实。',
+      oldSuccess:'此条历史结果无法由当前档案核实。',
       archiveChanged:'档案文件身份发生变化，已清除缓存。请停止 DSH，确认应使用的档案，再重启宿主。',
       draftConflict:'编辑期间，另一客户端改过比例。请刷新宿主数据，放弃草稿并以当前生效值重新设置。',
       lostSelection:'所选会话已不可用；请选择其他会话后再操作。',
@@ -89,8 +89,8 @@ window.__ModuleLoader__.load({
       window:'当前窗口',settledRequestsSinceSwitch:'上次换窗后已结算的模型请求',switchesLastHour:'近一小时换窗次数',hourlySwitchLimit:'模型申请换窗的每小时上限',requestCooldown:'模型主动换窗的通常请求间隔',activeTasks:'活跃任务',atLeast:'至少',
       measurement:'测量方式', source:'预计依据', systemDelta:'系统提示增量', hostEstimate:'宿主估算，不是供应商账单',
       'projection.current-surface':'当前保留上下文（不含未来排队输入）', 'projection.idle-surface':'空闲时保留上下文', 'projection.next-step-captured':'已捕获的下一次请求', 'projection.last-envelope-plus-admission':'上次已知请求结构加本次接纳输入',
-      'phase.host-start':'宿主事务开始','phase.skipped':'跳过','phase.archive-conflict':'档案冲突','phase.archive-unavailable':'档案不可用','phase.unverified-success':'成功记录未获核实',
-      'trigger.clipped-output':'模型输出截断','trigger.integrity':'档案完整性','trigger.explicit-region':'宿主手动范围','trigger.model':'模型申请','trigger.user':'用户请求',
+      'phase.host-start':'宿主事务开始','phase.skipped':'跳过','phase.archive-conflict':'档案冲突','phase.archive-unavailable':'档案不可用','phase.unverified-success':'成功记录未获核实','phase.unverified-recovery':'恢复记录未获核实',
+      'trigger.manual-switch':'手动模板换窗','trigger.emergency':'用户确认保底','trigger.request-controls':'实际请求预留改变','trigger.clipped-output':'模型输出截断','trigger.integrity':'档案完整性','trigger.explicit-region':'宿主手动范围','trigger.model':'模型申请','trigger.user':'用户请求',
       'strategy.template':'确定性交接','strategy.tool-result-prune':'工具输出裁剪','strategy.host-llm-plus-index':'已授权模型摘要及检索索引','strategy.emergency-index':'用户确认的保底索引','strategy.policy':'压力策略','strategy.backoff':'重试退避',
 
     }
@@ -322,9 +322,10 @@ window.__ModuleLoader__.load({
       const integrityNotice=data?.auditPage?.integrityNotice||auditPage?.integrityNotice
       // Derive the event once for the visible row, expanded JSON and download.
       // Preserve the historical estimates explicitly as unverified evidence.
-      const logs=(auditPage?.rows||[]).map(e=>!integrityNotice||e.phase!=='success'?e:{
-        ...e,phase:'unverified-success',previousAfter:e.after,after:null,
+      const logs=(auditPage?.rows||[]).map(e=>!integrityNotice||!['success','recovered'].includes(e.phase)?e:{
+        ...e,previousPhase:e.phase,phase:e.phase==='success'?'unverified-success':'unverified-recovery',previousAfter:e.after,after:null,
         ...(e.projectedAfter!=null?{previousProjectedAfter:e.projectedAfter,projectedAfter:null}:{}),
+        ...(e.durability!=null?{previousDurability:e.durability,durability:'unverified'}:{}),
         ...(e.reason?{previousReason:e.reason}:{}),reason:t('oldSuccess')})
       const logLabel = (type, value) => {
         const key = type+'.'+value
@@ -339,11 +340,13 @@ window.__ModuleLoader__.load({
           h('strong',null,logLabel('trigger',e.trigger)),h('strong',null,logLabel('phase',e.phase))),
         h('div',{style:row},item('before',num(e.before)),item('after',num(e.after)),
           count(e.before)&&count(e.after)&&e.before>e.after&&item('auditReduction',num(e.before-e.after)+' '+t('tokens'))),
+        e.strategy&&h('div',null,t('auditStrategy')+': '+logLabel('strategy',e.strategy)),
+        ((count(e.projectedBefore)&&e.projectedBefore!==e.before)||(count(e.projectedAfter)&&e.projectedAfter!==e.after))&&h('div',null,
+          t('comparisonAtExecution')+': '+num(e.projectedBefore)+' → '+num(e.projectedAfter)+' '+t('tokens')),
         (e.provider||e.model||e.thresholdTokens!=null||e.windowTokens!=null)&&h('small',null,
           t('auditModel')+': '+[e.provider,e.model].filter(Boolean).join(' / ')+' · '+t('effective')+' '+num(e.thresholdTokens)+' / '+num(e.windowTokens)+' '+t('tokens')),
         e.reason&&h('p',{style:{marginBlock:'6px',overflowWrap:'anywhere'}},e.reason),
         h('details',null,h('summary',null,t('more')+(e.attempt?' · '+t('auditAttempt')+' '+e.attempt.slice(0,8):'')),
-          e.strategy&&h('p',null,t('auditStrategy')+': '+logLabel('strategy',e.strategy)),
           h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:'18rem',overflow:'auto'}},JSON.stringify(e,null,2)))))
       })
       function requestDownload() {
@@ -393,7 +396,7 @@ window.__ModuleLoader__.load({
             h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod compact if fallback '+(data.summaryFallback?'on':'off'),t('submitted'))},t('yes')),
             h(Button,{type:'button',onClick:()=>setConfirm(null)},t('cancel')))
             : h(Button,{type:'button',disabled:!controls,onClick:()=>setConfirm('compact')},t('compact'))),
-          h('h3',null,t('log')),
+          h('h3',null,t('log')),h('small',null,t('handoffGuide')),
           integrityNotice&&h('p',{role:'alert'},logLabel('phase',integrityNotice.phase)+' · '+integrityNotice.reason),
           pageError&&h('p',{role:'alert'},t('auditReadFailed')+' '+pageError),
           h('div',{style:row},h('small',null,paging?t('auditLoading'):(older?t('auditPage')+' '+(older.cursors.length+1):t('auditLatest'))),

@@ -118,17 +118,20 @@ async function main(){
  assert.match(JSON.stringify(r.toJSON()),/archive file identity changed/)
  // A cached older page, raw event details and its download must all use
  // the verification status from the latest authorized host read.
- olderFault=false;oldRows=[{auditId:2,phase:'success',trigger:'manual',timestamp:1,before:100,after:31,projectedAfter:35}]
+ olderFault=false;oldRows=[{auditId:2,phase:'success',trigger:'manual',timestamp:1,before:100,after:31,projectedAfter:35,durability:'confirmed'},
+   {auditId:1,phase:'recovered',trigger:'manual',timestamp:1,before:100,after:null,reason:'reconciled with checkpoint'}]
  await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
  await act(async()=>{button('Older events').props.onClick();await tick();await tick()})
- assert.equal(JSON.parse(r.root.findByType('pre').props.children).phase,'success')
+ assert.equal(JSON.parse(r.root.findAllByType('pre')[0].props.children).phase,'success')
  integrity={phase:'archive-conflict',trigger:'integrity',timestamp:2,before:null,after:null,reason:'Archive diverged'}
  await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
- const details=JSON.parse(r.root.findByType('pre').props.children)
+ const [details,pastRecovery]=r.root.findAllByType('pre').map(p=>JSON.parse(p.props.children))
+ assert.equal(details.durability,'unverified');assert.equal(details.previousDurability,'confirmed')
+ assert.equal(pastRecovery.phase,'unverified-recovery');assert.equal(pastRecovery.previousReason,'reconciled with checkpoint')
  await act(async()=>{button('Download displayed audit events').props.onClick();await tick()})
  await act(async()=>{button('Download').props.onClick();await tick()})
  const downloaded=JSON.parse(await exportedBlob.text())
- assert.equal(downloaded.integrityNotice.phase,'archive-conflict');assert.deepEqual(downloaded.rows,[details])
+ assert.equal(downloaded.integrityNotice.phase,'archive-conflict');assert.deepEqual(downloaded.rows,[details,pastRecovery])
  // Two independent reads can overlap. A delayed *older* snapshot cannot
  // resurrect state after the newer page request reports a replaced archive.
  integrity=null;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})

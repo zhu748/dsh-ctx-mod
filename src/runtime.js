@@ -806,8 +806,16 @@ export function createRuntime(root) {
         ?sql(db,'SELECT id,event FROM audit WHERE sid=? AND id<? ORDER BY id DESC LIMIT ?').all(sid,opts.beforeId,limit+1)
         :sql(db,'SELECT id,event FROM audit WHERE sid=? ORDER BY id DESC LIMIT ?').all(sid,limit+1)
       const hasMore=records.length>limit,rows=records.slice(0,limit).map(r=>({...JSON.parse(r.event),auditId:r.id}))
-      for(const row of rows)if(row.phase==='success'&&(failure||row.hostCompactionId&&!committed(db,sid,row.hostCompactionId))){
-        row.phase='unverified-success';row.reason='历史成功缺少当前已校验的宿主提交证据；原记录保留以供诊断';row.previousAfter=row.after;row.after=null
+      for(const row of rows)if((row.phase==='success'||row.phase==='recovered')&&
+        (failure||row.hostCompactionId&&!committed(db,sid,row.hostCompactionId)||row.phase==='recovered'&&!row.hostCompactionId)){
+        // Only the returned view changes. Keep the original estimates, reason
+        // and durability attribution explicitly historical, never authoritative.
+        row.previousPhase=row.phase;row.phase=row.phase==='success'?'unverified-success':'unverified-recovery'
+        if(row.reason)row.previousReason=row.reason
+        row.reason='历史结果缺少当前已校验的宿主提交证据；原记录保留以供诊断'
+        row.previousAfter=row.after;row.after=null
+        if(row.projectedAfter!=null){row.previousProjectedAfter=row.projectedAfter;row.projectedAfter=null}
+        if(row.durability!=null){row.previousDurability=row.durability;row.durability='unverified'}
       }
       const integrityNotice=failure?{phase:/分叉|日志短|冲突|替代|会话头/.test(failure)?'archive-conflict':'archive-unavailable',trigger:'integrity',timestamp:Date.now(),reason:failure,before:null,after:null}:null
       assertActive(db,sid);opts.signal?.throwIfAborted()

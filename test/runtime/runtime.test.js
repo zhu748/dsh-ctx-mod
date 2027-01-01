@@ -107,6 +107,14 @@ test('restart reconciles audit with actual host checkpoint or labels unresolved 
  let logs=await r2.logs(s);assert.equal(logs[0].phase,'recovered');assert.equal(logs[0].after,null);assert.equal(logs[0].hostCompactionId,'abc')
  r.audit(s,{attempt:'b',phase:'start',trigger:'manual'});r.close();logs=await r2.logs(s);assert.equal(logs[0].phase,'interrupted')
  assert.equal((await r2.logs(s)).length,5)
+ // Reopening a same-birth, diverged Session invalidates a recovery assertion
+ // too; the raw recovery evidence remains untouched in the audit journal.
+ const diverged=Session();diverged.e.push(...structuredClone(s.e));diverged.e[0].data.content[0].text='not the same source'
+ const stale=(await r2.logs(diverged)).find(row=>row.attempt==='a'&&row.previousPhase==='recovered')
+ assert.ok(stale);assert.equal(stale.phase,'unverified-recovery');assert.equal(stale.after,null)
+ assert.match(stale.previousReason,/宿主日志证实/)
+ assert.ok((await r2.logs(s)).some(row=>row.phase==='recovered'&&row.hostCompactionId==='abc'))
+
  }finally{r2.close()}
 })
 test('corrupt database is never replaced; symlink db will not be followed on POSIX',t=>{
@@ -174,11 +182,12 @@ test('same length replacement after reopen is blocked and former success invalid
  s.add('compaction/start',{compactionId:'c'});r.audit(s,{attempt:'a',phase:'host-start',hostCompactionId:'c'})
  s.add('compaction/summary',{compactionId:'c'});s.user('checkpoint','compact-checkpoint');s.e.at(-1).data.source.compactionId='c'
  s.add('compaction/end',{compactionId:'c'})
- await r.confirm(s,'c');r.audit(s,{attempt:'a',phase:'success',hostCompactionId:'c',after:100})
+ await r.confirm(s,'c');r.audit(s,{attempt:'a',phase:'success',hostCompactionId:'c',after:100,projectedAfter:120,durability:'confirmed',reason:'original success reason'})
  r.close()
  const repl=Session();for(const e of structuredClone(s.e))repl.e.push(e);repl.e[0].data.content[0].text='changed same seq'
  await assert.rejects(r.sync(repl),/前缀分叉/)
- const logs=await r.logs(repl);assert.equal(logs[0].phase,'archive-conflict');assert.ok(logs.some(x=>x.phase==='unverified-success'&&x.after===null))
+ const logs=await r.logs(repl);assert.equal(logs[0].phase,'archive-conflict');const stale=logs.find(x=>x.phase==='unverified-success')
+ assert.deepEqual([stale.after,stale.projectedAfter,stale.durability,stale.previousAfter,stale.previousProjectedAfter,stale.previousDurability,stale.previousReason],[null,null,'unverified',100,120,'confirmed','original success reason'])
  const other=createRuntime(dir);try{assert.match(await other.history(s,{action:'read',id:0}),/UTC/)}finally{other.close()}
 })
 test('selected prefix ignores newly retained user prompt; later stale ledger cannot grant coverage',async t=>{
