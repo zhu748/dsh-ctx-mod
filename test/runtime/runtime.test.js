@@ -337,3 +337,17 @@ test('mismatched pending marker cannot delete another session; symlink directory
    assert.equal(readdirSync(target).length,0)
  }
 })
+test('pending deletion refuses audit read before database cleanup',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('private data');await r.sync(s)
+ r.audit(s,{attempt:'private',phase:'start',reason:'PRIVATE AUDIT'})
+ markPendingDeletion(dir,s.id)
+ await assert.rejects(r.logs(s),/待删除/)
+ await r.removeSessions([s.id])
+})
+test('a newly fresh ledger blocks paid fallback preparation but not explicit emergency',async t=>{
+ const {r}=setup(t),s=Session();s.user('继续任务')
+ await assert.rejects(r.handoff(s,{trigger:'pressure'}),{code:'CTX_MOD_LEDGER_STALE'})
+ await r.ledgerAppend(s,entry)
+ await assert.rejects(r.handoff(s,{trigger:'pressure',emergency:true,requireStale:true}),e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/不需要调用摘要模型/.test(e.message))
+ assert.ok(await r.handoff(s,{trigger:'emergency',budget:1500,emergency:true}))
+})

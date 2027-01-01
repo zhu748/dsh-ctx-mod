@@ -129,7 +129,9 @@ export async function renderInDb(db,sid,option={}){
   // retained later human request. Its tool completion itself may be retained.
   if(int(cutoff)){const next=sql(db,"SELECT MIN(seq) seq FROM history WHERE sid=? AND person=1 AND seq>?").get(sid,cutoff)?.seq;snap.throughSeq=next==null?undefined:next-1}
   const c=coverage(snap),strict=['model','model-request','manual','user'].includes(option.trigger)
-  if(!option.emergency&&(!c.fresh||c.steps>(strict?5:25)||(strict&&c.unbookedWrites.length)))throw Object.assign(Error('账本未覆盖当前工作：当前窗口最近用户请求之后须有效记账；未记账工具 '+c.steps+' 条，未记账写操作 '+c.unbookedWrites.length+' 项。未批准无摘要换窗。'),{code:'CTX_MOD_LEDGER_STALE'})
+  const stale=!c.fresh||c.steps>(strict?5:25)||(strict&&c.unbookedWrites.length>0)
+  if(option.requireStale===true&&!stale)throw Error('账本已更新，请重试正常模板；不需要调用摘要模型')
+  if(!option.emergency&&stale)throw Object.assign(Error('账本未覆盖当前工作：当前窗口最近用户请求之后须有效记账；未记账工具 '+c.steps+' 条，未记账写操作 '+c.unbookedWrites.length+' 项。未批准无摘要换窗。'),{code:'CTX_MOD_LEDGER_STALE'})
   const out=await buildHandoff(snap);assertActive(db,sid);return out
 }
 export function createRuntime(root) {
@@ -336,7 +338,7 @@ export function createRuntime(root) {
       if(cutoff===-1)throw Error('待替换区间没有可确认的原始历史，保留上下文')
       const option={cwd:options.cwd??session.header?.cwd,budget:options.budget,
         agents:Array.isArray(options.agents)?options.agents.slice(-12).map(a=>({id:a?.id??a?.name,status:a?.status??a?.state})):undefined,
-        isMidTurn:options.isMidTurn,emergency:options.emergency===true,trigger:options.trigger,cutoff}
+        isMidTurn:options.isMidTurn,emergency:options.emergency===true,requireStale:options.requireStale===true,trigger:options.trigger,cutoff}
       const revision=handoffRevision(db,sid),liveSeq=session.seq,birth=session.header?.createdAt,identity=fileIdentity(db.location())
       // A readonly worker is advisory only; state can be changed by another
       // process or the user while it renders. A stale-coverage error can
@@ -375,6 +377,7 @@ export function createRuntime(root) {
         if(state(db,sid)?.birth!==session.header?.createdAt)throw e
         failure=reason(e)
       }
+      assertActive(db,sid)
       const rows=sql(db,'SELECT event FROM audit WHERE sid=? ORDER BY id DESC LIMIT ?').all(sid,cap(limit,20,200)).map(r=>JSON.parse(r.event))
       for(const row of rows)if(row.phase==='success'&&(failure||row.hostCompactionId&&!committed(db,sid,row.hostCompactionId))){
         row.phase='unverified-success';row.reason='历史成功缺少当前已校验的宿主提交证据；原记录保留以供诊断';row.previousAfter=row.after;row.after=null
