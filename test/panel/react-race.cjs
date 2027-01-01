@@ -65,6 +65,13 @@ async function main(){
  await act(async()=>{saver();await tick();await tick()})
  assert.equal(input().props.value,'63');assert.equal(input().props.disabled,false)
  assert.ok(records.includes('read:s1:0.63:small'))
+ // A real model switch can rebuild a much smaller system head; the host
+ // reports signed system/image deltas and separate nonnegative overheads.
+ extraStatus={systemDeltaTokens:-250,imageRepriceTokens:-4,registryDeltaTokens:12,runtimeReplayTokens:22,switchNoticeTokens:35}
+ await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.equal(input().props.disabled,false)
+ const signedView=JSON.stringify(r.toJSON());for(const label of ['System prompt delta','Image repricing delta','Tool registry delta','Runtime context replay','Model change notice'])assert.match(signedView,new RegExp(label));assert.match(signedView,/-250 tokens/);assert.match(signedView,/-4 tokens/)
+ extraStatus={}
  // A rejected compaction triggers its own latest status read while preserving
  // the error. No manual refresh is required to show the actual failure log.
  await act(async()=>{button('Compact now').props.onClick();await tick()})

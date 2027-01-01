@@ -46,7 +46,7 @@ window.__ModuleLoader__.load({
       fallbackYes:'Confirm', exportYes:'Download', auditExport:'Download displayed audit events', auditExportConfirm:'Download only the event metadata shown on this page? Errors can contain local paths or sensitive text. Review before sharing. No conversation history or account keys are intentionally included.', auditExported:'Audit page download requested.', auditExportFailed:'Could not download this page.', auditNoOlder:'No older events on this page.',
       auditAttempt:'Attempt', auditModel:'Model / policy at execution', auditStrategy:'Strategy', auditReduction:'Estimated reduction',
       window:'Current window',settledRequestsSinceSwitch:'Settled model requests since last switch',switchesLastHour:'Window switches in the last hour',hourlySwitchLimit:'Hourly model-requested switch limit',requestCooldown:'Normal model-request cooldown (requests)',activeTasks:'Active tasks',atLeast:'At least',
-      measurement:'Host measurement', source:'Projection basis', systemDelta:'System prompt delta', hostEstimate:'Host estimate, not provider billing',
+      measurement:'Host measurement', source:'Projection basis', systemDelta:'System prompt delta', imageDelta:'Image repricing delta', registryDelta:'Tool registry delta', runtimeReplay:'Runtime context replay', switchNotice:'Model change notice', hostEstimate:'Host estimate, not provider billing',
       'projection.current-surface':'Current retained context only (not future queued input)', 'projection.idle-surface':'Idle retained context', 'projection.next-step-captured':'Captured upcoming request', 'projection.last-envelope-plus-admission':'Last known request envelope plus admitted input',
       'phase.host-start':'Host transaction started','phase.skipped':'Skipped','phase.archive-conflict':'Archive conflict','phase.archive-unavailable':'Archive unavailable','phase.unverified-success':'Unverified success','phase.unverified-recovery':'Unverified recovery',
       'trigger.manual-switch':'Manual template switch','trigger.emergency':'User-confirmed emergency','trigger.request-controls':'Changed request limits','trigger.clipped-output':'Clipped model output','trigger.integrity':'Archive integrity','trigger.explicit-region':'Host manual region','trigger.model':'Model request','trigger.user':'User request',
@@ -87,7 +87,7 @@ window.__ModuleLoader__.load({
       fallbackYes:'确认开启', exportYes:'确认下载', auditExport:'下载当前页审计记录', auditExportConfirm:'仅下载本页显示的事件元数据？报错可能含本机路径或敏感文本，分享前请检查。不会有意包含对话原文或账户密钥。', auditExported:'已请求下载当前审计页。', auditExportFailed:'无法下载当前页。', auditNoOlder:'没有更早的记录。',
       auditAttempt:'压缩编号', auditModel:'执行时模型和策略', auditStrategy:'压缩方法', auditReduction:'估算节省',
       window:'当前窗口',settledRequestsSinceSwitch:'上次换窗后已结算的模型请求',switchesLastHour:'近一小时换窗次数',hourlySwitchLimit:'模型申请换窗的每小时上限',requestCooldown:'模型主动换窗的通常请求间隔',activeTasks:'活跃任务',atLeast:'至少',
-      measurement:'测量方式', source:'预计依据', systemDelta:'系统提示增量', hostEstimate:'宿主估算，不是供应商账单',
+      measurement:'测量方式', source:'预计依据', systemDelta:'系统提示增量', imageDelta:'图片重估增量', registryDelta:'工具目录增量', runtimeReplay:'运行时上下文重放', switchNotice:'模型变更提示', hostEstimate:'宿主估算，不是供应商账单',
       'projection.current-surface':'当前保留上下文（不含未来排队输入）', 'projection.idle-surface':'空闲时保留上下文', 'projection.next-step-captured':'已捕获的下一次请求', 'projection.last-envelope-plus-admission':'上次已知请求结构加本次接纳输入',
       'phase.host-start':'宿主事务开始','phase.skipped':'跳过','phase.archive-conflict':'档案冲突','phase.archive-unavailable':'档案不可用','phase.unverified-success':'成功记录未获核实','phase.unverified-recovery':'恢复记录未获核实',
       'trigger.manual-switch':'手动模板换窗','trigger.emergency':'用户确认保底','trigger.request-controls':'实际请求预留改变','trigger.clipped-output':'模型输出截断','trigger.integrity':'档案完整性','trigger.explicit-region':'宿主手动范围','trigger.model':'模型申请','trigger.user':'用户请求',
@@ -105,12 +105,14 @@ window.__ModuleLoader__.load({
     const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
     const count=v=>Number.isSafeInteger(v)&&v>=0
     const maybeCount=v=>v==null||count(v)
+    const maybeDelta=v=>v==null||Number.isSafeInteger(v)
     const maybeString=v=>v==null||typeof v==='string'
     const validEvent=e=>record(e)&&typeof e.phase==='string'&&
       maybeString(e.trigger)&&maybeString(e.attempt)&&maybeString(e.reason)&&maybeString(e.strategy)&&
       maybeString(e.provider)&&maybeString(e.model)&&maybeString(e.projectionSource)&&maybeString(e.measurement)&&
       maybeCount(e.before)&&maybeCount(e.after)&&maybeCount(e.windowTokens)&&maybeCount(e.thresholdTokens)&&
-      maybeCount(e.projectedBefore)&&maybeCount(e.projectedAfter)&&maybeCount(e.admissionTokens)&&maybeCount(e.systemDeltaTokens)&&
+      maybeCount(e.projectedBefore)&&maybeCount(e.projectedAfter)&&maybeCount(e.admissionTokens)&&maybeDelta(e.systemDeltaTokens)&&maybeDelta(e.imageRepriceTokens)&&
+      ['registryDeltaTokens','runtimeReplayTokens','switchNoticeTokens','registryDeltaTokensAfter','runtimeReplayTokensAfter','switchNoticeTokensAfter'].every(k=>maybeCount(e[k]))&&
       ((typeof e.timestamp==='string'||typeof e.timestamp==='number')&&Number.isFinite(new Date(e.timestamp).getTime()))
     const cursor=v=>Number.isSafeInteger(v)&&v>0
     function validatePage(p,beforeId) {
@@ -135,7 +137,8 @@ window.__ModuleLoader__.load({
           !maybeCount(v.windowTokens)||!maybeCount(v.thresholdTokens)||!maybeCount(v.reservedOutputTokens)||
           !['window','settledRequestsSinceSwitch','switchesLastHour','hourlySwitchLimit','requestCooldown','activeTasks'].every(k=>maybeCount(v[k]))||
           (v.switchesLastHourLowerBound!=null&&typeof v.switchesLastHourLowerBound!=='boolean')||
-          !count(v.usedTokens)||!maybeCount(v.projectedTokens)||!maybeCount(v.admissionTokens)||!maybeCount(v.systemDeltaTokens))throw Error()
+          !count(v.usedTokens)||!maybeCount(v.projectedTokens)||!maybeCount(v.admissionTokens)||!maybeDelta(v.systemDeltaTokens)||!maybeDelta(v.imageRepriceTokens)||
+          !['registryDeltaTokens','runtimeReplayTokens','switchNoticeTokens'].every(k=>maybeCount(v[k])))throw Error()
         validatePage(v.auditPage)
       } catch { throw new Error(invalid) }
       return v
@@ -369,6 +372,10 @@ window.__ModuleLoader__.load({
             pair('capacity',shown(data.windowTokens)), pair('current',(100*data.thresholdRatio).toLocaleString(undefined,{maximumFractionDigits:12})+'%'),
             pair('effective',shown(data.thresholdTokens)), pair('reserve',shown(data.reservedOutputTokens)), pair('usage',shown(data.usedTokens)),
             pair('projected',shown(data.projectedTokens)), pair('admitted',shown(data.admissionTokens)), pair('systemDelta',shown(data.systemDeltaTokens)),
+            ...(data.imageRepriceTokens?[pair('imageDelta',shown(data.imageRepriceTokens))]:[]),
+            ...(data.registryDeltaTokens?[pair('registryDelta',shown(data.registryDeltaTokens))]:[]),
+            ...(data.runtimeReplayTokens?[pair('runtimeReplay',shown(data.runtimeReplayTokens))]:[]),
+            ...(data.switchNoticeTokens?[pair('switchNotice',shown(data.switchNoticeTokens))]:[]),
             pair('measurement',data.measurement==='host-estimate'?t('hostEstimate'):(data.measurement??t('unknown'))),pair('source',logLabel('projection',data.projectionSource)), pair('fallback',data.summaryFallback===true?t('fallbackOn'):data.summaryFallback===false?t('fallbackOff'):t('unknown'))),
           counters.some(k=>Object.hasOwn(data,k))&&h('dl',{style:field},...counters.map(k=>pair(k,
             k==='switchesLastHour'&&data.switchesLastHourLowerBound&&count(data[k])?t('atLeast')+' '+tally(data[k]):tally(data[k])))),

@@ -75,6 +75,15 @@ test('older audit uses authenticated cursor read, rejects malformed or cross-cur
   const signal=new AbortController().signal
   assert.equal((await reg.inject().readOlder('session-a',10,signal)).nextBeforeId,8)
   assert.deepEqual(observed,{id:'session-a',beforeId:10,signal})
+  // Rebuilding old system sections can legitimately REDUCE the next input.
+  // Signed deltas aren't total token counts or malformed measurements.
+  page={rows:[{...event(9),systemDeltaTokens:-250,imageRepriceTokens:-4,registryDeltaTokens:12,runtimeReplayTokens:22,switchNoticeTokens:35}],hasMore:false,nextBeforeId:null,integrityNotice:null}
+  assert.equal((await reg.inject().readOlder('session-a',10,signal)).rows[0].systemDeltaTokens,-250)
+  for(const bad of [{...event(9),systemDeltaTokens:-0.5},{...event(9),imageRepriceTokens:'-4'},{...event(9),registryDeltaTokens:-12}]){
+    page={rows:[bad],hasMore:false,nextBeforeId:null,integrityNotice:null}
+    await assert.rejects(reg.inject().readOlder('session-a',10,signal),/Invalid audit page/)
+  }
+  page={rows:[event(9),event(8)],hasMore:true,nextBeforeId:8,integrityNotice:null}
   for(const bad of [
     {...page,nextBeforeId:9},{...page,rows:[event(10)]},
     {...page,rows:[event(8),event(9)]},{...page,rows:[event(8),event(8)]},
