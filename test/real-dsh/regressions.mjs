@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url'
 import {tmpdir,platform,arch} from 'node:os'
 import {createRequire} from 'node:module'
 import {createHash} from 'node:crypto'
+import {DatabaseSync} from 'node:sqlite'
 const repo=fileURLToPath(new URL('../../',import.meta.url)), lab=mkdtempSync(join(tmpdir(),'ctx-mod-regressions-'))
 const bin=realpathSync(process.env.DSH_CLI_BIN??join(repo,'node_modules/@deepseek-ai/dsh/lib/bin.js'))
 const home=join(lab,'dsh-home'),profile=join(home,'profiles','headless'),work=join(lab,'work'),trace=join(lab,'trace.jsonl')
@@ -135,7 +136,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,shellProof,replyTailRecovery,impossibleSwitchReserve,runtimeRebuildSwitch,softSwitchIndexBudget,clippedRetained,partialTail,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,fixedEnvelopeRepeat,shellProof,replyTailRecovery,impossibleSwitchReserve,runtimeRebuildSwitch,softSwitchIndexBudget,clippedRetained,partialTail,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -151,21 +152,46 @@ async function test(name,fn){
 const old=process.env.DSH_TEST_OLD_TARBALL?resolve(process.env.DSH_TEST_OLD_TARBALL):null
 const installed=install(tgz,'target')
 
+await test('fixedEnvelopeRepeat',()=>{
+  const prev=env.DSH_CTX_MOD_HOME;env.DSH_CTX_MOD_HOME=join(lab,'fixed-envelope-repeat-state');
+  try{
+    const seed=run('fixedEnvelopeRepeat','UTC timestamps are mandatory.',{model:'tiny'});
+    assert.equal(final(seed),'FIXED_ENVELOPE_COMPLETE');
+    const calls=traceKind(seed,'request');
+    assert.equal(calls.length,13,'all twelve small ledger writes and the final reply completed');
+    assert.ok(calls.every(r=>r.purpose==='conversation'&&r.pressure<11000));
+    const starts=seed.rows.filter(r=>r.type==='compaction/start'), ends=seed.rows.filter(r=>r.type==='compaction/end');
+    assert.equal(starts.length,ends.length);
+    assert.ok(starts.length<=4,'a 4,800-token soft trigger below the fixed system cost must not open a new native window for every tiny ledger write');
+    // Durable plugin audit, not the last-20 panel slice, checks every native window.
+    // An automatic transaction which commits must have an actual benefit.
+    const db=new DatabaseSync(join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true});
+    const audit=db.prepare('SELECT event FROM audit ORDER BY id').all().map(r=>JSON.parse(r.event));db.close();
+    const ok=audit.filter(r=>r.phase==='success'&&r.trigger==='pressure');
+    assert.ok(ok.every(r=>r.projectedAfter<r.projectedBefore));
+    assert.ok(ok.length<=4);
+    assert.ok(audit.some(r=>r.phase==='no-change'&&r.surfaceChanged===false&&r.projectedBefore>=4800));
+    return {requests:calls.length,compactions:ok.length,attempts:starts.length,maxPressure:Math.max(...calls.map(r=>r.pressure)),auxiliaryCalls:0};
+  }finally{env.DSH_CTX_MOD_HOME=prev}
+})
 await test('narrowSoftSwitch',()=>{
   const prev=env.DSH_CTX_MOD_HOME;env.DSH_CTX_MOD_HOME=join(lab,'narrow-soft-state');
   try{
     const seed=run('clipSeed','UTC timestamps are mandatory.',{model:'large'});
     assert.match(sample(seed,'clip-book'),/#L1/);
-    const flow=run('report','Keep going.',{model:'tiny',allowTurnFailure:true});
-    assert.equal(final(flow),'REPORT_DONE',JSON.stringify(flow.reason));
+    const flow=run('narrowSoftSwitch','Keep going.',{model:'tiny',allowTurnFailure:true});
+    assert.equal(final(flow),'NARROW_SWITCH_CONTINUED',JSON.stringify(flow.reason));
     const calls=traceKind(flow,'request');
     assert.equal(calls.length,1);assert.equal(calls[0].model,'tiny');assert.equal(calls[0].purpose,'conversation');
-    assert.ok(calls[0].checkpoint.includes('UTC timestamps are mandatory.'));
+    const original=traceKind(flow,'narrow-original-preserved')[0];
+    assert.ok(original?.req&&original.admission&&original.book&&!original.checkpoint);
+    assert.ok(!flow.rows.some(r=>r.type==='compaction/start'),'no native replacement if replay makes a tiny span unable to reduce soft pressure');
+    assert.ok(calls[0].pressure<11000);
     const report=run('report','Inspect the actual narrow model switch.',{model:'tiny',commands:['/ctx-mod json']});
-    const event=status(report).logs.find(r=>r.trigger==='model-switch'&&r.phase==='success');
-    assert.ok(event&&event.thresholdTokens===4800&&event.windowTokens===12000);
-    assert.ok(event.projectedAfter>=event.thresholdTokens&&event.projectedAfter<event.projectedBefore&&event.projectedAfter<11000);
-    return {requests:calls.length,threshold:event.thresholdTokens,projectedBefore:event.projectedBefore,projectedAfter:event.projectedAfter,actualRequest:calls[0].pressure,requirementPreserved:true};
+    const event=status(report).logs.find(r=>r.trigger==='model-switch'&&r.phase==='no-change');
+    assert.ok(event&&event.thresholdTokens===4800&&event.windowTokens===12000&&event.surfaceChanged===false&&event.reason);
+    assert.ok(event.projectedAfter>=event.thresholdTokens&&event.projectedAfter===event.projectedBefore&&event.projectedAfter<11000);
+    return {requests:calls.length,threshold:event.thresholdTokens,projectedBefore:event.projectedBefore,projectedAfter:event.projectedAfter,actualRequest:calls[0].pressure,requirementPreserved:true,nativeTransaction:false};
   }finally{env.DSH_CTX_MOD_HOME=prev}
 })
 

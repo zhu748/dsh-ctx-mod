@@ -133,6 +133,16 @@ class Adapter extends LlmAdapter{
       if(normal===1){yield* tool('ctx_ledger_append',book({task_id:'retained-task',title:'RETAINED_TASK_TITLE',text:'RETAINED_LEDGER_TEXT_V4',next_step:'RETAINED_NEXT_STEP_V4'}));return}
       result('region-new-book',last);yield* out('RETAINED_ANSWER');return
     }
+    if(plan.phase==='narrowSoftSwitch'){
+      trace({kind:'narrow-original-preserved',req:options.messages.some(m=>m.role==='user'&&textOf(m).includes(req)),
+        admission:options.messages.some(m=>m.role==='user'&&textOf(m).includes('Keep going.')),
+        book:options.messages.some(m=>m.role==='tool'&&textOf(m).includes('已记账 #L1')),checkpoint:!!checkpoint});
+      yield* out('NARROW_SWITCH_CONTINUED');return;
+    }
+    if(plan.phase==='fixedEnvelopeRepeat'){
+      if(normal<13){yield* tool('ctx_ledger_append',book({text:'Completed a small synthetic operation ' + normal, next_step:'Proceed to operation ' + (normal+1)}));return}
+      yield* out('FIXED_ENVELOPE_COMPLETE');return;
+    }
     if(plan.phase==='coreParitySeed'){
       const path='parity-old.ts',match='PARITY_OLD_LINE',anchored=book({anchors:[{path,match}]});
       if(normal===1){yield* tool('read',{file_path:path});return}
