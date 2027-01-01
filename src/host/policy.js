@@ -63,7 +63,7 @@ export async function readSurfaceEvents(session, seqs, signal) {
   }
   return bySeq;
 }
-export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true, signal, {nativeIdle=false}={}) {
+export async function answeredSpan(session, measurement, balancedAfter, keepUnread=true, signal, {nativeIdle=false,groupImages=false}={}) {
   const seqs = [...session.surface.nodes];
   if (!seqs.length) return null;
   const matches = () => seqs.length===session.surface.nodes.length && seqs.every((s,i)=>session.surface.nodes[i]===s);
@@ -101,8 +101,22 @@ export async function answeredSpan(session, measurement, balancedAfter, keepUnre
       if(nativeIdle)throw Error('原生手动选区包含未完成的回复；完整保留原始请求与部分回复，请先继续该任务');
       continue;
     }
+    const selected=seqs.slice(first,i+1);
+    let imageGroups;
+    // Only an actually removed image can change prices of the retained
+    // occurrences. Keep ordered references, never attachment contents.
+    if(groupImages&&selected.some(seq=>{
+      const data=events.get(seq).data;
+      return (data?.message??data)?.content?.some(b=>b.type==='image');
+    })){
+      imageGroups=[[],[],[]];
+      for(let n=0;n<seqs.length;n++){
+        const msg=session.deriveEventMessage(events.get(seqs[n]));
+        for(const block of msg?.content??[])if(block.type==='image')imageGroups[n<first?0:n<=i?1:2].push(block);
+      }
+    }
     return {
-      start:seqs[first],end:seqs[i],seqs:seqs.slice(first,i+1),
+      start:seqs[first],end:seqs[i],seqs:selected,...(imageGroups?{imageGroups}:{}),
       tokens:measurement.nodes.slice(first,i+1).reduce((a,v)=>a+v.tokens,0)
     };
   }

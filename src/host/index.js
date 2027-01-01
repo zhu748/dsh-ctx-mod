@@ -8,13 +8,15 @@ import {createUserMessage,LlmError,CONTEXT_WINDOW_EXCEEDED_CODE} from '@deepseek
 import {runtime} from '../runtime.js';
 import {estimateTokens} from '../core/index.js';
 import {answeredSpan,withRetained,explicitRange,readSurfaceEvents,pressureThreshold,causeText,proposalHeader,parseThreshold,checkModelRequest,allowsHostFallback,fallbackKey,failedAttempt,canRetryRecovery,requireHumanCommand,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed,windowCounterState,windowCounters,liveChildNotes} from './policy.js';
-import {capturePresentation,nextPressure} from './pressure.js';
+import {capturePresentation,nextPressure,checkpointRoom,frameCost} from './pressure.js';
 import {registerTools} from './tools.js';
 import {panelText,logList} from './presentation.js';
 
 const scope=new AsyncLocalStorage();
 const routeKey=s=>s?.provider&&s?.model?JSON.stringify([s.provider,s.model]):null;
 const usage='/ctx-mod | /ctx-mod threshold '+DEFAULT_THRESHOLD_PERCENT+' | /ctx-mod logs | /ctx-mod compact | /ctx-mod switch | /ctx-mod fallback on|off | /ctx-mod emergency confirm | /ctx-mod revoke <decision-id> <correction-seq>';
+const noGainReason='保留原始上下文：计入原生检查点、系统重建和运行时重放后，预计节省不足；当前仍适合目标模型。';
+const insufficientGain=()=>Object.assign(Error(noGainReason),{code:'CTX_MOD_NO_PROJECTED_GAIN'});
 const sentence='The last compaction did not complete. Read ctx_ledger_read, verify current work, and record missing evidence with ctx_ledger_append. The old context was not deliberately discarded.';
 const why=e=>causeText(e);
 
@@ -63,7 +65,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
       if(signal.aborted||decision.kind!=='enter')return decision;
       // DSH spends no call on an empty first/withdrawn admission. Never
       // compact, charge fallback, or create a new turn just to send a reminder.
-      if(!decision.messages.length&&step===1)return decision;
+      if(!decision.messages.length&&(step===1||messages?.length>0))return decision;
       const session=agent.session,old=session.requestHeader()?.config;
       const switched=!!routeKey(old)&&!!routeKey(modelSelection)&&routeKey(old)!==routeKey(modelSelection);
       const queued=this.queue.delete(session),planned=this.captured.get(session);
@@ -250,7 +252,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
     const publicState={version:1,measuredAt:Date.now(),thresholdRatio,summaryFallback,provider:route.provider??null,model:route.model??null,
       windowTokens:capacity,reservedOutputTokens:reserve,thresholdTokens,usedTokens:projected.measure.totalTokens,
       projectedTokens:projected.projectedTokens,admissionTokens:projected.admissionTokens,imageRepriceTokens:projected.imageRepriceTokens,
-      systemDeltaTokens:projected.systemDeltaTokens,registryDeltaTokens:projected.registryDeltaTokens,runtimeReplayTokens:projected.runtimeReplayTokens,measurement:'host-estimate',
+      systemDeltaTokens:projected.systemDeltaTokens,registryDeltaTokens:projected.registryDeltaTokens,runtimeReplayTokens:projected.runtimeReplayTokens,switchNoticeTokens:projected.switchNoticeTokens,measurement:'host-estimate',
       projectionSource:projection.admission?projected.projectionSource:'current-surface',reason};
     return {...projected,public:publicState,projection:{admission:projection.admission??[],planned}};
   }
@@ -314,7 +316,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
     const p=info.public;
     return {attempt,trigger,strategy,measurement:'host-estimate',
       before:p.usedTokens,projectedBefore:p.projectedTokens??p.usedTokens,
-      admissionTokens:p.admissionTokens??0,imageRepriceTokens:p.imageRepriceTokens??0,systemDeltaTokens:p.systemDeltaTokens??0,registryDeltaTokens:p.registryDeltaTokens??0,runtimeReplayTokens:p.runtimeReplayTokens??0,projectionSource:p.projectionSource??'current-surface',
+      admissionTokens:p.admissionTokens??0,imageRepriceTokens:p.imageRepriceTokens??0,systemDeltaTokens:p.systemDeltaTokens??0,registryDeltaTokens:p.registryDeltaTokens??0,runtimeReplayTokens:p.runtimeReplayTokens??0,switchNoticeTokens:p.switchNoticeTokens??0,projectionSource:p.projectionSource??'current-surface',
       configuredRatio:p.thresholdRatio,thresholdTokens:p.thresholdTokens,reservedOutputTokens:p.reservedOutputTokens,summaryFallback:p.summaryFallback===true,
       windowTokens:p.windowTokens,provider:p.provider,model:p.model};
   }
@@ -332,7 +334,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
     const base=this.baseAudit(info,trigger,emergency?'emergency-index':'template',id);
     let startError;
     const started=this.audit(s,{...base,phase:'start',...(emergency?{reason:'用户明确确认使用零摘要保底索引；可能需要重新核对历史'}:{})}).catch(e=>{startError=e;});
-    const st={id,base,agent,trigger,range,emergency,backoff:info.backoff,before:base.before,started,checkStart(){if(startError)throw startError;if(st.hostAuditError)throw st.hostAuditError;}};
+    const st={id,base,agent,trigger,range,emergency,gainLimit:info.gainLimit,backoff:info.backoff,before:base.before,started,checkStart(){if(startError)throw startError;if(st.hostAuditError)throw st.hostAuditError;}};
     let result,committed=false;
     try{
       // Native compactNow reserves idle maintenance synchronously; the
@@ -359,6 +361,10 @@ export default class CtxModEngine extends BasicCompactionEngine {
       // store/confirmation failed. Expose that state explicitly.
       const changed=s.surface.replaceGeneration!==initialGen;
       let aft;try{aft=await this.measureAfter(agent,info);}catch{aft={after:null,projectedAfter:null};}
+      if(e?.code==='CTX_MOD_NO_PROJECTED_GAIN'&&!changed&&!signal?.aborted){
+        await this.audit(s,{...base,phase:'no-change',...aft,hostCompactionId:st.hostId,surfaceChanged:false,durability:'unchanged',reason:noGainReason});
+        return null;
+      }
       const retryBackoff=st.fallback&&st.retryBackoff?{...st.retryBackoff,
         until:Date.now()+Math.min(120000,10000*2**(st.retryBackoff.count-1))}:undefined;
       await this.audit(s,{...base,...(st.fallback?{fallback:'host-llm',strategy:'host-llm-plus-index'}:{}),
@@ -477,7 +483,39 @@ export default class CtxModEngine extends BasicCompactionEngine {
       if(p.windowTokens!=null&&p.projectedTokens>=p.windowTokens-p.reservedOutputTokens)await this.prune(agent,trigger,info,signal);
       return null; // pre-step already failed this same step: don't duplicate.
     }
-    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true,signal);
+    const soft=!forced&&p.windowTokens!=null&&p.projectedTokens<p.windowTokens-p.reservedOutputTokens;
+    const span=await answeredSpan(s,info.measure,toolPairingBalancedAfter,true,signal,{groupImages:soft&&!!info.projection?.planned});
+    if(soft&&span&&info.projection?.planned){
+      const room=checkpointRoom(this.ctx,s,info,span,(await this.windowCounter).stateOf(s)),meter=this.ctx.tokenMeter;
+      if(room!==null){
+        const floor=frameCost(meter,''),netWindow=p.windowTokens-p.reservedOutputTokens;
+        // A fixed envelope may already exceed 40%. Triggering is still
+        // immediate; a tiny rewrite each step is not useful progress. Waive
+        // this hysteresis near the real capacity, when even a small gain helps.
+        const margin=Math.min(2048,Math.ceil(netWindow*.05));
+        const gain=(p.projectedTokens-room+floor>=p.thresholdTokens&&netWindow-p.projectedTokens>margin)?margin:1;
+        info.gainLimit=room-gain; // largest acceptable framed checkpoint
+        let tooSmall=floor>info.gainLimit;
+        const budget=Math.max(128,Math.min(5000,Math.floor(span.tokens*.32)));
+        if(!tooSmall&&gain>1&&budget+floor>info.gainLimit&&!p.summaryFallback){
+          // Only a marginal fixed-envelope case needs a preview before DSH
+          // opens a transaction. On safe landing, validate and render again
+          // inside DSH's real bracket; reusing pre-bracket evidence is unsafe.
+          try{
+            const maxSeq=await this.archive(s,signal);
+            const text=await runtime.handoff(s,{budget,signal,maxSeq,isMidTurn:true,trigger,range:withRetained(s,span),
+              agents:liveChildNotes(this.ctx,s),cwd:s.header.cwd});
+            tooSmall=frameCost(meter,text)>info.gainLimit;
+          }catch(e){signal.throwIfAborted();if(e?.code!=='CTX_MOD_LEDGER_STALE')throw e;}
+        }
+        if(tooSmall){
+          await this.audit(s,{...this.baseAudit(info,trigger,'policy',randomUUID()),phase:'no-change',
+            after:p.usedTokens,projectedAfter:p.projectedTokens,surfaceChanged:false,durability:'unchanged',
+            minimumSavings:gain,checkpointAllowance:info.gainLimit,reason:noGainReason});
+          return null;
+        }
+      }
+    }
     // Do not throw away a large tool result merely to manufacture a useful
     // range; optionally reduce it using the host pruner, with the whole raw
     // source already archived, if the next actual request won't fit.
@@ -577,7 +615,9 @@ export default class CtxModEngine extends BasicCompactionEngine {
       const indexed=await runtime.handoff(s,{...args,budget:Math.max(128,Math.floor(budget*.64)),emergency:true,requireStale:true,returnWitness:true});
       const deterministic=indexed?.text,witness=indexed?.witness;
       if(typeof deterministic!=='string'||!deterministic.trim()||!witness)throw Error('确定性恢复索引为空；不调用模型');
-      const room=budget-estimateTokens(deterministic)-48;
+      const fixed=frameCost(this.ctx.tokenMeter,deterministic);
+      if(st?.gainLimit!=null&&fixed>st.gainLimit)throw insufficientGain();
+      const room=Math.min(budget-estimateTokens(deterministic),st?.gainLimit==null?Infinity:st.gainLimit-fixed)-48;
       if(room<128)throw Object.assign(Error('恢复索引已占满预算，未额外调用模型；需显式保底换窗或更大模型'),{code:'CTX_MOD_FALLBACK_BUDGET'});
       const revoke=new AbortController(),effectiveSignal=signal?AbortSignal.any([signal,revoke.signal]):revoke.signal;
       if(this.activeFallback.has(s))throw Error('同会话已有宿主摘要请求');
@@ -611,11 +651,12 @@ export default class CtxModEngine extends BasicCompactionEngine {
       const body=model.summary.filter(b=>b.type==='text').map(b=>b.text).join('\n');
       let kept=body;while(kept.length&&estimateTokens(kept)>room)kept=kept.slice(0,Math.floor(kept.length*.8));
       const extra='\n\n## 模型回退补充摘要（待核实的参考，不能覆盖真人决定）\n'+kept+(kept.length<body.length?'\n（摘要超预算，已裁剪；原历史仍可检索）':'');
-      const combined=estimateTokens(deterministic+extra)<=budget?deterministic+extra:deterministic;
+      const mixed=deterministic+extra,combined=estimateTokens(mixed)<=budget&&(st?.gainLimit==null||frameCost(this.ctx.tokenMeter,mixed)<=st.gainLimit)?mixed:deterministic;
       return {...model,summary:[{type:'text',text:combined}]};
     }
     signal?.throwIfAborted();
     if(typeof value!=='string'||!value.trim())throw Error('没有有效交接文本，保留当前上下文');
+    if(st?.gainLimit!=null&&frameCost(this.ctx.tokenMeter,value)>st.gainLimit)throw insufficientGain();
     return {provider:'local',model:'ctx-mod-template-v2',summary:[{type:'text',text:value}]};
   }
   async command(inv){

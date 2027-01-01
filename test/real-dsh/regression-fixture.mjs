@@ -242,7 +242,8 @@ class Adapter extends LlmAdapter{
       }
       const tail=await agent.session.readEvents(Math.max(0,agent.session.seq-10),agent.session.seq);
       const registry=tail.findLast(e=>e.type==='developer/message'&&e.data.message.content.some(b=>b.type==='tool-addition'&&b.toolName==='dynamic_fixture'))?.data.message;
-      trace({kind:'dynamic-observed',registryTokens:registry?this.ctx.tokenMeter.estimateMessage(registry):0,systemMarker:options.messages.some(m=>m.role==='system'&&textOf(m).includes('DYNAMIC_SYSTEM_MARKER')),
+      const frame=options.messages.find(m=>m.source?.kind==='compact-checkpoint');
+      trace({kind:'dynamic-observed',frameSizes:frame&&[frame.content[0].text.length,frame.content.at(-1).text.length],registryTokens:registry?this.ctx.tokenMeter.estimateMessage(registry):0,systemMarker:options.messages.some(m=>m.role==='system'&&textOf(m).includes('DYNAMIC_SYSTEM_MARKER')),
         toolMarker:options.tools?.some(t=>t.name==='dynamic_fixture'&&t.description?.includes('DYNAMIC_TOOL_MARKER')),
         maxTokens:options.maxTokens,hasCheckpoint:!!checkpoint,req:checkpoint.includes(req)})
       yield* out('DYNAMIC_RETAINED');return

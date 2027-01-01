@@ -399,6 +399,7 @@ await test('dynamicEnvelope',()=>{
   assert.ok(seen?.systemMarker&&seen.toolMarker&&seen.hasCheckpoint&&seen.req,'real provider saw both new declarations and preserved old requirement')
   const confirm=run('report','Verify audit after changing the actual request envelope.',{model:'medium',commands:['/ctx-mod json']})
   const log=status(confirm).logs.find(x=>x.phase==='success'&&x.trigger==='pressure')
+  assert.deepEqual(seen.frameSizes,[384,20],'pinned native unquoted frame used by the prospective savings guard');
   assert.ok(seen.registryTokens>0);assert.equal(log?.registryDeltaTokens,seen.registryTokens,'include actual DSH developer message for changed tool names');
   assert.ok(log?.systemDeltaTokens>10000&&log.projectedBefore>=log.thresholdTokens&&log.projectedAfter<40000,'actual system contribution accounted in trigger')
   return {existing:before.usedTokens,estimatedNewSystem:log.systemDeltaTokens,projectedBefore:log.projectedBefore,projectedAfter:log.projectedAfter,sent:traceKind(next,'request')[0].pressure}
@@ -601,8 +602,8 @@ await test('runtimeRebuildSwitch',()=>{
 })
 
 await test('softSwitchIndexBudget',()=>{
-  run('report','Keep it brief.',{commands:['/ctx-mod fallback on','/ctx-mod threshold 40%']});
-  const raw='SWITCH_INTACT '+('Entire incoming record remains fitting. '.repeat(1150));
+  run('report','Keep it brief. '+('abc'.repeat(500)),{commands:['/ctx-mod fallback on','/ctx-mod threshold 40%']});
+  const raw='SWITCH_INTACT '+('Entire incoming record remains fitting. '.repeat(890));
   const flow=run('report',raw,{model:'medium',allowTurnFailure:true});
   assert.equal(flow.reason?.kind,'completed','soft pressure alone must not deny an otherwise fitting model selection: '+JSON.stringify(flow.reason));
   const request=traceKind(flow,'request')[0];
