@@ -117,7 +117,14 @@ for(const row of success){
   assert.equal(start?.pressure,row.before,'before measurement must match independent tokenMeter observation')
   assert.equal(end?.pressure,row.after,'after measurement must match independent tokenMeter observation')
 }
-const fail=json.logs.find(x=>x.phase==='failure'&&x.reason?.includes('账本'));assert.ok(fail&&!fail.surfaceChanged&&fail.before===fail.after,'incomplete ledger: no replacement')
+// The unbooked tool tail cannot be consumed. A useful-net-savings preflight
+// may now decline the remaining eligible span even before the stale-ledger
+// check. Both outcomes must preserve the original model context exactly;
+// dedicated stale-ledger/backoff regressions still require a ledger failure.
+const fail=json.logs.find(x=>x.surfaceChanged===false&&x.before===x.after&&(
+  x.phase==='failure'&&x.reason?.includes('账本')||
+  x.phase==='no-change'&&x.reason?.includes('预计节省不足')&&x.projectedBefore>=x.thresholdTokens&&x.projectedBefore===x.projectedAfter));
+assert.ok(fail,'unbooked work: no replacement, explicit safe refusal');
 const auditAfter=JSON.parse(lines.find(x=>x.line==='/ctx-mod json'&&x.phase==='recover').result.text).logs
 const manualSuccess=auditAfter.find(x=>x.phase==='success'&&x.trigger==='manual')
 assert.ok(manualSuccess&&manualSuccess.after<manualSuccess.before,'real /compact must compact')
@@ -143,7 +150,7 @@ const result={kind:'real DSH CLI + deterministic in-process model (no external p
   auto:success.map(({trigger,before,after,thresholdTokens,startSeq,endSeq,shadowedNodes})=>({trigger,before,after,thresholdTokens,startSeq,endSeq,shadowedNodes})),
   modelSwitch:{before:switched.before,after:switched.after,threshold:switched.thresholdTokens,oldThreshold:24000},
   manual:{before:manualSuccess.before,after:manualSuccess.after,source:'native /compact'},
-  incompleteLedger:{before:fail.before,after:fail.after,surfaceChanged:fail.surfaceChanged,reason:fail.reason},
+  incompleteLedger:{phase:fail.phase,before:fail.before,after:fail.after,surfaceChanged:fail.surfaceChanged,reason:fail.reason},
   interruption:{phase:auditAfter.find(x=>['recovered','interrupted'].includes(x.phase))?.phase,recoveredOriginal:true},
   originalEventSeq:recovered.foundId,normalConversationCalls:lines.filter(x=>x.kind==='stream'&&x.purpose==='conversation').length,defaultAuxiliaryCalls:0,explicitFallbackSummaryCalls:fallbackCalls}
 writeFileSync(join(lab,'evidence.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2))
