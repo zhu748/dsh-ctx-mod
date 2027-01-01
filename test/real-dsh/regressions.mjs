@@ -135,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,replyTailRecovery,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
+const cases=new Set((process.env.CASES??'defaultThreshold,narrowSoftSwitch,shellProof,replyTailRecovery,coreParity,orderedImagePressure,peerRouteRevoke,obsoleteSystemSwitch,withdrawAdmission,regionBounds,liveChildCheckpoint,lateSwitchControls,manualSwitch,sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -270,6 +270,17 @@ await test('replyTailRecovery',()=>{
   assert.ok(request.checkpoint.includes('ASSISTANT_FINAL_DISPOSITION'),'long prior assistant conclusion must survive the checkpoint');
   assert.ok(durable().some(successful));assert.equal(traceKind(probe,'request').filter(r=>r.purpose!=='conversation').length,0);
   return {persistedTailInCheckpoint:true,auxiliaryCalls:0};
+})
+
+await test('shellProof',()=>{
+  const probe=run('shellProof','Run the local command checks and record the outcome.');
+  const id=traceKind(probe,'shell-error-id')[0]?.id;
+  const failure=durable().find(e=>e.type==='tool/result'&&e.seq===id);
+  assert.equal(failure?.data.message.isError,false,'a nonzero command must be an actual successful DSH transport result');
+  const body=sample(probe,'shell-observed-failure');assert.ok(body.length>300&&body.endsWith('[exit code: 17]'),body.slice(-240));
+  const bad=sample(probe,'shell-failure-book'),good=sample(probe,'shell-success-book');
+  const detail={exitCode:17,toolError:false,failedProofRejected:!bad.includes('已记账')&&bad.includes('命令'),successfulProofAccepted:good.includes('已记账'),auxiliaryCalls:traceKind(probe,'request').filter(r=>r.purpose!=='conversation').length};
+  assert.ok(detail.failedProofRejected&&detail.successfulProofAccepted&&detail.auxiliaryCalls===0,JSON.stringify(detail));return detail;
 })
 
 await test('sourceObservations',()=>{

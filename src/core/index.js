@@ -1,6 +1,7 @@
 // DSH adapter for the engine-independent parts of ctx-mod 0.2.0 (MIT; see ported/LICENSE).
 // No LLM, shell commands, git, provider, credentials, or network use.
 import path from 'node:path';
+import {unconfirmedCommand} from './shell-proof.js';
 import { DEFAULTS, estimateTokens, isRelay } from './ported/types.js';
 import { renderHome, renderEntry, renderEntries, renderQueryResult, stamp, tasksOf, validate } from './ported/ledger.js';
 import { extractDecisions, renderDecisions, userSentences, quotedSpans, maskQuoted, decisionTextKey, NEGATIVE_REPLY } from './ported/decisions.js';
@@ -234,6 +235,10 @@ export async function prepareEntry(input,s) {
   if(Array.isArray(input?.evidence)&&input.evidence.length>100)errs.push('完成证据每条最多 100 项，请使用具体证明完成的记录。');
   if(input && ['next_step','dead_ends','done_when','superseded_by'].some(k=>typeof input[k]==='string' && input[k].length>2000)) errs.push('下一步、完成条件、失败路径或替代任务名称过长（每项最多 2000 字符）。');
   if(input?.status==='done' && Array.isArray(input?.evidence)) {
+    for(const id of new Set(input.evidence)){
+      const r=ctx.history(id);
+      if(r&&toolRow(r)&&!r.isError&&unconfirmedCommand(r))errs.push('evidence #'+id+' 没有证明命令或后台作业已成功完成；请用成功的终态结果。失败、仍在运行或未确认的结果可用于记录受阻。');
+    }
     if(input.evidence.some(id=>{const r=ctx.history(id);return r && (!toolRow(r)||r.isPtcContainer===true)})) errs.push('完成证据不能引用插件自己的工具或后台消息。');
   }
   if(errs.length) throw new Error(errs.join('\n'));

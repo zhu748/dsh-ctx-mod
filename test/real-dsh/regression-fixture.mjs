@@ -153,6 +153,15 @@ class Adapter extends LlmAdapter{
       result('tail-book',last);yield* out('Initial findings: '+('item inspected. '.repeat(650))+'ASSISTANT_FINAL_DISPOSITION');return
     }
     if(plan.phase==='replyTailProbe'){yield* out('TAIL_RECOVERY_CHECKED');return}
+    if(plan.phase==='shellProof'){
+      if(normal===1){yield* tool('bash',{command:'printf "long native evidence preview %.0s" {1..80}; exit 17',description:'Check fixture exit status'});return}
+      if(normal===2){result('shell-observed-failure',last);yield* tool('ctx_history',{action:'search',tool:'bash',query:'exit 17'});return}
+      if(normal===3){const id=idOf(textOf(last));trace({kind:'shell-error-id',id});yield* tool('ctx_ledger_append',book({task_id:'failed-command',status:'done',evidence:[id]}));return}
+      if(normal===4){result('shell-failure-book',last);yield* tool('bash',{command:'printf COMMAND_CONFIRMED_OK',description:'Check successful fixture'});return}
+      if(normal===5){result('shell-observed-success',last);yield* tool('ctx_history',{action:'search',tool:'bash',query:'COMMAND_CONFIRMED_OK'});return}
+      if(normal===6){yield* tool('ctx_ledger_append',book({task_id:'successful-command',status:'done',evidence:[idOf(textOf(last))]}));return}
+      result('shell-success-book',last);yield* out('SHELL_PROOF_DONE');return
+    }
     if(plan.phase==='sourceSeed'){
       if(normal===1){yield* ptc('for(const file_path of ["empty-source.js","missing-source.js","long-source.js"]) await tools.read({file_path});');return}
       if(normal===2){yield* ptc(probe('ctx_ledger_append',book({anchors:[{path:'empty-source.js',match:'EMPTY_OLD_MARKER'},{path:'missing-source.js',match:'MISSING_OLD_MARKER'},{path:'long-source.js',match:'LONG_OLD_MARKER'}]})));return}

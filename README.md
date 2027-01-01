@@ -111,7 +111,7 @@ dsh --profile headless --patch $control --session-id $sessionId '/ctx-mod json'
 
 ## 模型如何接着干
 
-- **`ctx_ledger_append`**：阶段结束、新要求、生效的决定、文件修改和验证之后记一笔。使用稳定的 `task_id`；`in_progress` 要写或继承 `next_step`；`done` 需要本任务起点之后真实、非错误的工具结果编号。可存 `done_when`、`dead_ends`、证据、`request_ref`、编辑锚点与替代关系。
+- **`ctx_ledger_append`**：阶段结束、新要求、生效的决定、文件修改和验证之后记一笔。使用稳定的 `task_id`；`in_progress` 要写或继承 `next_step`；`done` 需要本任务起点之后真实、非错误的工具结果编号。DSH 的 Bash/PowerShell 即使非零退出也可能不报工具错误；命令非零退出、被中断或后台仍在运行的结果，都不能当作 `done` 的成功证据，但可以用于记录 `blocked`。可存 `done_when`、`dead_ends`、证据、`request_ref`、编辑锚点与替代关系。
 - **`ctx_ledger_read`**：首页看活跃任务与请求；`view:"current"` 看本窗口，`view:"archive:1"` 看第 1 窗；按任务 ID 或 `#L12` 精确查看条目；`view:"tasks"` 和 `view:"decisions"` 分别分页列任务/决定，按返回的 offset 查剩余内容。
 - **`ctx_history`**：用 `{"action":"search","query":"error","role":"tool"}` 得到编号；再用 `{"action":"read","id":123,"field":"input"}` 读取该次完整命令参数，或 `field:"text"` 取输出。编号是**当前会话**的 DSH 原始事件 seq（允许不连续），不是示例中的固定 123。宿主若在不同已结算步骤中复用工具 call ID，按实际调用实例及原事件编号定位，不把旧参数和新结果混起来。搜索可按工具、文件、角色、窗口及后台来源 `door` 限定，支持 PTC 内层调用、公开失败字段；长历史用持久化候选检索索引加精确匹配，Unicode 原文（包括异常 UTF-16 字符与 NUL）提供可回查表示；`allWindows:true` 查全部窗口，`beforeId` 翻搜索页。默认查最近三窗，没有命中再向前；命中会报告实际字段与偏移，可直接用 `offset` 分页读原文（UTF-16 偏移）。`raw` 是经过滤的宿主消息内容块，不是未经筛选的模型流或私有工具元数据。
 - **`ctx_image`**：历史图片列表 `{"action":"list"}`，回看 `{"action":"read","id":123,"index":1}`（1-based 图序，id 为实际原始事件编号）。PTC 中可用 `inspect((await tools.ctx_image({action:"read",id:123,index:1})).image)`。列表返回图片来源与有限元数据，回看的结果是 DSH 原生图片内容块。它只从本会话已经核验的原始事件召回，不接受任意附件 ID、绝对路径或 base64，不自动把全部图片塞回复用窗口。模型必须支持图片输入；不支持时请切换模型再回看。压缩不增加摘要调用，按需回看会让正常下一次请求包含这张图，可能产生宿主计量的视觉 token。详见[历史图片恢复](docs/IMAGE-RECALL.zh.md)。

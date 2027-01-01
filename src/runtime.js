@@ -12,6 +12,7 @@ import { dirname } from 'node:path'
 import {threadId} from 'node:worker_threads'
 import { createHash } from 'node:crypto'
 import { runHandoffWorker, runImageVerifyWorker, fileIdentity } from './performance/dispatch.js'
+import {commandProofTool,commandProofTailChars} from './core/shell-proof.js'
 const {prepareEntry,buildHandoff,readLedger,coverage,decisions}=core
 const cap = (n,def,max) => Number.isInteger(n)? Math.max(1,Math.min(max,n)):def
 // A second runtime (hot reload, another panel/store handle) is not a
@@ -178,9 +179,18 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
   let estimated=0
   const weigh=bytes=>{if((estimated+=bytes)>320*1024*1024)throw Error('历史或账本快照超过安全内存预算；未换窗，全部来源保留，请按历史编号或 #L 编号分页读取')}
   const h=[],l=[]
+  const proofIds=new Set(mode==='append'&&input.status==='done'&&Array.isArray(input.evidence)?input.evidence:[])
   let lastAssistant,questionReadBudget=8*1024*1024
   for(const raw of query.iterate(...headArgs,...params)){
     const row=rowShape(raw)
+    if(proofIds.has(row.seq)&&row.role==='tool'&&commandProofTool(row.tool)){
+      // Ordinary snapshots only hold the first 300 characters of tool
+      // output. Recover the actual bounded terminal status, even past NUL
+      // or supplementary characters; never infer a clean exit from a head.
+      const size=fieldMeta(db,sid,row.seq,'text')
+      if(!size)throw Error('命令记录缺少已核验的结果长度 #'+row.seq)
+      row.commandProofTail=page(db,sid,row.seq,'text',Math.max(0,size.n16-commandProofTailChars),commandProofTailChars).value
+    }
     if(row.role==='assistant'){
       const m=raw.aMeta&&JSON.parse(raw.aMeta).text
       if(!m)throw Error('助手消息缺少已核验的长度 #'+row.seq)

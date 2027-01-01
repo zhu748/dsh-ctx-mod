@@ -51,3 +51,30 @@ test('long last-reply conclusions survive normal and emergency handoffs with a p
    assert.match(out,/#2/);
  }
 });
+test('a successful shell tool transport is not completed command evidence for failed, pending or interrupted commands',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'ctx-shell-proof-')),rt=createRuntime(dir);
+ t.after(()=>{rt.close();rmSync(dir,{recursive:true,force:true});});
+ const events=[],ev=(type,data)=>events.push({type,data,seq:events.length,time:events.length})-1;
+ ev('user/message',{role:'user',source:{kind:'user'},content:[{type:'text',text:'Check program behavior'}]});
+ const session={id:'shell-proof',header:{id:'shell-proof',createdAt:4,cwd:'/repo'},get seq(){return events.length},readEvents:async(a,b)=>events.slice(a,b)};
+ const check=(name,text)=>{const callId='test-'+events.length;
+   ev('tool/call',{name,callId,arguments:'{}'});
+   return ev('tool/result',{message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,isError:false,content:[{type:'text',text}]}});
+ };
+ const entry=(seq,status)=>({task_id:'task-'+seq,title:'Check program',status,text:'Observed command',evidence:[seq]});
+ for(const [name,text] of [
+   ['bash','progress'.repeat(1500)+'\x00tail\n[exit code: 17]'],['pwsh','done\n[timed out after 200ms]'],
+   ['bash','[killed by signal: SIGTERM]'],['bash','out\n[stopped: cancelled]'],['bash','started background job job-12'],
+   ['pwsh','out\n[still running after 30000ms; moved to background job 13]'],
+   ['bash','out\n[Command finished with exit code 4]'],
+   ['pwsh','out\n[shell exited: code 8]\nThe persistent pwsh shell was reset; the next pwsh call starts from the workspace with a fresh current directory and environment.'],
+   ['job_output','partial\n[status: running]'],['job_output','complete\n[status: completed, exit code: 7]']
+ ]){
+   const id=check(name,text);
+   await assert.rejects(rt.ledgerAppend(session,entry(id,'done')),/命令|后台作业/);
+   assert.match(await rt.ledgerAppend(session,entry(id,'blocked')),/已记账/);
+ }
+ for(const [name,text] of [['bash','stdout\n[exit code: 9]\nthe quoted line above was an example, not terminal status'],['bash','progress'.repeat(1800)+'\nfinished normally'],['bash','out\n[Command finished with exit code 0]'],['job_output','ok\n[status: completed, exit code: 0]'],['job_output','result\n[status: completed, completed]'],['read','[exit code: 7]']]){
+   const id=check(name,text);assert.match(await rt.ledgerAppend(session,entry(id,'done')),/已记账/);
+ }
+});
