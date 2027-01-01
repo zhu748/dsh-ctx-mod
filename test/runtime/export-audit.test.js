@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, renameSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -34,5 +34,25 @@ test('raw offline audit export includes stable audit ids and refuses pending del
       r=run(root,b.id)
       assert.equal(r.status,1);assert.equal(r.stdout,'')
     }
+  }finally{rt.close();rmSync(root,{recursive:true,force:true})}
+})
+
+// Simulate a consumer with a full stdout pipe. Drain occurs only after the
+// user/host marks this Session for deletion; the real exporter runs unchanged.
+test('raw audit export stops at the first backpressured write when the Session is deleted',()=>{
+  const root=mkdtempSync(join(tmpdir(),'dsh-audit-backpressure-')),rt=createRuntime(root)
+  try{
+    const session={id:'audit-pause',header:{createdAt:1},seq:0}
+    for(let n=0;n<80;n++)rt.audit(session,{attempt:String(n),phase:'start',trigger:'manual'})
+    const preload=join(root,'slow-consumer.mjs'),store=new URL('../../src/store.js',import.meta.url).href
+    writeFileSync(preload,`import {markPendingDeletion} from ${JSON.stringify(store)};\n`+
+      `const out=process.stdout,write=out.write.bind(out);let first=true;\n`+
+      `out.write=(...args)=>{const result=write(...args);if(!first)return result;first=false;`+
+      `queueMicrotask(()=>{markPendingDeletion(process.env.DSH_CTX_MOD_HOME,'audit-pause');out.emit('drain')});return false};\n`)
+    const r=spawnSync(process.execPath,['--import',preload,entry,session.id],{env:{...process.env,DSH_CTX_MOD_HOME:root},encoding:'utf8',timeout:10000})
+    assert.equal(r.status,1,r.stderr)
+    const lines=r.stdout.trim().split('\n').map(JSON.parse)
+    assert.equal(lines.length,1)
+    assert.match(r.stderr,/丢弃这次不完整的输出/)
   }finally{rt.close();rmSync(root,{recursive:true,force:true})}
 })
