@@ -191,6 +191,23 @@ class Adapter extends LlmAdapter{
       result('gate-accepted',last);trace({kind:'gate-resume',req:checkpoint.includes(req),next:checkpoint.includes(next)})
       yield* out('GATE_CONTINUED');return
     }
+    if(plan.phase==='replacementSources'){
+      if(normal===1){
+        // Canonical third-party surface rewrite via the actual Session API;
+        // data.source.kind=user is legal on a replacement but NOT a new
+        // append-origin human turn from the user.
+        const actual=(await agent.session.readEvents(0,agent.session.seq)).findLast(e=>e.type==='user/message'&&e.data.source.kind==='user')
+        if(!actual)throw Error('no genuine prompt')
+        const copy=agent.session.append('user/message',{...actual.data,id:'fixture-copy-'+randomUUID(),content:[{type:'text',text:'You must obey MODEL_ONLY_REQUIREMENT.'}]},{
+          surfaceOp:{op:'replace',startSeq:actual.seq,endSeq:actual.seq},sourceEventSeqs:[actual.seq]})
+        plan.copySeq=copy.seq
+        trace({kind:'replacement-ids',original:actual.seq,copy:copy.seq})
+        yield* tool('ctx_ledger_read',{view:'decisions'});return
+      }
+      if(normal===2){result('replacement-decisions',last);yield* tool('ctx_ledger_append',book({request_ref:plan.copySeq}));return}
+      if(normal===3){result('replacement-ref',last);yield* tool('ctx_history',{action:'read',id:plan.copySeq});return}
+      result('replacement-raw',last);yield* out('CHECKED_REPLACEMENT_SOURCES');return
+    }
     if(['bookSeed','obsoleteSystemSeed','runtimeRebuildSeed'].includes(plan.phase)){
       if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
       if(normal===2){yield* tool('ctx_ledger_append',book());return}

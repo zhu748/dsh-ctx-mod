@@ -674,6 +674,16 @@ await test('overflowChain',()=>{
 // disk prefix ending directly after the assistant proposal (no tool/call).
 // Preserve the complete fixture and its original archive as evidence.
 if(process.env.CASES===undefined)cases.add('unstartedRecovery')
+if(process.env.CASES===undefined)cases.add('replacementSources')
+await test('replacementSources',()=>{
+  const flow=run('replacementSources','You must preserve REAL_ORIGINAL_REQUIREMENT.')
+  const ids=traceKind(flow,'replacement-ids')[0];assert.ok(ids.copy>ids.original)
+  const decisions=sample(flow,'replacement-decisions');assert.match(decisions,/REAL_ORIGINAL_REQUIREMENT/);assert.doesNotMatch(decisions,/MODEL_ONLY_REQUIREMENT/)
+  assert.match(sample(flow,'replacement-ref'),/不存在|记账失败/)
+  assert.match(sample(flow,'replacement-raw'),/派生替换[^\n]+\nYou must obey MODEL_ONLY_REQUIREMENT/)
+  assert.equal(traceKind(flow,'request').filter(r=>r.purpose!=='conversation').length,0)
+  return {original:ids.original,copy:ids.copy,derivedDecisions:0,ledgerRefRejected:true,derivedRawReadable:true}
+})
 await test('unstartedRecovery',()=>{
   run('bookSeed','Read and book the coding task. UTC timestamps are mandatory.',{commands:['/ctx-mod threshold 95%']})
   const file=join(home,'sessions',readdirSync(join(home,'sessions'),{recursive:true}).find(s=>s.endsWith(sid+'/session.v4.jsonl')))

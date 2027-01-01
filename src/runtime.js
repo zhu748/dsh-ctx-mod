@@ -131,20 +131,43 @@ async function verifiedImage(db,session,sid,id,index,birth,signal){
   if(!hash||workerHash!==undefined&&workerHash!==hash)throw Error('历史图片来源指纹已改变')
   return {id,index,ref:structuredClone(img.ref),witness:{sid,birth,identity:fileIdentity(db.location()),id,index,hash}}
 }
+// Official DSH human transcript uses append-origin messages. A replacement can
+// legally carry source.kind=user (or a relay) but it is a model-surface copy,
+// not the person speaking again. v2+ already journaled its lineage: enforce
+// this at read time without rewriting any existing raw history or ledger.
+const originalRow=alias=>'NOT EXISTS (SELECT 1 FROM replacement_sources x WHERE x.sid='+alias+'.sid AND x.seq='+alias+'.seq)'
+const copyCache=new WeakMap()
+function hasCopiedMessages(db,sid){
+  // Most histories contain only system rewrites, prunes and compact
+  // checkpoints. Check new lineage once, not every historical replacement
+  // on each ordinary search. Both source tables commit with the cursor.
+  const top=sql(db,'SELECT max(seq) n FROM replacement_sources WHERE sid=?').get(sid).n
+  if(top==null)return false
+  let cache=copyCache.get(db);if(!cache){cache=new Map();copyCache.set(db,cache)}
+  const prev=cache.get(sid)
+  if(prev&&top>=prev.top&&(prev.yes||top===prev.top))return prev.yes
+  const yes=!!sql(db,"SELECT 1 FROM replacement_sources x CROSS JOIN history h ON h.sid=x.sid AND h.seq=x.seq WHERE x.sid=? AND x.seq>? AND h.role IN ('user','assistant') LIMIT 1").get(sid,prev&&prev.top<top?prev.top:-1)
+  if(cache.size>=64)cache.delete(cache.keys().next().value)
+  cache.set(sid,{top,yes});return yes
+}
+const citesReplacement=(db,sid,entry)=>[entry.request_ref,...(Array.isArray(entry.evidence)?entry.evidence:[])].some(
+  seq=>int(seq)&&sql(db,'SELECT 1 FROM replacement_sources WHERE sid=? AND seq=?').get(sid,seq))
 function snapshot(db,sid,extra={},mode='all',input={}) {
   const s=state(db,sid),where=['h.sid=?'],params=[sid];let prefix='',source=from,headArgs=[]
+  const copies=hasCopiedMessages(db,sid),orig=copies?' AND '+originalRow('history'):''
+  if(copies)where.push(originalRow('h'))
   if(int(extra.throughSeq)){where.push('h.seq<=?');params.push(extra.throughSeq)}
   if(mode==='append'){
     // No need to load unrelated command output just to validate one ledger
     // entry. Keep explicit references, the latest person and actual relay,
     // bounded file candidates when needed, and the final source watermark.
     const ids=[input.request_ref,...(Array.isArray(input.evidence)?input.evidence:[])].filter(int).slice(0,101)
-    const sets=["SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=1",
-      "SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=0 AND origin IN ("+RELAY_ORIGIN_NAMES.map(()=>'?').join(',')+")",
+    const sets=["SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=1"+orig,
+      "SELECT max(seq) FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=0 AND origin IN ("+RELAY_ORIGIN_NAMES.map(()=>'?').join(',')+")"+orig,
       // Legacy unclassified rows may only be attributable by their original
       // coordinator wrapper; retain those exceptional candidates for isRelay.
       "SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND person=0 AND origin='unclassified' AND door=''",
-      "SELECT max(seq) FROM history WHERE sid=?"]
+      "SELECT max(seq) FROM history WHERE sid=?"+orig]
     headArgs=[sid,sid,...RELAY_ORIGIN_NAMES,sid,sid]
     if(Array.isArray(input.anchors)&&input.anchors.length){
       sets.push("SELECT seq FROM history INDEXED BY history_tool WHERE sid=? AND tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor')");headArgs.push(sid)
@@ -218,10 +241,17 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
     weigh(640+2*((row.text?.length??0)+(row.args?.length??0)+(row.input?.length??0)+(row.path?.length??0)+(row.callId?.length??0)))
     h.push(row)
   }
+  let ledgerRows=0
   for(const r of sql(db,'SELECT entry FROM ledger WHERE sid=? ORDER BY num').iterate(sid)){
-    weigh(320+r.entry.length*4);l.push(JSON.parse(r.entry))
+    ++ledgerRows
+    weigh(320+r.entry.length*4);const entry=JSON.parse(r.entry)
+    // Only exact #L inspection reads a legacy entry that cites a
+    // replacement. No ordinary view, coverage check or later task update
+    // should take its claims as verified. Never renumber its durable id.
+    if(copies&&citesReplacement(db,sid,entry))continue
+    l.push(entry)
   }
-  const revoked=[...sql(db,'SELECT seq FROM revocations WHERE sid=?').all(sid).map(r=>r.seq),...sql(db,'SELECT id FROM decision_revoked WHERE sid=?').all(sid).map(r=>r.id)]
+  const revoked=[...sql(db,'SELECT seq FROM revocations WHERE sid=?').all(sid).map(r=>r.seq),...sql(db,'SELECT id FROM decision_revoked d WHERE sid=?'+(copies?' AND NOT EXISTS(SELECT 1 FROM replacement_sources x WHERE x.sid=d.sid AND x.seq=d.correction)':'')).all(sid).map(r=>r.id)]
   const visibleIds=new Set(h.map(r=>r.seq));let remaining=24*1024*1024
   const readHistory=async(row,{field='text',maxChars=8*1024*1024}={})=>{
     const col=Object.hasOwn(fieldMap,field)?fieldMap[field]:null
@@ -230,7 +260,7 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
     if(!m || m.n16>Math.min(maxChars,remaining,8*1024*1024))return null
     const value=fieldValue(db,sid,row.seq,col,field,m);if(typeof value!=='string')return null;remaining-=value.length;return value
   }
-  return {...extra,ledger:l,history:h,window:s.win,revoked,readHistory}
+  return {...extra,ledger:l,history:h,window:s.win,revoked,readHistory,copies,ledgerRows}
 }
 function page(db,sid,seq,field,start,limit) {
   const col=fieldMap[field], m=fieldMeta(db,sid,seq,field)
@@ -305,11 +335,11 @@ export function handoffRevision(db,sid){
 // on new work (the assistant may be calling our bookkeeping tool itself).
 // Stop at the first subsequent substantive observation, NOT merely the next
 // human message. Refuse unknown shapes rather than claiming their provenance.
-async function nextRetainedWork(db,sid,cutoff){
+async function nextRetainedWork(db,sid,cutoff,copies){
   const names=['ctx_ledger_append','ctx_ledger_read','ctx_history','ctx_context','ctx_decision_revoke','ctx_image']
   const marks=names.map(()=>'?').join(',')
   const query=sql(db,`SELECT seq,role,CASE WHEN role='assistant' AND substr(body,1,10)='[tool-call' THEN substr(raw,1,32769) END raw
-    FROM history WHERE sid=? AND seq>? AND NOT (role='tool' AND tool IN (${marks})) ORDER BY seq LIMIT 32`)
+    FROM history WHERE sid=? AND seq>? ${copies?' AND '+originalRow('history'):''} AND NOT (role='tool' AND tool IN (${marks})) ORDER BY seq LIMIT 32`)
   let at=cutoff
   for(;;){
     const rows=query.all(sid,at,...names)
@@ -362,7 +392,7 @@ export async function renderInDb(db,sid,option={}){
   // A ledger after the selected assistant message is valid if there was no
   // retained later human request. Its tool completion itself may be retained.
   if(int(cutoff)){
-    const next=option.hasRetained?await nextRetainedWork(db,sid,cutoff):sql(db,"SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND seq>? ORDER BY seq LIMIT 1").get(sid,cutoff)?.seq
+    const next=option.hasRetained?await nextRetainedWork(db,sid,cutoff,snap.copies):sql(db,"SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND seq>?"+(snap.copies?' AND '+originalRow('history'):'')+' ORDER BY seq LIMIT 1').get(sid,cutoff)?.seq
     snap.throughSeq=next==null?undefined:next-1
     if(option.hasRetained){
       // Keep a bookkeeping timestamp after the cut, not *evidence* or a
@@ -407,6 +437,7 @@ export async function searchInDb(db,sid,s,input,opts={}){
         }else clauses.push(fallback)
         args.push(...searchFields.map(()=>needle))
       }
+      if(hasCopiedMessages(db,sid))clauses.push(originalRow('h'))
       for(const k of ['role','tool','door']) if(input[k]){clauses.push('h.'+k+'=?');args.push(input[k])}
       if(!input.door){clauses.push("(h.door IN ('','assistant-attempt',"+RELAY_ORIGIN_NAMES.map(()=>'?').join(',')+") OR d.transport='ptc-unsettled') AND COALESCE(d.transport,'')<>'derived'");args.push(...RELAY_ORIGIN_NAMES)}
       if(!input.tool)clauses.push("h.tool NOT IN ('ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_decision_revoke','ctx_image')")
@@ -542,8 +573,10 @@ export function createRuntime(root) {
       if(!cached||cached.top!==top||cached.birth!==s.birth){
         // Compute from one stable ledger prefix. The CTE retains only latest
         // entry numbers, not task text, anchors, command output or evidence.
-        const {n}=sql(db,`WITH latest AS (SELECT max(num) num FROM ledger
-          WHERE sid=? AND num<=? GROUP BY json_extract(entry,'$.task_id'))
+        const copies=hasCopiedMessages(db,sid)
+        const {n}=sql(db,`WITH latest AS (SELECT max(num) num FROM ledger l0
+          WHERE sid=? AND num<=? ${copies?`AND NOT EXISTS(SELECT 1 FROM replacement_sources x WHERE x.sid=l0.sid AND x.seq=json_extract(l0.entry,'$.request_ref'))
+          AND NOT EXISTS(SELECT 1 FROM json_each(l0.entry,'$.evidence') e JOIN replacement_sources x ON x.sid=l0.sid AND x.seq=e.value)`:''} GROUP BY json_extract(entry,'$.task_id'))
           SELECT count(*) n FROM latest JOIN ledger l ON l.sid=? AND l.num=latest.num
           WHERE json_extract(l.entry,'$.status') IN ('in_progress','blocked')`).get(sid,top,sid)
         cached={top,birth:s.birth,n}
@@ -609,9 +642,10 @@ export function createRuntime(root) {
             opts.signal?.throwIfAborted();assertActive(db,sid)
             if(session.id!==sid||session.header?.createdAt!==s.birth)throw sessionIdentityError()
             const last=sql(db,'SELECT MAX(num) n FROM ledger WHERE sid=?').get(sid).n??0
-            if(last!==snap.ledger.length || state(db,sid).win!==snap.window||state(db,sid).cursor!==cursor)return false
+            if(last!==snap.ledgerRows || state(db,sid).win!==snap.window||state(db,sid).cursor!==cursor)return false
             // The live host may append after this associated snapshot. Such
             // results keep larger seq IDs, and will be unbooked on next use.
+            if(snap.copies)entry.seq=last+1 // a filtered legacy row still owns its old id
             sql(db,'INSERT INTO ledger VALUES (?,?,?)').run(sid,entry.seq,JSON.stringify(entry));return true
           })
           if(wrote){opts.signal?.throwIfAborted();return '已记账 #L'+entry.seq+' · '+entry.task_id+' · '+entry.status+'（窗口 '+entry.window+'）'}
@@ -656,7 +690,8 @@ export function createRuntime(root) {
         if(!Object.hasOwn(fieldMap,field)||!int(input.id))throw Error('read 需要 id 和有效 field: text/input/raw/error/path')
         if(input.id>=s.cursor)throw Error('本会话历史编号尚未得到宿主校验 #'+input.id)
         const start=input.offset??0,part=page(db,sid,input.id,field,start,cap(input.limit,4000,8192));assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted()
-        return '#'+input.id+' '+field+' ['+start+','+part.end+')/'+part.total+(part.end<part.total?'；下一页 offset='+part.end:'；完')+'\n'+part.value
+        const derived=sql(db,'SELECT 1 FROM replacement_sources WHERE sid=? AND seq=?').get(sid,input.id)
+        return '#'+input.id+' '+field+(derived?'（宿主派生替换，非原始发言或执行证据）':'')+' ['+start+','+part.end+')/'+part.total+(part.end<part.total?'；下一页 offset='+part.end:'；完')+'\n'+part.value
       }
       if(input.action!=='search')throw Error('action 必须为 search 或 read')
       const heavy=input.query&&sql(db,'SELECT long_field FROM field_index_cursor WHERE sid=?').get(sid)?.long_field===1
