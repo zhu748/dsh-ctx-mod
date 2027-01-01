@@ -268,17 +268,26 @@ test('long stale worker error is fenced after concurrent ledger mutation (no fal
  // Log-only events force the worker path without materializing a huge string.
  for(let i=1;i<8200;i++)s.add('step/start',{})
  await r.sync(s)
- const cross=new DatabaseSync(join(dir,'state.sqlite'));t.after(()=>cross.close())
+ const cross=new DatabaseSync(join(dir,'state.sqlite'))
  const result=r.handoff(s,{trigger:'pressure',budget:1200})
  // Host session lock is per process; this append represents another writer
  // changing the durable ledger revision while the read-only worker runs.
- const mutation=new Promise(resolve=>setImmediate(()=>{
-   cross.prepare('INSERT INTO ledger VALUES (?,?,?)').run(s.id,1,JSON.stringify({...entry,seq:1,ts:Date.now(),window:1,request_ref:0,through:0}))
-   resolve()
+ const mutation=new Promise((resolve,reject)=>setImmediate(()=>{
+   try{
+     cross.prepare('INSERT INTO ledger VALUES (?,?,?)').run(s.id,1,JSON.stringify({...entry,seq:1,ts:Date.now(),window:1,request_ref:0,through:0}))
+     resolve()
+   }catch(e){reject(e)}
  }))
- await assert.rejects(result,e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/改变|更改|变更/.test(e.message))
- await mutation
- assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+ try{
+   await assert.rejects(result,e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/改变|更改|变更/.test(e.message))
+   await mutation
+   assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+ }finally{
+   // The setup hook removes the directory before later after hooks run.
+   // Windows cannot unlink the SQLite database while this second handle is open.
+   await Promise.allSettled([result,mutation])
+   cross.close()
+ }
 })
 test('concurrent writer cannot advance an unrelated same-length host prefix without verification',async t=>{
  const {r,dir}=setup(t),a=Session(),b=Session()
