@@ -1,5 +1,5 @@
 // Local durability, host-log projection and policy gates. Only the host engine replaces messages.
-import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity } from './store.js'
+import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity, sessionBinding, deletedSessionError } from './store.js'
 import * as core from './core/index.js'
 import {searchMask} from './search-index.js'
 import { dirname } from 'node:path'
@@ -14,7 +14,7 @@ const int = n => Number.isSafeInteger(n)&&n>=0
 const ownTool=t=>typeof t==='string'&&['ctx_history','ctx_context','ctx_ledger_read','ctx_ledger_append','ctx_decision_revoke'].includes(t)
 const terminal=new Set(['success','failure','interrupted','recovered','no-change','skipped','error'])
 const from='history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq'
-const rowShape = r => ({seq:r.seq,ts:r.ts,window:r.win,role:r.role,text:r.body,isPerson:r.person===1,origin:r.origin,
+const rowShape = r => ({seq:r.seq,ts:r.ts,window:r.win,role:r.role,text:r.body instanceof Uint8Array?Buffer.from(r.body).toString('utf16le'):r.body,isPerson:r.person===1,origin:r.origin,
   tool:r.tool||undefined,input:r.input||undefined,args:r.args||undefined,path:r.path||undefined,isError:r.err===1||r.transport==='ptc-unsettled',
   callId:r.callid?(r.tool==='run_code'&&r.nativeStart!=null?r.callid+'@'+r.nativeStart:r.callid):undefined,door:r.transport==='derived'?'derived':r.transport==='ptc-unsettled'?undefined:r.door||undefined,transport:r.transport||'native',
   rootCallId:r.rootcall?(r.ptcRootStart!=null?r.rootcall+'@'+r.ptcRootStart:r.rootcall):undefined,parentCallId:r.parentcall||undefined,subCallId:r.subcall||undefined,
@@ -55,7 +55,7 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
   // File read contents are fetched on demand by the renderer, not embedded in
   // every in-memory snapshot. Assistant text gets a bounded preview; user
   // requests are retained in full for deterministic decision extraction.
-  const h=sql(db,prefix+`SELECT h.seq,h.ts,h.win,h.role,h.person,h.origin,h.door,h.tool,h.path,h.err,h.callid,
+  const query=sql(db,prefix+`SELECT h.seq,h.ts,h.win,h.role,h.person,h.origin,h.door,h.tool,h.path,h.err,h.callid,
     d.transport,d.parentcall,d.rootcall,d.subcall,
     CASE WHEN h.tool='run_code' THEN COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
         (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) END nativeStart,
@@ -66,10 +66,23 @@ function snapshot(db,sid,extra={},mode='all',input={}) {
         (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM ptc_occurrence p WHERE p.sid=h.sid AND p.rootstart=COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
         (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NULL) THEN 1 ELSE 0 END container,
-    CASE WHEN h.role='user' THEN h.body WHEN h.role='assistant' THEN substr(h.body,1,2400) ELSE substr(h.body,1,300) END body,
+    CASE WHEN h.role='user' THEN COALESCE((SELECT bytes FROM field_utf16 WHERE sid=h.sid AND seq=h.seq AND field='text'),h.body) WHEN h.role='assistant' THEN substr(h.body,1,2400) ELSE substr(h.body,1,300) END body,
     CASE WHEN h.tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor') THEN substr(h.args,1,32768) ELSE substr(h.args,1,300) END args,
-    substr(h.args,1,300) input FROM ${source} WHERE ${where.join(' AND ')} ORDER BY h.seq`).all(...headArgs,...params).map(rowShape)
-  const l=sql(db,'SELECT entry FROM ledger WHERE sid=? ORDER BY num').all(sid).map(r=>JSON.parse(r.entry))
+    substr(h.args,1,300) input FROM ${source} WHERE ${where.join(' AND ')} ORDER BY h.seq`)
+  // Keep a hard envelope at every session size. A handful of huge human
+  // inputs or many long ledger entries can exceed it without 250k events.
+  // Iterate to avoid first materializing two complete arrays on the heap.
+  let estimated=0
+  const weigh=bytes=>{if((estimated+=bytes)>320*1024*1024)throw Error('历史或账本快照超过安全内存预算；未换窗，全部来源保留，请按历史编号或 #L 编号分页读取')}
+  const h=[],l=[]
+  for(const raw of query.iterate(...headArgs,...params)){
+    const row=rowShape(raw)
+    weigh(640+2*((row.text?.length??0)+(row.args?.length??0)+(row.input?.length??0)+(row.path?.length??0)+(row.callId?.length??0)))
+    h.push(row)
+  }
+  for(const r of sql(db,'SELECT entry FROM ledger WHERE sid=? ORDER BY num').iterate(sid)){
+    weigh(320+r.entry.length*4);l.push(JSON.parse(r.entry))
+  }
   const revoked=[...sql(db,'SELECT seq FROM revocations WHERE sid=?').all(sid).map(r=>r.seq),...sql(db,'SELECT id FROM decision_revoked WHERE sid=?').all(sid).map(r=>r.id)]
   const visibleIds=new Set(h.map(r=>r.seq));let remaining=24*1024*1024
   const readHistory=async(row,{field='text',maxChars=8*1024*1024}={})=>{
@@ -86,7 +99,7 @@ function page(db,sid,seq,field,start,limit) {
   if(!m)throw Error('本会话没有可读的历史 #'+seq)
   if(!int(start)||start>m.n16)throw Error('offset 超出本条字段的范围')
   let v,offset
-  if(m.unpaired){
+  if(m.unpaired||m.binary){
     const row=sql(db,'SELECT substr(bytes,?,?) bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(start*2+1,(limit+2)*2,sid,seq,field)
     if(!row)throw Error('精确 UTF-16 字段缺失 #'+seq)
     v=Buffer.from(row.bytes).toString('utf16le');offset=0
@@ -108,11 +121,27 @@ function cpTo16(db,sid,seq,field,cp){
   const col=fieldMap[field]
   const m=fieldMeta(db,sid,seq,field)
   if(!m||cp<=0)return 0
-  if(m.nul || m.n16<=8192)return Array.from(fieldValue(db,sid,seq,col,field,m)).slice(0,cp).join('').length
+  // Count on a bounded UTF-16 view, not Array.from(entireMultiMiBField).
+  function advance(v,start,count){
+    let i=start
+    while(count-->0&&i<v.length)i+=v.codePointAt(i)>0xffff?2:1
+    return i-start
+  }
+  if(m.n16<=8192)return advance(fieldValue(db,sid,seq,col,field,m),0,cp)
   const mark=sql(db,'SELECT pos16,cp FROM field_mark WHERE sid=? AND seq=? AND field=? AND cp<=? ORDER BY cp DESC LIMIT 1').get(sid,seq,field,cp)
   const any=mark||sql(db,'SELECT 1 FROM field_mark WHERE sid=? AND seq=? AND field=? LIMIT 1').get(sid,seq,field)
   if(!any)return cp
   const origin=mark??{pos16:0,cp:0}
+  if(m.nul){
+    if(m.binary||m.unpaired){
+      const n=cp-origin.cp,row=sql(db,'SELECT substr(bytes,?,?) bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(origin.pos16*2+1,n*4,sid,seq,field)
+      if(!row)throw Error('精确 UTF-16 字段缺失 #'+seq)
+      return origin.pos16+advance(Buffer.from(row.bytes).toString('utf16le'),0,n)
+    }
+    // Legacy v3 NUL text lacks binary paging. Read it once without allocating
+    // an array per character, and walk only from the nearest stored mark.
+    return origin.pos16+advance(fieldValue(db,sid,seq,col,field,m),origin.pos16,cp-origin.cp)
+  }
   const v=sql(db,'SELECT substr('+col+',?,?) AS val FROM '+from+' WHERE h.sid=? AND h.seq=?').get(origin.cp+1,cp-origin.cp,sid,seq)?.val
   return origin.pos16+(v?.length??0)
 }
@@ -185,7 +214,19 @@ export async function renderInDb(db,sid,option={}){
     isMidTurn:option.isMidTurn,throughSeq:cutoff,emergency:option.emergency===true})
   // A ledger after the selected assistant message is valid if there was no
   // retained later human request. Its tool completion itself may be retained.
-  if(int(cutoff)){const next=sql(db,"SELECT MIN(seq) seq FROM history WHERE sid=? AND person=1 AND seq>?").get(sid,cutoff)?.seq;snap.throughSeq=next==null?undefined:next-1}
+  if(int(cutoff)){
+    const next=sql(db,"SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user' AND seq>? ORDER BY seq LIMIT 1").get(sid,cutoff)?.seq
+    snap.throughSeq=next==null?undefined:next-1
+    if(next!=null){
+      // A retained newer prompt (human, relay or host background) and its
+      // derived ledger must not be injected into an earlier checkpoint.
+      // Coverage alone is not enough: the renderer uses this same ledger.
+      // Legacy entries lacking a through witness remain in ctx_ledger_read;
+      // they cannot authorize or populate this ambiguous partial handoff.
+      snap.ledger=snap.ledger.filter(e=>int(e.through)&&e.through<next&&
+        (!int(e.request_ref)||e.request_ref<next)&&(!Array.isArray(e.evidence)||e.evidence.every(id=>int(id)&&id<next)))
+    }
+  }
   const c=coverage(snap),strict=['model','model-request','manual','user'].includes(option.trigger)
   const stale=!c.fresh||c.steps>(strict?5:25)||(strict&&c.unbookedWrites.length>0)
   if(option.requireStale===true&&!stale)throw Error('账本已更新，请重试正常模板；不需要调用摘要模型')
@@ -197,16 +238,16 @@ export function createRuntime(root) {
   const locked=new Map(),bad=new Map(),live=new Set(),deleting=new Set()
   const store=()=>{if(db){assertStoreIdentity(db);return db}return db=openStore(root??defaultRoot())}
   async function serial(s,f) {
-    const k=key(s),old=locked.get(k)??Promise.resolve(),job=old.catch(()=>{}).then(()=>{if(deleting.has(k))throw Error('宿主会话删除处理中，不再使用副本');return f(store(),k)})
+    const k=key(s),old=locked.get(k)??Promise.resolve(),job=old.catch(()=>{}).then(()=>{if(deleting.has(k))throw deletedSessionError();return f(store(),k)})
     locked.set(k,job)
     try{return await job}finally{if(locked.get(k)===job)locked.delete(k)}
   }
-  function writeAudit(sid,e){
+  function writeAudit(sid,e,session){
     if(typeof e.attempt!=='string'||!e.attempt||!e.phase)throw Error('日志缺少 attempt/phase')
     const db=store()
     return tx(db,()=>{
-      if(deleting.has(sid))throw Error('宿主会话删除处理中，不再写副本')
-      assertActive(db,sid)
+      if(deleting.has(sid))throw deletedSessionError()
+      if(session)sessionBinding(db,sid,session.header?.createdAt,true);else assertActive(db,sid)
       if(terminal.has(e.phase)){
         const prior=sql(db,'SELECT a.event FROM audit_final f JOIN audit a ON a.id=f.id WHERE f.sid=? AND f.attempt=?').get(sid,e.attempt)
         if(prior)return JSON.parse(prior.event)
@@ -281,8 +322,15 @@ export function createRuntime(root) {
       }
     },
     deleteSession(sid){return api.removeSessions([sid])},
-    getSettings(session){return {thresholdRatio:store().prepare('SELECT ratio FROM prefs WHERE singleton=1').get()?.ratio??0.8,
-      summaryFallback:session?store().prepare('SELECT enabled FROM session_fallback WHERE sid=?').get(key(session))?.enabled===1:false}},
+    getSettings(session){
+      const db=store(),sid=session?key(session):null
+      if(sid&&deleting.has(sid))throw deletedSessionError()
+      const bound=sid&&sessionBinding(db,sid,session.header?.createdAt)
+      const settings={thresholdRatio:sql(db,'SELECT ratio FROM prefs WHERE singleton=1').get()?.ratio??0.8,
+        summaryFallback:!!bound&&sql(db,'SELECT enabled FROM session_fallback WHERE sid=?').get(sid)?.enabled===1}
+      if(sid)assertActive(db,sid)
+      return settings
+    },
     setSettings(patch={},session) {
       const {thresholdRatio:r,summaryFallback:f,expectedThresholdRatio:er,expectedSummaryFallback:ef}=patch
       if(!Object.hasOwn(patch,'thresholdRatio')&&!Object.hasOwn(patch,'summaryFallback'))throw Error('没有可保存的设置')
@@ -292,6 +340,7 @@ export function createRuntime(root) {
       if(ef!==undefined&&(typeof ef!=='boolean'||!session))throw Error('无效期望回退状态')
       const db=store()
       return tx(db,()=>{
+        if(session)sessionBinding(db,key(session),session.header?.createdAt,true)
         const old=api.getSettings(session)
         if((er!==undefined&&old.thresholdRatio!==er)||(ef!==undefined&&old.summaryFallback!==ef))throw Error('设置在另一客户端已改变，请刷新后重试')
         if(r!==undefined)sql(db,'INSERT INTO prefs VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET ratio=excluded.ratio').run(r)
@@ -323,7 +372,9 @@ export function createRuntime(root) {
         throw Error('并发记账冲突，请重试')
       }catch(e){
         opts.signal?.throwIfAborted()
-        bad.set(sid,s.step);sql(db,'UPDATE sessions SET barrier=? WHERE id=?').run(s.step,sid)
+        if(['CTX_SESSION_IDENTITY_CHANGED','CTX_SESSION_DELETED','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(e.code))throw e
+        tx(db,()=>{sessionBinding(db,sid,session.header?.createdAt);sql(db,'UPDATE sessions SET barrier=? WHERE id=? AND step=?').run(s.step,sid,s.step)})
+        bad.set(sid,s.step)
         throw Error('记账失败，本批压缩已暂停：'+reason(e),{cause:e})
       }
     })},
@@ -432,14 +483,20 @@ export function createRuntime(root) {
       // process or the user while it renders. A stale-coverage error can
       // authorize a paid fallback, so check it with exactly the same fence.
       const fence=()=>{
-        if(deleting.has(sid))throw Error('宿主会话删除处理中，不再使用副本')
+        if(deleting.has(sid))throw deletedSessionError()
         assertActive(db,sid);options.signal?.throwIfAborted()
         if(session.seq!==liveSeq||session.header?.createdAt!==birth||fileIdentity(db.location())!==identity||
           JSON.stringify(handoffRevision(db,sid))!==JSON.stringify(revision))throw Error('生成交接期间宿主历史或账本已变更；未批准换窗，请重试')
       }
       let out
       try{
-        out=s.cursor>=8192
+        // Count bytes of unabridged human/relay text and ledger data even
+        // in very short sessions; tools are bounded previews in snapshot.
+        const heavy=s.cursor>=8192||sql(db,`SELECT
+          (SELECT coalesce(sum(json_extract(f.meta,'$.text[0]')),0)*2 FROM history h INDEXED BY history_role
+           JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.role='user' AND h.seq<=?) +
+          (SELECT coalesce(sum(octet_length(entry)),0) FROM ledger WHERE sid=?) >=262144 AS heavy`).get(sid,cutoff??s.cursor,sid).heavy
+        out=heavy
           ? await runHandoffWorker({file:db.location(),sid,option,expectedRevision:revision,signal:options.signal})
           : await renderInDb(db,sid,option)
       }catch(e){if(e?.code==='CTX_MOD_LEDGER_STALE')fence();throw e}
@@ -466,7 +523,7 @@ export function createRuntime(root) {
       assertActive(db,sid);return true
     })},
     audit(session,e){const sid=key(session),k=guid(sid,e.attempt)
-      const r=writeAudit(sid,e.phase==='start'?{...e,startCursor:session.seq,pid:process.pid}:e)
+      const r=writeAudit(sid,e.phase==='start'?{...e,startCursor:session.seq,pid:process.pid}:e,session)
       if(e.phase==='start')live.add(k)
       else if(terminal.has(e.phase))live.delete(k)
       return r
@@ -479,7 +536,7 @@ export function createRuntime(root) {
       if(opts.beforeId!==undefined&&opts.beforeId!==null&&(!int(opts.beforeId)||opts.beforeId===0))throw Error('无效审计分页 beforeId')
       try{await durableProject(db,session,opts);recover(db,sid)}catch(e){
         // Same-id but different session birth cannot see old metadata.
-        if(state(db,sid)?.birth!==session.header?.createdAt)throw e
+        if(['CTX_SESSION_IDENTITY_CHANGED','CTX_SESSION_DELETED','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(e.code)||key(session)!==sid||state(db,sid)?.birth!==session.header?.createdAt)throw e
         opts.signal?.throwIfAborted();failure=reason(e)
       }
       assertActive(db,sid)

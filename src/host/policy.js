@@ -1,3 +1,5 @@
+import {hostRead} from '../performance/host-read.js';
+
 // DSH routes may change within a session. Never estimate an unknown model's window.
 export function parseThreshold(value) {
   if (typeof value !== 'string' || !/^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(value)) throw Error('阈值格式错误：例如 80% 或 0.8');
@@ -28,6 +30,17 @@ export function routeHeader(previous, selected) {
   const header={...previous,config:next};
   if(Object.keys(defaults).length)header.adapterDefaults=defaults;else delete header.adapterDefaults;
   return header;
+}
+// An attached DSH agent seeds its FIRST request from the live selection and
+// agent.options.maxTokens, even when the session has an older durable header.
+// Only the same running instance inherits its own non-adapter controls.
+export function proposalHeader(previous, route, initial, options={}) {
+  if (!route?.provider || !route?.model) return previous;
+  if (!initial && previous?.config) return routeHeader(previous, route);
+  const {provider,model,reasoningEffort}=route;
+  return {config:{provider,model,...(reasoningEffort!==undefined?{reasoningEffort}:{}),
+    ...(options?.maxTokens!==undefined?{maxTokens:options.maxTokens}:{})},
+    ...(previous?.tools?{tools:previous.tools}:{})};
 }
 // Select a surface-position prefix of answered exchanges. Never split a tool call,
 // include a system message, or consume the newest unanswered prompt/tool results.
@@ -113,18 +126,32 @@ export function causeText(error) {
 // Count settled model requests, not tool calls or every request/header (which
 // is deduplicated by DSH). A checkpoint is the durable replacement user node,
 // not an opening/closing bracket or a failed summary.
-export function modelRequestGate(events, pressure, now=Date.now()) {
-  let settled=0,recent=0;
-  for(const e of events){
-    if(e.type==='assistant/message'||e.type==='assistant/attempt')settled++;
-    else if(e.type==='user/message'&&e.data?.source?.kind==='compact-checkpoint'){
-      if(e.time>now-3600000 && e.time<=now)recent++;
-      settled=0;
+export async function checkModelRequest(session,pressure,signal,now=Date.now()) {
+  // Reverse-fold the two counters without retaining event objects, including
+  // large tool bodies. A checkpoint ends the settled count, not the hour.
+  let settled=0,recent=0,pastCheckpoint=false,end=session.seq,tick=performance.now();
+  while(end>0){
+    signal?.throwIfAborted();
+    const start=Math.max(0,end-512),rows=await hostRead((a,b)=>session.readEvents(a,b),start,end,signal);
+    if(rows.length!==end-start||rows.some((e,i)=>e?.seq!==start+i))throw Error('宿主历史缺口，未批准换窗');
+    for(let i=rows.length-1;i>=0;i--){
+      const e=rows[i];
+      if(e.type==='user/message'&&e.data?.source?.kind==='compact-checkpoint'){
+        pastCheckpoint=true;
+        if(e.time>now-3600000 && e.time<=now && ++recent>=4)
+          throw Error('模型换窗申请被拒：最近一小时已成功换窗至少 4 次（上限 4）');
+      }else if(!pastCheckpoint&&(e.type==='assistant/message'||e.type==='assistant/attempt'))settled++;
     }
+    if(rows[0].time<now-3600000&&(pastCheckpoint||settled>=30))break;
+    end=start;
+    if(end&&performance.now()-tick>=12){await new Promise(resolve=>setImmediate(resolve));tick=performance.now();}
   }
-  if(recent>=4)throw Error('模型换窗申请被拒：最近一小时已成功换窗 '+recent+' 次（上限 4）');
-  const near=Number.isSafeInteger(pressure.thresholdTokens)&&pressure.usedTokens>=pressure.thresholdTokens;
-  if(settled<30&&!near)throw Error('模型换窗申请被拒：当前窗口仅 '+settled+' 次已结算模型请求，须到 30 次，或已达到本模型实际阈值');
+  signal?.throwIfAborted();
+  if(settled>=30)return; // Live pressure is only the early-request exception.
+  const p=typeof pressure==='function'?await pressure():pressure;
+  signal?.throwIfAborted();
+  const near=Number.isSafeInteger(p.thresholdTokens)&&p.usedTokens>=p.thresholdTokens;
+  if(!near)throw Error('模型换窗申请被拒：当前窗口仅 '+settled+' 次已结算模型请求，须到 30 次，或已达到本模型实际阈值');
 }
 export function allowsHostFallback(enabled,error,signal) {
   return enabled===true && error?.code==='CTX_MOD_LEDGER_STALE' && !signal?.aborted;

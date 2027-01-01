@@ -28,7 +28,7 @@ try{
   }
   check()
   reply={ok:true,value}
-}catch(e){reply={ok:false,error:{message:String(e.message??e).slice(0,800),...(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(e.code)?{code:e.code}:{})}}}
+}catch(e){reply={ok:false,error:{message:String(e.message??e).slice(0,800),...(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED','CTX_SESSION_IDENTITY_CHANGED','CTX_SESSION_DELETED'].includes(e.code)?{code:e.code}:{})}}}
 finally{
   try{db?.close()}catch{reply={ok:false,error:{message:'只读交接未能关闭档案，未换窗'}}}
 }

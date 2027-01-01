@@ -10,10 +10,12 @@ const scope=path.dirname(path.dirname(resolver.resolve('@deepseek-ai/dsh-typert-
 const lab=fs.mkdtempSync(path.join(os.tmpdir(),'dsh-ctx-remote-auth-'))
 try{
  fs.mkdirSync(path.join(lab,'node_modules'));fs.symlinkSync(scope,path.join(lab,'node_modules','@deepseek-ai'),'dir')
+ const src=path.join(lab,'src');fs.mkdirSync(src);fs.writeFileSync(path.join(lab,'package.json'),JSON.stringify({type:'module'}))
  const entry=path.join(lab,'remote.mjs')
  if(process.env.DSH_TEST_TARBALL){
-   fs.writeFileSync(entry,cp.execFileSync('tar',['-xOzf',process.env.DSH_TEST_TARBALL,'package/src/panel/remote.js']))
- }else fs.copyFileSync(path.join(__dirname,'../../src/panel/remote.js'),entry)
+   cp.execFileSync('tar',['-xzf',path.resolve(process.env.DSH_TEST_TARBALL),'-C',src,'--strip-components=2','package/src'])
+ }else fs.cpSync(path.join(__dirname,'../../src'),src,{recursive:true})
+ fs.copyFileSync(path.join(src,'panel','remote.js'),entry)
  fs.writeFileSync(path.join(lab,'auth.mjs'),String.raw`
 import assert from 'node:assert/strict'
 import {Context} from '@deepseek-ai/cordis'
@@ -22,6 +24,8 @@ import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import TypertGateway from '@deepseek-ai/dsh-api-gateway'
 import {Peer} from '@deepseek-ai/dsh-client-connection'
 import {CtxModPanelRemote} from './remote.mjs'
+import {createRuntime} from './src/runtime.js'
+import {fileURLToPath} from 'node:url'
 const root=new Context(),seen=[]
 let drift=false
 const check=()=>{if(drift)throw Object.assign(Error('synthetic internal path should not escape'),{code:'CTX_ARCHIVE_IDENTITY_CHANGED'})}
@@ -56,7 +60,27 @@ try {
  await assert.rejects(read(owner),mapped)
  await assert.rejects(logs(owner,42),mapped)
  assert.deepEqual(seen,[['snapshot',agent.id],['page',agent.id,42,20]])
- console.log(JSON.stringify({ownerSnapshotAndPage:true,nonOwnerDefaultDenied:true,nonOwnerEvenWithSyntheticGrantDenied:true,inactiveNeverActivated:true,malformedCursorAndIdentityRejected:true,archiveIdentityDriftMappedBothEndpoints:true},null,2))
+ // Real archive with two runtime connections, local-only synthetic state:
+ // reject the old cache even when a stale host still has an active Agent.
+ const dir=fileURLToPath(new URL('./state',import.meta.url)),db=createRuntime(dir),external=createRuntime(dir)
+ const first={id:agent.id,header:{id:agent.id,createdAt:1},seq:0,readEvents:async()=>[]}
+ try{
+  agent.session=first;await db.sync(first)
+  db.audit(first,{attempt:'synthetic',trigger:'manual',phase:'failure',before:null,after:null,reason:'prior session only'})
+  Object.assign(engine,{
+   ctxModPanelSnapshot:async a=>({...db.getSettings(a.session),auditPage:await db.logsPage(a.session)}),
+   ctxModPanelLogs:async(a,beforeId)=>db.logsPage(a.session,{beforeId}),
+  })
+  assert.equal(JSON.parse(await read(owner)).auditPage.rows[0].reason,'prior session only')
+  assert.equal(JSON.parse(await logs(owner,42)).rows[0].reason,'prior session only')
+  agent.session={...first,header:{...first.header,createdAt:2}}
+  const mismatch=e=>e.code==='ctxModPanel/session-replaced'&&!e.message.includes('prior session only')
+  await assert.rejects(read(owner),mismatch);await assert.rejects(logs(owner,42),mismatch)
+  agent.session=first;await external.removeSessions([first.id])
+  const deleted=e=>e.code==='ctxModPanel/session-deleted'
+  await assert.rejects(read(owner),deleted);await assert.rejects(logs(owner,42),deleted)
+ }finally{db.close();external.close()}
+ console.log(JSON.stringify({sameIdChangedBirthRejectsBothReads:true,externalDeletionRejectsBothReads:true,ownerSnapshotAndPage:true,nonOwnerDefaultDenied:true,nonOwnerEvenWithSyntheticGrantDenied:true,inactiveNeverActivated:true,malformedCursorAndIdentityRejected:true,archiveIdentityDriftMappedBothEndpoints:true},null,2))
 }finally{await owner.dispose();await notOwner.dispose();await root.fiber.dispose()}
 `)
  const r=cp.spawnSync(process.execPath,[path.join(lab,'auth.mjs')],{encoding:'utf8',timeout:30000})

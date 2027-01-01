@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
       compact: 'Compact now', confirm: 'Compact this Session now?', yes: 'Confirm', cancel: 'Cancel',
       log: 'Recent compactions', none: 'No compaction recorded for this Session.',
       time: 'Time', trigger: 'Trigger', phase: 'Result', before: 'Before (est.)', after: 'After (est.)', detail: 'Details',
-      forbidden: 'You do not have permission to run commands on this Session.',
+      forbidden: 'You do not have permission to view compaction data for this Session.',
       updated: 'Settings saved.', submitted: 'Command completed. See the latest host log below.',
       failed: 'Host error', stale: 'The latest read failed. Values below are from the last successful read.',
       more: 'Raw audit metadata', ready: 'While this panel is visible, status refreshes every 15 seconds when idle (not while editing or confirming). Save detects a concurrent setting change.',
@@ -35,6 +35,9 @@ window.__ModuleLoader__.load({
       savedFallback:'Fallback preference saved for this Session.', mutationFailed:'Operation failed or its outcome could not be confirmed. Check host logs and settings below before retrying.',
       statusFailed:'Could not read current status. Refresh to enable controls.', writeRunning:'An operation is in progress; wait for its host response.',
       readOnly:'Status can be viewed but settings and compaction cannot be changed.',
+      sessionDeleted:'The Session was deleted or is pending deletion. Its cached settings and logs were cleared.',
+      sessionReplaced:'This Session no longer matches the archived Session. Its cached settings and logs were cleared.',
+      oldSuccess:'This earlier result cannot be verified against the current archive.',
       archiveChanged:'The archive file identity changed. Cached state was cleared. Stop DSH, check which archive should be used, then restart the host.',
       staleRoute:'The model or settings changed. Refreshing the effective value…',
       auditLatest:'Latest events', auditOlder:'Older events', auditPrevious:'Newer page', auditPage:'Audit page', auditLoading:'Reading audit page…', auditReadFailed:'Unable to read audit page.',
@@ -57,7 +60,7 @@ window.__ModuleLoader__.load({
       compact: '立即压缩', confirm: '确认立即压缩此会话？', yes: '确认压缩', cancel: '取消',
       log: '最近的压缩记录', none: '此会话尚无压缩记录。',
       time: '时间', trigger: '触发原因', phase: '执行状态', before: '压缩前（估算）', after: '压缩后（估算）', detail: '说明',
-      forbidden: '当前账户没有在此会话执行命令的权限。',
+      forbidden: '当前账户没有查看此会话压缩数据的权限。',
       updated: '设置已保存。', submitted: '命令已完成，请查看下方最新宿主记录。',
       failed: '宿主错误', stale: '本次读取失败，以下是上次成功读取的数据。',
       more: '查看审计元数据', ready: '面板可见且空闲时每 15 秒刷新；编辑或确认中不自动覆盖。保存时会检查是否有其他窗口改过设置。',
@@ -70,6 +73,9 @@ window.__ModuleLoader__.load({
       savedFallback:'本会话回退设置已保存。', mutationFailed:'操作失败或结果未能确认。请先查看下方宿主设置及日志，再决定是否重试。',
       statusFailed:'无法读取当前状态；请刷新后操作。', writeRunning:'有操作正在执行，请等待宿主响应。',
       readOnly:'可查看状态，但不能调整设置或压缩。',
+      sessionDeleted:'此会话已删除或待删除；已清除缓存的设置和日志。',
+      sessionReplaced:'此会话与归档会话的身份不符；已清除缓存的设置和日志。',
+      oldSuccess:'此条旧成功记录无法由当前档案核实。',
       archiveChanged:'档案文件身份发生变化，已清除缓存。请停止 DSH，确认应使用的档案，再重启宿主。',
       staleRoute:'模型或设置变更，正在重新确认生效值…',
       auditLatest:'最新记录', auditOlder:'更早的记录', auditPrevious:'上一页（较新）', auditPage:'审计页', auditLoading:'正在读取审计记录…', auditReadFailed:'无法读取审计页。',
@@ -108,7 +114,7 @@ window.__ModuleLoader__.load({
         (p.hasMore?(!cursor(p.nextBeforeId)||p.rows.at(-1)?.auditId!==p.nextBeforeId):p.nextBeforeId!==null))throw Error('Invalid audit page')
       return p
     }
-    const restricted=e=>['ctxModPanel/owner-only','remote-access/denied','permission_denied','forbidden','ctxModPanel/inactive','ctxModPanel/closed','ctxModPanel/not-ctx','ctxModPanel/archive-changed'].includes(e?.code)
+    const restricted=e=>['ctxModPanel/owner-only','remote-access/denied','permission_denied','forbidden','ctxModPanel/inactive','ctxModPanel/closed','ctxModPanel/not-ctx','ctxModPanel/archive-changed','ctxModPanel/session-deleted','ctxModPanel/session-replaced'].includes(e?.code)
     function parseJSON(text) {
       if(typeof text!=='string'||text.length>512*1024)throw Error('Response unavailable or too large')
       return JSON.parse(text)
@@ -205,13 +211,13 @@ window.__ModuleLoader__.load({
           const page=await readOlder(id,cursors.at(-1),controller.signal)
           if(ticket===pageQuery.current.generation&&pageAllowed.current&&alive.current)setOlder({page,cursors})
         }catch(e){if(ticket===pageQuery.current.generation&&pageAllowed.current&&alive.current){
-          if(restricted(e)){latestPage();setData(null);setSample(null);setValue('');setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):String(e?.message||e))}
-          setPageError(String(e?.message||e))
+          if(restricted(e))forgetRestricted(e)
+          else setPageError(String(e?.message||e))
         }}
         finally {if(ticket===pageQuery.current.generation&&alive.current)setPaging(false)}
       }
 
-      const query=useRef({generation:0,controller:null}), alive=useRef(false), permitted=useRef(allowed)
+      const query=useRef({generation:0,controller:null}), accessVersion=useRef(0), alive=useRef(false), permitted=useRef(allowed)
       permitted.current=allowed
       const current=useRef({modelKey,epoch});current.current={modelKey,epoch}
       const edited=!!data&&(percent(value)===null||percent(value)!==draftPercent(data.thresholdRatio))
@@ -227,6 +233,15 @@ window.__ModuleLoader__.load({
         return()=>clearInterval(timer)
       },[id,allowed])
       function cancelRead(){++query.current.generation;query.current.controller?.abort();query.current.controller=null}
+      function forgetRestricted(e){
+        // The main snapshot and the older-page RPC are independent. Either
+        // denial invalidates *both* generations, including late write notices.
+        ++accessVersion.current;cancelRead();latestPage()
+        setReading(false);setData(null);setSample(null);setValue('');setNotice('');setOpError('')
+        setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):e?.code==='ctxModPanel/not-ctx'?t('notCtx'):
+          e?.code==='ctxModPanel/session-deleted'?t('sessionDeleted'):e?.code==='ctxModPanel/session-replaced'?t('sessionReplaced'):
+          ['ctxModPanel/inactive','ctxModPanel/closed'].includes(e?.code)?t('inactive'):String(e?.message||e))
+      }
       useEffect(()=>{alive.current=true;return()=>{alive.current=false;cancelRead();cancelPage()}},[])
       async function refresh() {
         if(!permitted.current||!alive.current)return
@@ -238,13 +253,18 @@ window.__ModuleLoader__.load({
         try {
           const next=status(await read(id,controller.signal),t('missing'))
           if(query.current.generation!==token||!permitted.current||!alive.current)return
+          const warning=next.auditPage.integrityNotice
+          if(warning){cancelPage();setPaging(false)}
+          // A later clean read of page 1 does not reverify an old page. Drop
+          // that cached page on recovery; an explicit re-open reads it anew.
+          setOlder(view=>!view?null:warning?{...view,page:{...view.page,integrityNotice:warning}}:view.page.integrityNotice?null:view)
           setData(next);setSample({...stamp,at:typeof next.measuredAt==='number'&&Number.isFinite(next.measuredAt)?next.measuredAt:new Date().toISOString()});setValue(String(draftPercent(next.thresholdRatio)))
         } catch(e) {
           if(query.current.generation===token&&alive.current&&permitted.current){
             // Owner gate can still reject even when a cached/general resource
             // grant says allowed. Never leave prior owner data visible.
-            if(restricted(e)){latestPage();setData(null);setSample(null);setValue('')}
-            setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):e?.code==='ctxModPanel/not-ctx'?t('notCtx'): ['ctxModPanel/inactive','ctxModPanel/closed'].includes(e?.code)?t('inactive'):String(e?.message||e))
+            if(restricted(e))forgetRestricted(e)
+            else setReadError(String(e?.message||e))
           }
         } finally {
           if(query.current.generation===token&&alive.current)setReading(false)
@@ -253,7 +273,7 @@ window.__ModuleLoader__.load({
       useEffect(()=>{
         let active=true
         if(allowed)Promise.resolve().then(()=>{if(active)void refresh()})
-        else {setData(null);setSample(null);setValue('');setReadError('');setOpError('');setNotice('');setConfirm(null);setReading(false)}
+        else {++accessVersion.current;setData(null);setSample(null);setValue('');setReadError('');setOpError('');setNotice('');setConfirm(null);setReading(false)}
         return()=>{active=false;cancelRead()}
       },[id,allowed,modelKey,epoch])
       useEffect(()=>{if(!allowed||!canReadOlder)latestPage();return cancelPage},[id,allowed,canReadOlder])
@@ -265,12 +285,13 @@ window.__ModuleLoader__.load({
       const controls=allowed&&writable&&fresh&&!reading&&!writeBusy
       async function action(line, label) {
         if(!controls)return
+        const version=accessVersion.current
         latestPage();setOpError('');setNotice('')
         try{
           const result=await perform(id,line)
-          if(alive.current&&permitted.current)setNotice(label+(result&&line.startsWith('/ctx-mod compact')?' '+result:''))
+          if(alive.current&&permitted.current&&version===accessVersion.current)setNotice(label+(result&&line.startsWith('/ctx-mod compact')?' '+result:''))
         }catch(e){
-          if(alive.current&&permitted.current)setOpError(String(e?.message||e))
+          if(alive.current&&permitted.current&&version===accessVersion.current)setOpError(String(e?.message||e))
         }
         // perform bumps epoch even on failure/uncertain delivery; newest
         // model/current Session is independently read by the effect.
@@ -280,8 +301,13 @@ window.__ModuleLoader__.load({
       const shown = number => Number.isFinite(number) ? num(number) + ' ' + t('tokens') : t('unknown')
       const pair = (key, v) => h('div', {key}, h('dt', null, t(key)), h('dd', {style:{margin:0,fontWeight:600}}, v))
       const auditPage=(canReadOlder&&older?.page)||data?.auditPage
-      const logs = auditPage?.rows||[]
       const integrityNotice=data?.auditPage?.integrityNotice||auditPage?.integrityNotice
+      // Derive the event once for the visible row, expanded JSON and download.
+      // Preserve the historical estimates explicitly as unverified evidence.
+      const logs=(auditPage?.rows||[]).map(e=>!integrityNotice||e.phase!=='success'?e:{
+        ...e,phase:'unverified-success',previousAfter:e.after,after:null,
+        ...(e.projectedAfter!=null?{previousProjectedAfter:e.projectedAfter,projectedAfter:null}:{}),
+        ...(e.reason?{previousReason:e.reason}:{}),reason:t('oldSuccess')})
       const logLabel = (type, value) => {
         const key = type+'.'+value
         return Object.hasOwn(en,key) ? t(key) : String(value ?? '—')
@@ -290,12 +316,11 @@ window.__ModuleLoader__.load({
       // An already loaded older page may predate an integrity warning from
       // the newest status. Do not present its past success as freshly verified.
       const logRows = logs.map(e => {
-        const staleSuccess=!!integrityNotice&&e.phase==='success'
         return h('tr', {key:e.auditId},h('td',{style:td},
         h('div',{style:row},h('time',{dateTime:new Date(e.timestamp).toISOString()},time(e.timestamp)),
-          h('strong',null,logLabel('trigger',e.trigger)),h('strong',null,logLabel('phase',staleSuccess?'unverified-success':e.phase))),
-        h('div',{style:row},item('before',num(e.before)),item('after',num(staleSuccess?null:e.after)),
-          !staleSuccess&&count(e.before)&&count(e.after)&&e.before>e.after&&item('auditReduction',num(e.before-e.after)+' '+t('tokens'))),
+          h('strong',null,logLabel('trigger',e.trigger)),h('strong',null,logLabel('phase',e.phase))),
+        h('div',{style:row},item('before',num(e.before)),item('after',num(e.after)),
+          count(e.before)&&count(e.after)&&e.before>e.after&&item('auditReduction',num(e.before-e.after)+' '+t('tokens'))),
         (e.provider||e.model||e.thresholdTokens!=null||e.windowTokens!=null)&&h('small',null,
           t('auditModel')+': '+[e.provider,e.model].filter(Boolean).join(' / ')+' · '+t('effective')+' '+num(e.thresholdTokens)+' / '+num(e.windowTokens)+' '+t('tokens')),
         e.reason&&h('p',{style:{marginBlock:'6px',overflowWrap:'anywhere'}},e.reason),
@@ -306,7 +331,7 @@ window.__ModuleLoader__.load({
       function requestDownload() {
         if(!fresh||!auditPage||paging)return
         setConfirm(null);setOpError('');setNotice('')
-        try{exportPage({...auditPage,integrityNotice:integrityNotice??null});setNotice(t('auditExported'))}
+        try{exportPage({...auditPage,rows:logs,integrityNotice:integrityNotice??null});setNotice(t('auditExported'))}
         catch(e){setOpError(t('auditExportFailed')+' '+String(e?.message||e))}
       }
       return h('div', {'aria-busy':reading||writeBusy||paging, style:section},

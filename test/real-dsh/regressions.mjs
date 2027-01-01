@@ -1,8 +1,9 @@
 // Frozen v0.1.0 audit regressions. Real official DSH, scripted LlmAdapter.
 // Run all cases against a specific release: DSH_CLI_BIN=... DSH_TEST_TARBALL=... node test/real-dsh/regressions.mjs
 // Optional DSH_TEST_OLD_TARBALL enables the in-place upgrade scenario; CASES=ptc,overflow restricts the matrix.
+import {verifyInstalledPayload} from './installed-payload.mjs'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,realpathSync,readdirSync,copyFileSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,realpathSync,readdirSync,copyFileSync,renameSync} from 'node:fs'
 import {spawnSync,spawn as spawnChild} from 'node:child_process'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -51,6 +52,7 @@ function install(pkg,label){
   const r=cli(['plugin','--profile','headless','add',pkg]);writeFileSync(join(lab,'install-'+label+'.log'),r.stdout+r.stderr)
   assert.ok(manifest().dsh.profile.bundles.includes('dsh-ctx-mod'))
   const m=JSON.parse(readFileSync(join(profile,'node_modules','dsh-ctx-mod','package.json')))
+  verifyInstalledPayload(pkg,join(profile,'node_modules','dsh-ctx-mod'))
   return {version:m.version,sha256:sha256(pkg)}
 }
 const patch=(model,ptc)=>writeFileSync(join(profile,'cordis.patch.yml'),`- id: agent-default-model
@@ -133,7 +135,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,migration').split(','))
+const cases=new Set((process.env.CASES??'sourceObservations,retainedLedger,unicodeNativeInput,ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,resumeCap,gateBoundary,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -148,6 +150,27 @@ async function test(name,fn){
 }
 const old=process.env.DSH_TEST_OLD_TARBALL?resolve(process.env.DSH_TEST_OLD_TARBALL):null
 const installed=install(tgz,'target')
+
+// Simulate an editor outside DSH changing files between launches. Only
+// observations from subsequent real DSH reads are available to the plugin.
+await test('sourceObservations',()=>{
+  const names=['empty-source.js','missing-source.js','long-source.js']
+  for(const [i,m] of ['EMPTY_OLD_MARKER','MISSING_OLD_MARKER','LONG_OLD_MARKER'].entries())writeFileSync(join(work,names[i]),m+'\n')
+  const seed=run('sourceSeed','Record the three exact verified source anchors.',{ptc:true})
+  assert.ok(sample(seed,'source-seed-book').includes('#L1'),'real PTC reads must establish all three verified anchors')
+  writeFileSync(join(work,names[0]),'')
+  renameSync(join(work,names[1]),join(work,'moved-out-of-old-path.js'))
+  writeFileSync(join(work,names[2]),'Z'.repeat(10000)+'\nAFTER_CLIPPED_VALID_MARKER\n')
+  const seen=run('sourceObserve','Reread each file and reconcile the old anchors with the newest observations.')
+  const observed=Array.from({length:3},(_,i)=>sample(seen,'source-observation-'+(i+1)))
+  const books=Array.from({length:4},(_,i)=>sample(seen,'source-book-'+(i+1)))
+  assert.ok(observed[0].includes('(End of file - total 0 lines)')&&/cannot read .*missing-source\.js.*not found/.test(observed[1])&&observed[2].includes('line truncated to')&&observed[2].includes('2: AFTER_CLIPPED_VALID_MARKER'),'fixture requires actual host observations')
+  const accepted=books.map(b=>/已记账 #L\d+\b/.test(b))
+  const detail={oldAnchorAccepted:{afterEmpty:accepted[0],afterRemoval:accepted[1],afterChangedClippedLine:accepted[2]},acceptedVisibleLineBelowClipped:accepted[3],books:books.map(x=>x.slice(0,190)),missingRead:observed[1].slice(0,180)}
+  assert.deepEqual(accepted,[false,false,false,true],JSON.stringify(detail))
+  assert.equal(seen.rows.filter(x=>x.kind==='request'&&x.purpose!=='conversation').length,0)
+  return detail
+})
 
 await test('ptc',()=>{
   const seed=run('ptcSeed','Create the timestamp parser and preserve exact evidence.',{ptc:true,commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
@@ -243,6 +266,31 @@ await test('lateCap',()=>{
   assert.equal(header?.config.maxTokens,25000,'real DSH request middleware must have changed the configured cap')
   assert.ok(seen?.hasCheckpoint&&seen.req&&seen.maxTokens>=24000,'plugin must preflight the actual late cap rather than silently accepting an unnecessarily fitted adapter cap, got '+JSON.stringify(seen))
   return {oldThreshold:before.thresholdTokens,configuredCap:25000,adapterCap:seen.maxTokens,sent:traceKind(next,'request')[0].pressure}
+})
+
+await test('gateBoundary',()=>{
+  const flow=run('gateBoundary','UTC timestamps are mandatory; book work and test the model rollover boundary.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  assert.match(sample(flow,'gate-too-soon'),/3 次已结算模型请求/)
+  assert.match(sample(flow,'gate-accepted'),/已申请换窗/)
+  assert.ok(flow.rows.some(r=>r.kind==='gate-resume'&&r.req&&r.next))
+  assert.equal(flow.rows.filter(r=>r.type==='compaction/end'&&!r.error).length,1)
+  const requests=traceKind(flow,'request');assert.equal(requests.length,31);assert.ok(requests.every(r=>r.purpose==='conversation'))
+  return {rejectedAt:3,acceptedAt:30,ordinaryRequests:requests.length,extraSummaries:0,sameSessionContinued:true}
+})
+
+await test('resumeCap',()=>{
+  run('priorExplicitCap','Read the compiler log without booking work.',{model:'large',commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  const prior=durable().findLast(e=>e.type==='request/header').data.header
+  assert.equal(prior.config.maxTokens,28000);assert.notEqual(prior.adapterDefaults?.maxTokens,true)
+  const resumed=run('report','Resume on the smaller model with current output settings. RESUME_CAP_MARKER.',{model:'medium',commands:['/ctx-mod json'],allowTurnFailure:true})
+  const observed=traceKind(resumed,'request'),panel=status(resumed)
+  assert.equal(resumed.reason?.kind,'completed','restart must not reject a fitting switch using obsolete explicit output controls: '+JSON.stringify(resumed.reason))
+  const first=observed.find(r=>r.purpose==='conversation')
+  assert.equal(first?.model,'medium');assert.equal(first?.maxTokens,1000)
+  assert.ok(first.pressure+28000>40000&&first.pressure+first.maxTokens<40000)
+  assert.equal(panel.reservedOutputTokens,1000,'panel must estimate new instance settings, not the prior request cap')
+  assert.ok(!resumed.rows.some(e=>e.type==='compaction/start'||e.purpose==='compaction'),'known-fit switch needs no compaction')
+  return {priorCap:28000,currentCap:first.maxTokens,window:40000,actualPressure:first.pressure,extraSummaries:0}
 })
 
 await test('clippedOrder',()=>{
@@ -439,6 +487,61 @@ await test('reusedPtcId',()=>{
   return {rootId,subCallId:actual[0].data.subCallId,actualSourceSeqs:actual.map(e=>e.seq),separateOriginals:true}
 })
 
+await test('retainedLedger',()=>{
+  const a=run('bookSeed','UTC timestamps are mandatory. Read first diagnostic and record next step.',{commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  assert.ok(sample(a,'book-result').includes('#L1'))
+  const prior=durable(),start=prior.find(e=>e.type==='user/message'&&e.data?.source?.kind==='user')?.seq??prior.find(e=>e.type==='user/message')?.seq,end=prior.findLast(e=>e.type==='assistant/message')?.seq
+  assert.ok(Number.isInteger(start)&&end>start)
+  const b=run('regionNewBook','Track the separate task that arrived after the old one.')
+  assert.ok(sample(b,'region-new-book').includes('#L2'))
+  const c=run('regionProbe','Continue after an explicit compactRegion targeting only the first turn.',{extra:{start,end}})
+  assert.ok(c.rows.some(r=>r.kind==='public-explicit-region'),'official DSH compaction service must complete the requested region')
+  const events=durable(),shadow=events.find(e=>e.type==='compaction/summary')?.data.shadowedSeqs
+  assert.ok(shadow?.includes(start)&&shadow.includes(end)&&shadow.every(id=>id<=end),'real host must shadow only the chosen older region')
+  const checkpoint=c.rows.find(r=>r.kind==='request'&&r.purpose==='conversation')?.checkpoint
+  assert.ok(checkpoint?.includes('UTC timestamps are mandatory'),'checkpoint must contain actual first-turn ledger')
+  const retained=c.rows.find(r=>r.kind==='range-retained-visible')
+  assert.ok(retained?.person&&retained?.answer,'later original turn must remain visible to the provider outside the checkpoint')
+  const included=['RETAINED_TASK_TITLE','RETAINED_LEDGER_TEXT_V4','RETAINED_NEXT_STEP_V4'].filter(x=>checkpoint.includes(x))
+  assert.deepEqual(included,[],'prefix checkpoint must not claim still-visible later ledger facts: '+included.join(','))
+  assert.equal(c.rows.filter(r=>r.kind==='request'&&r.purpose!=='conversation').length,0)
+  return {region:[start,end],shadowed:shadow.length,laterFactsInjected:included.length,retainedUserAndAnswerVisible:true}
+})
+
+await test('unicodeNativeInput',()=>{
+  const a=run('inputUnitsSeed','Keep the exact input of this local observation.')
+  const events=durable(),call=events.find(e=>e.type==='tool/call'&&e.data.name==='ctx_history')
+  const result=events.find(e=>e.type==='tool/result'&&e.data.message.toolCallId===call?.data.callId)
+  const expected=call?.data.arguments
+  assert.ok(!result?.data.message.isError&&expected?.includes('\ud800')&&expected.includes('\udc00')&&sample(a,'input-units-echo').length,'official host must actually accept the literal code units')
+  const b=run('inputUnitsResume','Recover the exact original input arguments by event ID.',{extra:{readSeq:result.seq}})
+  const raw=sample(b,'input-units-original'),actual=raw.slice(raw.indexOf('\n')+1)
+  assert.equal(actual,expected,'native input must equal the authoritative host tool/call argument string even across restart')
+  return {call:call.seq,result:result.seq,length:expected.length,loneHigh:true,loneLow:true,exact:true}
+})
+
+await test('unicodeInputUpgrade',()=>{
+  const previous=process.env.DSH_TEST_PREVIOUS_TARBALL?resolve(process.env.DSH_TEST_PREVIOUS_TARBALL):null
+  if(!previous)return {skipped:true,reason:'DSH_TEST_PREVIOUS_TARBALL is required for the frozen v0.3 upgrade witness'}
+  // No older software touches state from newer cases.
+  const formerState=env.DSH_CTX_MOD_HOME;env.DSH_CTX_MOD_HOME=join(lab,'input-unit-migration-state')
+  try{
+    const former=install(previous,'unicode-former')
+    assert.equal(former.version,'0.3.0','use the frozen v0.3.0 installer as the repair source')
+    const a=run('inputUnitsSeed','Persist the exact old native tool arguments before upgrading.')
+    const events=durable(),call=events.find(e=>e.type==='tool/call'&&e.data.name==='ctx_history'),result=events.find(e=>e.type==='tool/result'&&e.data.message.toolCallId===call?.data.callId)
+    assert.ok(call?.data.arguments.includes('\ud800')&&call.data.arguments.includes('\udc00')&&result&&!result.data.message.isError&&sample(a,'input-units-echo').length)
+    const recover=()=>run('inputUnitsResume','Recover the exact archived native input.',{extra:{readSeq:result.seq}})
+    const body=r=>{const s=sample(r,'input-units-original');return s.slice(s.indexOf('\n')+1)}
+    assert.ok(body(recover()).includes('high=\ufffd|low=\ufffd'),'old archive must first exhibit the actual lost code units')
+    install(tgz,'unicode-upgraded')
+    assert.equal(body(recover()),call.data.arguments,'upgrading must repair previously indexed native input from the original DSH event')
+    const authoritative=durable().find(e=>e.seq===call.seq)
+    assert.deepEqual(authoritative,call,'migration must never rewrite authoritative DSH events')
+    return {from:former,to:installed,sourceSeq:call.seq,resultSeq:result.seq,oldLossConfirmed:true,exactRestored:true,originalEventUnchanged:true}
+  }finally{env.DSH_CTX_MOD_HOME=formerState}
+})
+
 await test('unicodeAlias',()=>{
   const seed=run('unicodeSeed','UTC timestamps are mandatory; record a synthetic exact-text observation and diagnostic.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
   assert.ok(sample(seed,'unicode-book').includes('#L'))
@@ -574,4 +677,5 @@ const evidence={kind:'real official DSH + local scripted model',host:version,nod
 writeFileSync(join(lab,'regression-evidence.json'),JSON.stringify(evidence,null,2)+'\n')
 console.log(JSON.stringify(evidence,null,2))
 console.log('Evidence retained in',lab)
+if([...cases].some(name=>!results.some(r=>r.case===name)))throw Error('Unknown or unexecuted CASES: '+[...cases].filter(name=>!results.some(r=>r.case===name)).join(','))
 if(results.some(r=>!r.pass))process.exitCode=1

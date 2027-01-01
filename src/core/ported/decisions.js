@@ -1,5 +1,5 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
-import { repliesAnswered, stripInjected } from './history.js';
+import { repliesAnswered } from './history.js';
 import { MOD_NOTE_HEADS } from './types.js';
 import { createHash } from 'node:crypto';
 export const MAX_DECISION_CHARS = 300;
@@ -49,7 +49,9 @@ const CONSTRAINT_MARKERS = [
     /(?:^|[\s，,、])[\d][\d.%％万千wkKW]*\s*(?:吧|呗)[。！!]*$/
 ];
 const TRAILING_PARTICLE = '(?:吧|呗|啊|呀|哈|了|哦|嘛)?[。．.!！?？]*$';
+export const NEGATIVE_REPLY=/^(?:no(?: thanks)?|nope|not approved|declined|rejected|不同意|不批准|不可以|不接受|不行|否|不)[。．.!！\s]*$/i;
 const REPLY_MARKERS = [
+    NEGATIVE_REPLY,
   /^(?:yes|confirmed|approved|agreed|go ahead|option [A-Za-z0-9])(?:[.!\s]|$)/i,
     /^(?:嗯|好|那|就|还是|都|全部)*\s*(?:可以|好的|确认|同意|是的|没问题|就这样|ok|OK)/,
     /^(?:嗯|好|那|就|\s)*(?:行|好|对)(?=$|[\s，,。．.!！?？]|(?:吧|呗|啊|呀|哈|了|哦|嘛))/,
@@ -184,10 +186,15 @@ const decisionOf = (sentence, reply)=>{
     const constrained=CONSTRAINT_MARKERS.some(m=>m.test(own));
     const answered=REPLY_MARKERS.some(m=>m.test(own))&&text.length<=REPLY_MAX_CHARS;
     if(answered && questionContext(reply))return {text,answered:reply};
-    if(!constrained || bare.length<2 || BARE_ANSWER.test(own))return undefined;
+    if(!constrained || bare.length<2 || BARE_ANSWER.test(own) || NEGATIVE_REPLY.test(own))return undefined;
     return {text};
 };
-export const stableDecisionId=(seq,text)=>'D'+seq+'-'+createHash('sha256').update(text).digest('hex').slice(0,16);
+const legacyId=(seq,text)=>'D'+seq+'-'+createHash('sha256').update(text).digest('hex').slice(0,16);
+// UTF-8 maps every unpaired surrogate to U+FFFD. Give *all* affected forms
+// their own exact IDs, preserving ordinary IDs and legacy suppression.
+const needsExactId=text=>text.includes('\uFFFD')||!text.isWellFormed();
+export const stableDecisionId=(seq,text)=>!needsExactId(text)?legacyId(seq,text):
+  'D'+seq+'-'+createHash('sha256').update('ctx-mod:exact-utf16\0').update(Buffer.from(text,'utf16le')).digest('hex').slice(0,16);
 export const extractDecisions = (rows, revoked = new Set())=>{
     const ordered=[...rows].sort((a,b)=>a.seq-b.seq);
     const people=ordered.filter(row=>row.role==='user'&&row.isPerson===true);
@@ -206,7 +213,7 @@ export const extractDecisions = (rows, revoked = new Set())=>{
         });
       }
     }
-    return [...byKey.values()].filter(d=>!revoked.has(d.seq)&&!revoked.has(d.id)).sort((a,b)=>a.seq-b.seq);
+    return [...byKey.values()].filter(d=>!revoked.has(d.seq)&&!revoked.has(d.id)&&!(revoked.size&&needsExactId(d.fullText)&&revoked.has(legacyId(d.seq,d.fullText)))).sort((a,b)=>a.seq-b.seq);
 };
 const lineOf = (decision)=>{
     const head = `- [#${decision.seq}] ${new Date(decision.ts).toISOString()} ${decision.text}`;

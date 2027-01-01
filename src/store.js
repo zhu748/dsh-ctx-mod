@@ -7,6 +7,8 @@ import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileIdentity } from './performance/dispatch.js'
 import { isMainThread } from 'node:worker_threads'
+import { estimateEvent, HOST_BATCH, ROUTE_BYTES } from './performance/event-budget.js'
+import { hostRead } from './performance/host-read.js'
 import { signature, mightContain } from './search-index.js'
 // An open SQLite handle keeps its original inode even if a backup restore or
 // rename places a different archive at the pathname. Never read/write an old
@@ -86,6 +88,10 @@ function privateDir(dir,create=false){
   const st=lstatSync(dir)
   if(!st.isDirectory()||st.isSymbolicLink()||(process.platform!=='win32'&&(st.mode&0o077)))throw Error('插件数据目录必须为非符号链接的私有目录（POSIX 0700）')
 }
+// SQLite binds JS strings as UTF-8. An ill-formed key would alias
+// U+FFFD in both SQL and the pending marker digest. Refuse it everywhere.
+const MAX_ID=4096,MAX_MARKER=(6*MAX_ID)+128
+const validSid=s=>typeof s==='string'&&s.length>0&&s.length<=MAX_ID&&s.isWellFormed()
 const pendingDir=root=>join(root,'pending-deletions')
 const markerName=sid=>createHash('sha256').update(sid).digest('hex')+'.json'
 function durableDir(dir){
@@ -94,17 +100,17 @@ function durableDir(dir){
 }
 function readMarker(file){
   const st=lstatSync(file)
-  if(!st.isFile()||st.nlink!==1||st.size>16384||(process.platform!=='win32'&&(st.mode&0o077)))throw Error('待删除标记无效，未删除任何其他会话')
+  if(!st.isFile()||st.nlink!==1||st.size>MAX_MARKER||(process.platform!=='win32'&&(st.mode&0o077)))throw Error('待删除标记无效，未删除任何其他会话')
   const fd=openSync(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0))
   try{
-    const f=fstatSync(fd);if(f.dev!==st.dev||f.ino!==st.ino||!f.isFile()||f.size>16384)throw Error('待删除标记身份改变')
+    const f=fstatSync(fd);if(f.dev!==st.dev||f.ino!==st.ino||!f.isFile()||f.size>MAX_MARKER)throw Error('待删除标记身份改变')
     const marker=JSON.parse(readFileSync(fd,'utf8'))
-    if(marker.v!==1||typeof marker.sid!=='string'||!marker.sid||marker.sid.length>4096||markerName(marker.sid)!==basename(file))throw Error('待删除标记内容与名称不匹配')
+    if(marker.v!==1||!validSid(marker.sid)||markerName(marker.sid)!==basename(file))throw Error('待删除标记内容与名称不匹配')
     return marker.sid
   }finally{closeSync(fd)}
 }
 export function markPendingDeletion(root,sid){
-  if(typeof sid!=='string'||!sid||sid.length>4096)throw Error('缺少有效会话 ID')
+  if(!validSid(sid))throw Error('缺少有效会话 ID')
   privateDir(root,true);const dir=pendingDir(root);privateDir(dir,true)
   const file=join(dir,markerName(sid)),temp=join(dir,'.pending-'+randomUUID())
   try{if(readMarker(file)===sid)return}catch(e){if(e.code!=='ENOENT')throw e}
@@ -116,6 +122,7 @@ export function markPendingDeletion(root,sid){
   }finally{if(fd!==undefined)closeSync(fd);try{unlinkSync(temp)}catch(e){if(e.code!=='ENOENT')throw e}}
 }
 export function clearPendingDeletion(root,sid){
+  if(!validSid(sid))throw Error('缺少有效会话 ID')
   const dir=pendingDir(root),file=join(dir,markerName(sid))
   try{privateDir(dir);if(readMarker(file)!==sid)throw Error('待删除标记不匹配');unlinkSync(file);durableDir(dir)}
   catch(e){if(e.code!=='ENOENT')throw e}
@@ -171,13 +178,29 @@ export function tx(db,fn){
   catch(e) {try{db.exec('ROLLBACK')}catch{};throw busyError(e)}
 }
 export function key(session){
-  if(!session || typeof session.id!=='string' || !session.id)throw Error('缺少有效的 DSH 会话')
+  if(!validSid(session?.id))throw Error('缺少有效的 DSH 会话')
   return session.id
 }
 export function state(db,sid){return sql(db,'SELECT * FROM sessions WHERE id=?').get(sid)}
-function active(db,sid){assertStoreIdentity(db);if(pending(db,sid)||sql(db,'SELECT 1 FROM tombstone WHERE sid=?').get(sid))throw Error('宿主会话已永久删除或待删除；不会重建副本')}
+export const deletedSessionError=()=>Object.assign(Error('宿主会话已永久删除或待删除；不会重建副本'),{code:'CTX_SESSION_DELETED'})
+export const sessionIdentityError=()=>Object.assign(Error('同一会话编号对应不同或无效的会话头；保留档案，不覆盖'),{code:'CTX_SESSION_IDENTITY_CHANGED'})
+// create=true is used only in a write transaction. Legacy v3 allowed an
+// unbound fallback setting before the first sync. Without a recorded birth
+// that permission cannot be safely attributed; require a fresh opt-in.
+export function sessionBinding(db,sid,birth,create=false){
+  active(db,sid)
+  if(!Number.isSafeInteger(birth)||birth<0)throw sessionIdentityError()
+  const row=state(db,sid)
+  if(row&&row.birth!==birth)throw sessionIdentityError()
+  if(!row&&create){
+    sql(db,'INSERT INTO sessions(id,birth) VALUES (?,?)').run(sid,birth)
+    sql(db,'UPDATE session_fallback SET enabled=0 WHERE sid=? AND enabled=1').run(sid)
+  }
+  return !!row||create
+}
+function active(db,sid){if(!validSid(sid))throw Error('缺少有效会话 ID');assertStoreIdentity(db);if(pending(db,sid)||sql(db,'SELECT 1 FROM tombstone WHERE sid=?').get(sid))throw deletedSessionError()}
 export function eraseSession(db,sid) {
-  if(typeof sid!=='string'||!sid)throw Error('缺少有效会话 ID')
+  if(!validSid(sid))throw Error('缺少有效会话 ID')
   return tx(db,()=>{
     sql(db,'INSERT OR IGNORE INTO tombstone VALUES(?,?)').run(sid,Date.now())
     for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence']){
@@ -197,7 +220,24 @@ function jsonHash(event){
   const canonical=JSON.stringify(event,(_k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
   return createHash('sha256').update(canonical).digest()
 }
+// Native and PTC ids are opaque, never parsed. SQL TEXT must be injective
+// for correlation: two malformed provider keys must never share evidence.
+function exactIds(e){
+  const d=e.data
+  const bad=x=>typeof x==='string'&&!x.isWellFormed()
+  let invalid
+  switch(e.type){
+    case 'tool/call':invalid=bad(d?.callId);break
+    case 'tool/result':invalid=bad(d?.message?.toolCallId)||bad(d?.message?.source?.callId);break
+    case 'tool/ptc-dispatch-start':case 'tool/ptc-dispatch':
+      invalid=bad(d?.rootCallId)||bad(d?.parentCallId)||bad(d?.subCallId);break
+    case 'compaction/start':case 'compaction/summary':case 'compaction/end':invalid=bad(d?.compactionId);break
+    case 'user/message':invalid=bad(d?.source?.compactionId);break
+  }
+  if(invalid)throw Error('编号含不能精确区分的 UTF-16 码元 #'+e.seq+'；保留原档案，拒绝混用调用证据')
+}
 function verifyHash(db,sid,e) {
+  exactIds(e)
   const found=sql(db,'SELECT hash FROM event_hash WHERE sid=? AND seq=?').get(sid,e.seq)
   if(!found || !Buffer.from(found.hash).equals(jsonHash(e)))throw Error('宿主历史前缀分叉 #'+e.seq+'；保留原档案，拒绝恢复旧账本')
 }
@@ -212,7 +252,7 @@ function fieldMarks(db,sid,seq,field,v){
 export function fieldMeta(db,sid,seq,field){
   const packed=sql(db,'SELECT meta FROM field_sizes WHERE sid=? AND seq=?').get(sid,seq)
   if(packed){
-    const m=JSON.parse(packed.meta)[field];return Array.isArray(m)?{n16:m[0],nul:m[1],unpaired:m[2]??0,alias:m[3]??0}:undefined
+    const m=JSON.parse(packed.meta)[field];return Array.isArray(m)?{n16:m[0],nul:m[1],unpaired:m[2]??0,alias:m[3]??0,binary:m[4]??0}:undefined
   }
   // Old v2 metadata stays available while the additive index is rebuilt.
   return sql(db,'SELECT * FROM field_len WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)
@@ -221,21 +261,24 @@ function putFieldSizes(db,sid,seq,fields,{existingMarks=false,rawAlias=false}={}
   const meta={}
   for(const [field,v] of Object.entries(fields)){
     const unusual=v.isWellFormed()?0:1
-    meta[field]=[v.length,v.includes('\0')?1:0,unusual,field==='raw'&&rawAlias?1:0]
-    if(unusual)sql(db,'INSERT OR REPLACE INTO field_utf16 VALUES(?,?,?,?)').run(sid,seq,field,Buffer.from(v,'utf16le'))
+    const nul=v.includes('\0')?1:0,binary=nul&&v.length>8192
+    meta[field]=[v.length,nul,unusual,field==='raw'&&rawAlias?1:0]
+    if(binary)meta[field].push(1)
+    if(unusual||binary)sql(db,'INSERT OR REPLACE INTO field_utf16 VALUES(?,?,?,?)').run(sid,seq,field,Buffer.from(v,'utf16le'))
     if(!existingMarks&&!(field==='raw'&&rawAlias))fieldMarks(db,sid,seq,field,unusual?v.toWellFormed():v)
   }
   sql(db,'INSERT OR REPLACE INTO field_sizes VALUES(?,?,?,?)').run(sid,seq,JSON.stringify(meta),signature([fields.text,fields.input,fields.path,fields.error]))
 }
 export const RAW_TEXT_ALIAS='!ctx-raw-single-text-v3'
 function simpleText(blocks){const b=blocks[0];return blocks.length===1&&b?.type==='text'&&typeof b.text==='string'&&b.text.length<=65536&&b.text.isWellFormed()&&Object.keys(b).join(',')==='type,text'}
-function existingFields(row){
+function existingFields(row,db,sid){
   // V2 body was bound as SQLite TEXT, which may normalize an isolated
   // surrogate. The user-visible content blocks retained their JSON escape;
   // recover exact UTF-16 when the projection agrees after normalization.
   let body=row.body
   try{const v=texts(JSON.parse(row.raw));if(v.toWellFormed()===row.body&&v!==row.body)body=v}catch{}
-  return {text:body,input:row.args,raw:row.raw===RAW_TEXT_ALIAS?JSON.stringify([{type:'text',text:body}]):row.raw,path:row.path,error:row.error??''}
+  const exact=(v,field)=>{if(!db||!v.includes('\uFFFD'))return v;const bytes=utf16Slot(db,sid,row.seq,field);return bytes?Buffer.from(bytes).toString('utf16le'):v}
+  return {text:body,input:exact(row.args,'input'),raw:row.raw===RAW_TEXT_ALIAS?JSON.stringify([{type:'text',text:body}]):row.raw,path:exact(row.path,'path'),error:row.error??''}
 }
 function refreshFields(db,sid,seq){
   const row=sql(db,"SELECT h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.seq=?").get(sid,seq)
@@ -252,6 +295,34 @@ function putHistory(db,s,row,detail={}) {
   sql(db,'INSERT OR IGNORE INTO details VALUES(?,?,?,?,?,?,?)').run(s.id,row[1],detail.error??'',detail.transport??'',detail.root??'',detail.parent??'',detail.sub??'')
   putFieldSizes(db,s.id,row[1],{text:row[12],input:row[10],raw:row[13],path:row[9],error:detail.error??''},{rawAlias:alias})
 }
+// SQLite TEXT normalizes unpaired UTF-16 code units on binding. Retain the
+// exceptional exact native arguments across durable batches, even while no
+// result exists yet. Reuse v3's binary field table; no schema bump required.
+const utf16Slot=(db,sid,seq,field)=>sql(db,'SELECT bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)?.bytes
+function saveExceptionalArgs(db,sid,seq,args){
+  sql(db,'INSERT OR IGNORE INTO field_utf16 VALUES(?,?,?,?)').run(sid,seq,'native-input',Buffer.from(args,'utf16le'))
+}
+// Older v2/v3 can have a verified result with U+FFFD instead of a lone
+// surrogate if the process/batch changed between call and result. Repair
+// only derived exact fields proven by the immutable host event fingerprint.
+// All original history rows, fingerprints and ledger rows stay untouched.
+function repairCallArgs(db,sid,e){
+  const args=e.data.arguments
+  saveExceptionalArgs(db,sid,e.seq,args)
+  const n=sql(db,'SELECT resultseq FROM native_occurrence WHERE sid=? AND startseq=?').get(sid,e.seq)
+  const result=n?n.resultseq:sql(db,"SELECT min(h.seq) seq FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.callid=? AND h.seq>? AND h.role='tool' AND COALESCE(d.transport,'native')='native'").get(sid,e.data.callId,e.seq)?.seq
+  if(result==null)return
+  const rec=sql(db,'SELECT h.args,h.path,f.meta FROM history h LEFT JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq=?').get(sid,result)
+  if(!rec||rec.args!==args.toWellFormed())throw Error('历史工具输入与已核验调用不符 #'+result+'；保留原档案')
+  const meta=rec.meta?JSON.parse(rec.meta):null
+  for(const [field,v] of [['input',args],['path',argPath(args)]]){
+    if(v.isWellFormed())continue
+    if(field==='path'&&rec.path!==v.toWellFormed())throw Error('历史工具路径与核验调用不符 #'+result)
+    sql(db,'INSERT OR IGNORE INTO field_utf16 VALUES(?,?,?,?)').run(sid,result,field,Buffer.from(v,'utf16le'))
+    if(meta?.[field])meta[field][2]=1
+  }
+  if(meta)sql(db,'UPDATE field_sizes SET meta=? WHERE sid=? AND seq=?').run(JSON.stringify(meta),sid,result)
+}
 function currentNative(db,s,id){
   const cached=s.nativeCalls?.get(id);if(cached)return cached
   const c=sql(db,'SELECT n.seq startseq,c.name,c.args FROM native_call n JOIN calls c ON c.sid=n.sid AND c.callid=n.callid WHERE n.sid=? AND n.callid=?').get(s.id,id)
@@ -264,6 +335,10 @@ function currentNative(db,s,id){
     occurrence={resultseq:old?.seq??null}
     sql(db,'INSERT INTO native_occurrence VALUES(?,?,?,?,?)').run(s.id,c.startseq,id,-1,occurrence.resultseq)
   }
+  if(c.args.includes('\uFFFD')){
+    const bytes=utf16Slot(db,s.id,c.startseq,'native-input')
+    if(bytes)c.args=Buffer.from(bytes).toString('utf16le')
+  }
   const value={...c,resultseq:occurrence.resultseq}
   s.nativeCalls?.set(id,value);return value
 }
@@ -274,6 +349,7 @@ function rootStart(db,s,id){
   return root?.startseq??-(s.step+2)
 }
 function localProject(db, s, e) {
+  exactIds(e)
   const {type:t,data:d,seq,time}=e,sid=s.id
   if(!d || !Number.isSafeInteger(seq)||!Number.isFinite(time))throw Error('宿主日志记录不完整 #'+seq)
   // During v1 backfill, a prior visible row must still be a corresponding
@@ -297,6 +373,7 @@ function localProject(db, s, e) {
     sql(db,'INSERT INTO calls VALUES(?,?,?,?) ON CONFLICT(sid,callid) DO UPDATE SET name=excluded.name,args=excluded.args').run(sid,d.callId,d.name,d.arguments)
     sql(db,'INSERT INTO native_call VALUES(?,?,?) ON CONFLICT(sid,callid) DO UPDATE SET seq=excluded.seq').run(sid,d.callId,seq)
     sql(db,'INSERT INTO native_occurrence VALUES(?,?,?,?,NULL)').run(sid,seq,d.callId,s.step)
+    if(!d.arguments.isWellFormed())saveExceptionalArgs(db,sid,seq,d.arguments)
     s.nativeCalls?.set(d.callId,{name:d.name,args:d.arguments,startseq:seq,resultseq:null})
     return
   }
@@ -388,15 +465,24 @@ function localProject(db, s, e) {
     {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
 }
 const seen=new WeakMap()
-export async function projectInline(db, session, maxSeq, trust){
+export async function projectInline(db, session, maxSeq, trust, opts={}){
   const sid=key(session),birth=session.header?.createdAt
   if(!Number.isSafeInteger(birth)||!Number.isSafeInteger(session.seq)||typeof session.readEvents!=='function')throw Error('不支持的 DSH 日志接口/会话头')
-  active(db,sid)
-  const write=async fn=>{for(let i=0;;i++){try{return tx(db,fn)}catch(e){if(e.code!=='CTX_DB_BUSY'||i>=3)throw e;await new Promise(r=>setTimeout(r,30*(i+1)))}}}
-  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)) await write(()=>{active(db,sid);sql(db,'INSERT OR IGNORE INTO sessions(id,birth) VALUES (?,?)').run(sid,birth);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid)})
+  active(db,sid);opts.check?.()
+  // Runtime's host reader may return only an explicitly bounded prefix
+  // via readChunk. Other Session reads must cover their entire range.
+  const read=async(a,b)=>{
+    opts.check?.()
+    const rows=await (opts.readChunk?opts.readChunk(a,b):opts.readEvents?opts.readEvents(a,b):session.readEvents(a,b))
+    opts.check?.()
+    if(!Array.isArray(rows)||!rows.length||rows.length>b-a||(!opts.readChunk&&rows.length!==b-a))throw Error('宿主日志有缺口；保留档案')
+    return rows
+  }
+  const write=async fn=>{for(let i=0;;i++){opts.check?.();try{return tx(db,()=>{const value=fn();opts.check?.();return value})}catch(e){if(e.code!=='CTX_DB_BUSY'||i>=3)throw e;await new Promise(r=>setTimeout(r,30*(i+1)))}}}
+  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)) await write(()=>{sessionBinding(db,sid,birth,true);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid)})
   if(maxSeq!==undefined&&(!Number.isSafeInteger(maxSeq)||maxSeq<0||maxSeq>session.seq))throw Error('无效宿主持久化边界')
   const end=maxSeq??session.seq,initial=state(db,sid)
-  if(initial.birth!==birth)throw Error('同一会话编号对应不同的会话头；保留档案，不覆盖')
+  if(initial.birth!==birth)throw sessionIdentityError()
   if(initial.cursor>session.seq)throw Error('宿主日志短于已归档游标；保留原档案，拒绝压缩')
   const vstate=()=>sql(db,'SELECT * FROM v2_state WHERE sid=?').get(sid)
   // On a new Session object (reopen/another process), revalidate every
@@ -404,14 +490,20 @@ export async function projectInline(db, session, maxSeq, trust){
   // previously returned events are immutable; additionally verify its boundary.
   let tick=performance.now(); const yieldIfNeeded=async()=>{if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));tick=performance.now()}}
   const previous=seen.get(session),verified=vstate().cursor
-  if(initial.cursor>end&&verified<initial.cursor)throw Error('旧归档尚未完成校验，宿主持久化边界不足；稍后重试')
+  const tailAt=cursor=>cursor?sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,cursor-1)?.tail:null
+  const staleBoundary=()=>Error('已归档游标超过本次宿主持久化边界；请重新 flush 后重试，原档案保留')
+  if(initial.cursor>end||verified>end)throw staleBoundary()
   if(verified>session.seq)throw Error('宿主日志短于已校验游标；保留原档案')
   const verifyRange=async(first,last)=>{
-    for(let start=first;start<last;start+=128){
-      const stop=Math.min(last,start+128),events=await session.readEvents(start,stop)
-      if(events.length!==stop-start)throw Error('宿主日志有缺口；保留档案')
+    for(let start=first;start<last;){
+      const stop=Math.min(last,start+128),events=await read(start,stop)
       for(let i=0;i<events.length;i++){if(events[i].seq!==start+i)throw Error('宿主日志编号不连续');verifyHash(db,sid,events[i])}
-      await yieldIfNeeded()
+      // Legacy repair is rare; already-normal rows and current-format
+      // calls do not need a write transaction on reopen.
+      const exceptional=events.filter(e=>e.type==='tool/call'&&typeof e.data?.arguments==='string'&&
+        !e.data.arguments.isWellFormed()&&!utf16Slot(db,sid,e.seq,'native-input'))
+      if(exceptional.length)await write(()=>{active(db,sid);for(const e of exceptional){verifyHash(db,sid,e);repairCallArgs(db,sid,e)}})
+      start+=events.length;await yieldIfNeeded()
     }
   }
   if(trust&&Number.isSafeInteger(trust.cursor)&&trust.cursor>0&&trust.cursor<=verified&&
@@ -421,14 +513,15 @@ export async function projectInline(db, session, maxSeq, trust){
     // and always verify any subsequently committed prefix before accepting it.
     await verifyRange(trust.cursor-1,trust.cursor)
     if(verified>trust.cursor)await verifyRange(trust.cursor,verified)
-  } else if(verified && (!previous || previous.db!==db || previous.cursor!==verified))await verifyRange(0,verified)
+  } else if(verified && (!previous || previous.db!==db || previous.cursor!==verified||previous.tail!==tailAt(verified)))await verifyRange(0,verified)
   else if(verified){
-    const [e]=await session.readEvents(verified-1,verified);if(e?.seq!==verified-1)throw Error('宿主日志尾缺口');verifyHash(db,sid,e)
+    const [e]=await read(verified-1,verified);if(e?.seq!==verified-1)throw Error('宿主日志尾缺口');verifyHash(db,sid,e)
   }
   let verifiedThrough=verified
   for(;;){
-    active(db,sid)
+    opts.check?.();active(db,sid)
     const st=vstate()
+    if(st.cursor>end)throw staleBoundary()
     if(st.cursor>session.seq||st.cursor<verifiedThrough)throw Error('宿主日志与已归档游标不一致；保留原档案')
     // If another writer won a batch race, cursor advancement alone is not
     // proof that its events agree with THIS session instance.
@@ -443,7 +536,7 @@ export async function projectInline(db, session, maxSeq, trust){
         await write(()=>{
           active(db,sid);if(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor!==at)return
           const rows=sql(db,"SELECT h.seq,h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq LEFT JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq>=? AND h.seq<? AND f.seq IS NULL").all(sid,at,stop)
-          for(const row of rows)putFieldSizes(db,sid,row.seq,existingFields(row),{existingMarks:true,rawAlias:row.raw===RAW_TEXT_ALIAS})
+          for(const row of rows)putFieldSizes(db,sid,row.seq,existingFields(row,db,sid),{existingMarks:true,rawAlias:row.raw===RAW_TEXT_ALIAS})
           sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=?').run(stop,sid)
         });await yieldIfNeeded()
       }
@@ -454,7 +547,7 @@ export async function projectInline(db, session, maxSeq, trust){
       // as verified for this Session object before checking the new prefix.
       if(tail.cursor>verifiedThrough||current.cursor>verifiedThrough)continue
       if(tail.cursor!==verifiedThrough||current.cursor!==verifiedThrough||current.birth!==birth)throw Error('归档游标在索引期间改变；保留原档案')
-      seen.set(session,{db,cursor:verifiedThrough});return current
+      opts.check?.();seen.set(session,{db,cursor:verifiedThrough,tail:tailAt(verifiedThrough)});return current
     }
     const begin=st.cursor,evs=[]
     // In a projection worker, combine up to four small transport batches
@@ -463,10 +556,9 @@ export async function projectInline(db, session, maxSeq, trust){
     let stop=begin,weight=0
     const target=Math.min(end,begin+(isMainThread?128:512))
     while(stop<target){
-      const next=Math.min(target,stop+128),batch=await session.readEvents(stop,next)
-      if(!Array.isArray(batch)||batch.length!==next-stop)throw Error('宿主日志有缺口，尚未推进游标')
+      const next=Math.min(target,stop+128),batch=await read(stop,next)
       for(const e of batch){evs.push(e);weight+=estimateEvent(e,4*1024*1024)}
-      stop=next
+      stop+=batch.length
       if(weight>=2*1024*1024)break
     }
     const wrote=await write(()=>{
@@ -483,58 +575,63 @@ export async function projectInline(db, session, maxSeq, trust){
     });if(wrote)verifiedThrough=stop;await yieldIfNeeded()
   }
 }
-// Avoid copying or serializing huge content on the host's event loop merely
-// to choose a route. Bound traversal and inspect string lengths only.
-function estimateEvent(e,ceiling=256*1024){
-  const stack=[e];let chars=0,objects=0
-  while(stack.length){
-    const v=stack.pop()
-    if(typeof v==='string'){chars+=v.length;if(chars>=ceiling)return ceiling}
-    else if(v&&typeof v==='object'){
-      if(++objects>4096)return ceiling
-      if(Array.isArray(v)){if(v.length>4096)return ceiling;for(const item of v)stack.push(item)}
-      else for(const val of Object.values(v))stack.push(val)
-    }
-  }
-  return chars+objects*32
-}
-const heavyEvent=e=>estimateEvent(e)>=256*1024
 export async function project(db,session,maxSeq,opts={}){
   const sid=key(session),birth=session.header?.createdAt,hostSeq=session.seq,end=maxSeq??hostSeq
   if(!Number.isSafeInteger(birth)||!Number.isSafeInteger(hostSeq)||!Number.isSafeInteger(end)||end<0||end>hostSeq||typeof session.readEvents!=='function')
     throw Error('不支持的 DSH 日志接口/宿主持久化边界')
-  active(db,sid);opts.signal?.throwIfAborted()
-  const prior=seen.get(session),old=state(db,sid),verified=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor??0
-  if(old&&old.birth!==birth)throw Error('同一会话编号对应不同的会话头；保留档案，不覆盖')
-  if((old?.cursor??0)>hostSeq||verified>hostSeq)throw Error('宿主日志短于已归档游标；保留原档案')
-  const trusted=prior?.db===db&&prior.cursor<=verified?prior.cursor:0
-  const start=trusted?trusted-1:0,knownEnd=Math.max(end,verified)
-  let offload=knownEnd-start>=256
-  // Very large single messages are handled even in newborn sessions.
-  if(!offload&&knownEnd>start){
-    const batch=await session.readEvents(start,knownEnd)
-    if(!Array.isArray(batch)||batch.length!==knownEnd-start)throw Error('宿主日志有缺口；保留原档案')
-    offload=batch.some(heavyEvent)
+  function check(){
+    opts.signal?.throwIfAborted()
+    if(session.id!==sid||session.header?.createdAt!==birth||!Number.isSafeInteger(session.seq)||session.seq<hostSeq)
+      throw Object.assign(Error('宿主历史或会话身份在索引期间改变，未采用旧游标'),{code:'CTX_SESSION_IDENTITY_CHANGED'})
   }
-  if(!offload)return projectInline(db,session,maxSeq)
-  const identity=fileIdentity(db.location()),trust=trusted?{cursor:trusted,tail:sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,trusted-1)?.tail}:undefined
-  const checkedRead=async(a,b)=>{
-    opts.signal?.throwIfAborted();active(db,sid)
-    if(session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq||a<0||b>hostSeq||b<a||b-a>128)throw Error('线程索引请求超出宿主可靠日志边界')
-    const rows=await session.readEvents(a,b)
-    if(Array.isArray(rows)){let estimate=0;for(const e of rows)estimate+=estimateEvent(e,64*1024*1024);if(estimate>=64*1024*1024)throw Error('单批宿主原始归档超过安全内存预算；原始宿主日志和已提交批次保留，未换窗（需更小归档批或工具输出）')}
-    if(session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq)throw Error('宿主历史在索引期间改变')
+  check();active(db,sid)
+  const prior=seen.get(session),old=state(db,sid),verified=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor??0
+  if(old&&old.birth!==birth)throw Object.assign(Error('同一会话编号对应不同的会话头；保留档案，不覆盖'),{code:'CTX_SESSION_IDENTITY_CHANGED'})
+  if((old?.cursor??0)>hostSeq||verified>hostSeq)throw Error('宿主日志短于已归档游标；保留原档案')
+  if((old?.cursor??0)>end||verified>end)throw Error('归档已超过本次宿主持久化边界；请重试，不使用超界数据')
+  const saved=prior?.db===db&&prior.cursor<=verified?prior:null
+  const trusted=saved?.cursor&&saved.tail&&sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,saved.cursor-1)?.tail===saved.tail?saved.cursor:0
+  const start=trusted?trusted-1:0
+  const host=(a,b)=>session.readEvents(a,b)
+  function validate(a,b,rows){
+    check()
+    if(!Array.isArray(rows)||rows.length!==b-a)throw Error('宿主日志有缺口；保留原档案')
+    for(let i=0;i<rows.length;i++)if(!rows[i]||rows[i].seq!==a+i)throw Error('宿主日志编号不连续；保留原档案')
     return rows
   }
+  let buffered,offload=end-start>HOST_BATCH
+  if(!offload&&end>start){
+    // Resolve a small probe only once. The same immutable host rows are
+    // fingerprinted during projection; do not request them twice from DSH.
+    buffered=validate(start,end,await hostRead(host,start,end,opts.signal))
+    let bytes=0
+    for(const e of buffered){if((bytes+=estimateEvent(e,ROUTE_BYTES))>=ROUTE_BYTES){offload=true;break}}
+    // Never retain a potentially huge aggregate while a worker is queued.
+    if(offload)buffered=undefined
+  }
+  const read=async(a,b,inWorker)=>{
+    check()
+    if(a<0||b>end||b<=a||b-a>HOST_BATCH)throw Error('索引请求超出宿主可靠日志边界')
+    if(buffered&&a>=start&&b<=end)return buffered.slice(a-start,b-start)
+    // Worker dispatcher owns its own host-read slot and abort controller.
+    if(inWorker)active(db,sid)
+    const rows=validate(a,b,await (inWorker?host(a,b):hostRead(host,a,b,opts.signal)))
+    if(inWorker)active(db,sid)
+    return rows
+  }
+  // With a known live Session, verify its boundary and the entire newly
+  // committed gap, not the already verified prefix again on the main thread.
+  const trust=trusted?{cursor:trusted,tail:saved.tail}:undefined
+  if(!offload)return projectInline(db,session,end,trust,{readEvents:(a,b)=>read(a,b,false),check})
+  const identity=fileIdentity(db.location())
   const {runProjectionWorker}=await import('./performance/projection-dispatch.js')
-  const result=await runProjectionWorker({file:db.location(),sid,birth,hostSeq,end,trust,readEvents:checkedRead,signal:opts.signal})
-  active(db,sid);opts.signal?.throwIfAborted()
+  const result=await runProjectionWorker({file:db.location(),sid,birth,hostSeq,end,trust,readEvents:(a,b)=>read(a,b,true),signal:opts.signal})
+  check();active(db,sid)
   const current=state(db,sid),cursor=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor
   const tail=result.cursor?sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,result.cursor-1)?.tail:null
-  if(fileIdentity(db.location())!==identity||session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq||
-    !current||current.birth!==birth||current.cursor!==result.cursor||cursor!==result.cursor||tail!==result.tail||result.cursor<end||result.cursor>hostSeq)
+  if(fileIdentity(db.location())!==identity||!current||current.birth!==birth||current.cursor!==result.cursor||cursor!==result.cursor||tail!==result.tail||result.cursor!==end)
       throw Error('线程索引完成后归档或宿主历史发生变化；请重试，未采用旧游标')
-  seen.set(session,{db,cursor:result.cursor});return current
+  seen.set(session,{db,cursor:result.cursor,tail:result.tail});return current
 }
 export function committed(db,sid,id) {
   const h=sql(db,'SELECT h.*,v.seq summary FROM host_tx h JOIN host_summary v ON h.sid=v.sid AND h.hostid=v.hostid WHERE h.sid=? AND h.hostid=?').get(sid,id)

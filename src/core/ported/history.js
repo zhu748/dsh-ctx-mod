@@ -1,17 +1,22 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
 import { OWN_TOOL_PREFIX } from './types.js';
-const REMINDER_OPEN = '<system-reminder>';
-const REMINDER_CLOSE = '</system-reminder>';
+// Remove only a leading, balanced host reminder. A nested close cannot
+// expose the outer tail; a missing close cannot turn it into human speech.
 export const stripInjected = (text)=>{
-    let rest = text;
-    for(;;){
-        const head = rest.trimStart();
-        if (!head.startsWith(REMINDER_OPEN)) break;
-        const end = head.indexOf(REMINDER_CLOSE);
-        if (end < 0) return text;
-        rest = head.slice(end + REMINDER_CLOSE.length);
+    const open=/^\s*<system-reminder\b/i;
+    if(!open.test(text))return text;
+    const tags=/<(\/?)system-reminder\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    let rest=text;
+    while(open.test(rest)){
+        tags.lastIndex=0;let depth=0,end=-1;
+        for(const m of rest.matchAll(tags)){
+            if(m[1])depth--;else if(!/\/\s*>$/.test(m[0]))depth++;
+            if(depth===0){end=m.index+m[0].length;break}
+        }
+        if(end<0)return '';
+        rest=rest.slice(end);
     }
-    return rest.trim();
+    return rest.replace(/^(?:[ \t]*\r?\n)+/,'');
 };
 export const isOwnRow = (row)=>typeof row.tool === 'string' && (row.tool.startsWith(OWN_TOOL_PREFIX) || [
         'ctx_history',

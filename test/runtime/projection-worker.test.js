@@ -163,3 +163,73 @@ test('saturated archive batch estimate is rejected before structured cloning any
     assert.equal(posted,false);assert.equal(witness().cursor,0)
   }finally{process.removeListener('worker',listen)}
 })
+test('small inline projections consume the authority batch once; identity drift or an aborted probe cannot advance a cursor',async t=>{
+  const {session,db,requested,witness}=fixture(t);session.seq=4
+  assert.equal((await project(db,session)).cursor,4)
+  assert.deepEqual(requested,[[0,4]])
+  const base=witness(),read=session.readEvents
+  session.seq=8;session.readEvents=async(a,b)=>{
+    const rows=await read(a,b);session.header.createdAt++;return rows
+  }
+  await assert.rejects(project(db,session),/身份|历史/)
+  assert.deepEqual(witness(),base)
+  session.header.createdAt=birth
+  const c=new AbortController;let finish,entered
+  const waiting=new Promise(r=>{entered=r})
+  session.readEvents=(a,b)=>{entered();return new Promise(r=>{finish=()=>r(read(a,b))})}
+  const aborted=assert.rejects(project(db,session,undefined,{signal:c.signal}),{name:'AbortError'})
+  await waiting;c.abort();await aborted
+  assert.deepEqual(witness(),base)
+  finish()
+})
+test('same live Session after a peer commit verifies its previous boundary and every new event, not the old prefix',async t=>{
+  const {session,db,requested,options,witness}=fixture(t)
+  session.seq=1024;await project(db,session);const before=witness()
+  // Independent writer, same unmodified authoritative log, four more events.
+  await runProjectionWorker(options(1028,{trust:before}))
+  session.seq=1028;requested.length=0
+  await project(db,session)
+  assert.deepEqual(requested,[[1023,1028]])
+  // A bad peer gap may never be accepted as our immutable prefix.
+  await runProjectionWorker(options(1032,{trust:witness()}))
+  session.seq=1032;const original=session.readEvents
+  session.readEvents=async(a,b)=>{const rows=await original(a,b);for(const row of rows)if(row.seq===1029)row.data.other='conflicting peer';return rows}
+  await assert.rejects(project(db,session),/分叉/)
+})
+test('adaptive transport sends only valid contiguous prefixes; a short authority reply is never mistaken for a partial transport',async t=>{
+  const {options,db,event,witness}=fixture(t)
+  const blob='ab😃'.repeat(92_000),packets=[],reads=[]
+  const post=w=>{const send=w.postMessage.bind(w);w.postMessage=(m,...rest)=>{if(m.type==='events')packets.push(m.events.map(x=>x.seq));return send(m,...rest)}}
+  process.once('worker',post)
+  try{
+    const out=await runProjectionWorker(options(24,{readEvents:async(a,b)=>{
+      reads.push([a,b]);return Array.from({length:b-a},(_,j)=>({...event(a+j),archiveFixture:blob}))
+    }}))
+    assert.equal(out.cursor,24);assert(packets.length>=8)
+    assert.deepEqual(packets.flat(),Array.from({length:24},(_,i)=>i))
+    assert(reads.some(([a,b])=>a>0&&b-a<=4),'next range did not shrink')
+    assert.equal(sql(db,'SELECT count(*) n FROM event_hash WHERE sid=?').get(sid).n,24)
+  }finally{process.removeListener('worker',post)}
+  const base=witness()
+  await assert.rejects(runProjectionWorker(options(30,{trust:base,readEvents:async(a,b)=>Array.from({length:Math.max(0,b-a-1)},(_,i)=>event(a+i))})),/缺口/)
+  assert.deepEqual(witness(),base)
+})
+test('budget counts property names and container slots, not just string values',async()=>{
+  const {estimateEvent,transportPrefix,CHUNK}=await import('../../src/performance/event-budget.js')
+  assert.equal(estimateEvent({['k'.repeat(600)]:false},1000),1000)
+  assert.equal(estimateEvent(Array(2048).fill(0),1000),1000)
+  const many=Array.from({length:8},(_,seq)=>({seq,text:'A'.repeat(CHUNK/8)}))
+  const first=transportPrefix(many);assert(first.length>0&&first.length<many.length)
+  assert.deepEqual(first,many.slice(0,first.length))
+})
+test('cancelled underlying host I/O remains counted until real settlement; no unbounded abandoned reads',async()=>{
+  const {hostRead}=await import('../../src/performance/host-read.js'),release=[]
+  try{
+    for(let i=0;i<16;i++){
+      const c=new AbortController,p=assert.rejects(hostRead(()=>new Promise(r=>release.push(r)),0,1,c.signal),{name:'AbortError'})
+      c.abort();await p
+    }
+    assert.throws(()=>hostRead(()=>{throw Error('read should not start')},0,1),/繁忙/)
+  }finally{release.forEach(r=>r([]));await Promise.resolve()}
+  assert.deepEqual(await hostRead(()=>['usable'],0,1),['usable'])
+})

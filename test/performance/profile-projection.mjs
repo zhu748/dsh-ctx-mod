@@ -14,10 +14,10 @@ try{
   cpSync(join(target,'src'),src,{recursive:true});copyFileSync(join(target,'package.json'),join(copy,'package.json'))
   const worker=join(src,'performance','projection-worker.js')
   let code=readFileSync(worker,'utf8')
-  const anchor='const r=await projectInline(db,session,end,trust)'
+  const anchor='const r=await projectInline(db,session,end,trust,{readChunk:readEvents})'
   assert(code.includes(anchor),'profile hook does not match this projection-worker version')
   copyFileSync(fileURLToPath(new URL('./projection-profile-probe.mjs',import.meta.url)),join(src,'performance','_profile-projection.mjs'))
-  code="import {profileProjection} from './_profile-projection.mjs'\n"+code.replace(anchor,`const r=await profileProjection(${JSON.stringify(probeDir)}+'/worker-'+sid+'-'+Date.now()+'.json', wrap=>projectInline(db,{...session,readEvents:wrap(session.readEvents)},end,trust))`)
+  code="import {profileProjection} from './_profile-projection.mjs'\n"+code.replace(anchor,`const r=await profileProjection(${JSON.stringify(probeDir)}+'/worker-'+sid+'-'+Date.now()+'.json', wrap=>projectInline(db,session,end,trust,{readChunk:wrap(readEvents)}))`)
   writeFileSync(worker,code)
   const cmd=spawnSync(process.execPath,[fileURLToPath(new URL('./run.mjs',import.meta.url)),'--target',copy,'--events','10000','--sessions','1','--tasks','32','--payload',payload,'--phase','cold','--root',lab,'--json',join(lab,'benchmark.json')],{encoding:'utf8',timeout:180000,maxBuffer:1024*1024})
   if(cmd.error||cmd.status!==0)throw Error(cmd.error??cmd.stderr??cmd.stdout)

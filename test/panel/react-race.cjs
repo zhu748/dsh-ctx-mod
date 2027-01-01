@@ -9,8 +9,14 @@ const dep=n=>process.env.REACT_DEPS?require(path.join(process.env.REACT_DEPS,n))
 const React=dep('react'), {create,act}=dep('react-test-renderer')
 global.IS_REACT_ACT_ENVIRONMENT=true
 let loader,component,dict
-vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../../src/panel/client.js'),'utf8'),
-  {window:{__ModuleLoader__:{load:d=>loader=d}},AbortController})
+let exportedBlob
+const browserDocument={visibilityState:'visible',createElement:()=>({click(){},remove(){}}),body:{appendChild(){}}}
+const clientSource=process.env.DSH_TEST_TARBALL?
+  require('node:child_process').execFileSync('tar',['-xOzf',process.env.DSH_TEST_TARBALL,'package/src/panel/client.js'],{encoding:'utf8'}):
+  fs.readFileSync(path.join(__dirname,'../../src/panel/client.js'),'utf8')
+vm.runInNewContext(clientSource,
+  {window:{__ModuleLoader__:{load:d=>loader=d}},AbortController,document:browserDocument,Blob,
+   URL:{createObjectURL:blob=>{exportedBlob=blob;return 'blob:test'},revokeObjectURL(){}},setTimeout:f=>f()})
 async function main(){
  await loader.factory(p=>p==='react'?React:{Input:'input',Button:'button'}).apply({
    inject(_names,apply){apply(this)},effect:fn=>fn(),locale:{register(ns,d){dict=d.en}},remote:{$mount:async()=>{}},
@@ -23,17 +29,20 @@ async function main(){
  const byId={s1:{displayTitle:'A',retainedBy:{mainView:1}},s2:{displayTitle:'B',retainedBy:{mainView:0}}}
  const sessionList={ids:['s1','s2'],byId}
  let ratio=.8,saver,records=[],logs=[],malformed=false,denied=false,archiveFault=false,olderFault=false,hasMore=false,allowed=true, fallback={s1:false,s2:false}
- const auditPage=(rows,hasMore=false)=>({rows,hasMore,nextBeforeId:hasMore?rows.at(-1)?.auditId:null,integrityNotice:null})
+ let oldRows=[],integrity=null,holdSnapshot,releaseSnapshot
+ const auditPage=(rows,hasMore=false)=>({rows,hasMore,nextBeforeId:hasMore?rows.at(-1)?.auditId:null,integrityNotice:integrity})
  const props={view:'page',t:k=>dict[k],modelSource:id=>source,useSessions:select=>select(sessionList),useSessionAccess:()=>allowed,
   read:async(id)=>{
     records.push('read:'+id+':'+ratio+':'+sel.next.model)
     if(denied)throw Object.assign(Error('Owner access denied'),{code:'ctxModPanel/owner-only'})
-    if(archiveFault)throw Object.assign(Error('Changed archive'),{code:'ctxModPanel/archive-changed'})
-    return JSON.stringify({version:1,thresholdRatio:ratio,model:sel.next.model,provider:'test',summaryFallback:fallback[id],
+    if(archiveFault)throw Object.assign(Error('Changed archive'),{code:archiveFault===true?'ctxModPanel/archive-changed':archiveFault})
+    const captured=JSON.stringify({version:1,thresholdRatio:ratio,model:sel.next.model,provider:'test',summaryFallback:fallback[id],
       windowTokens:sel.next.model==='large'?200000:100000,thresholdTokens:Math.floor((sel.next.model==='large'?200000:100000)*ratio),
       usedTokens:0,measurement:'host-estimate',projectionSource:'current-surface',auditPage:auditPage(malformed?[null]:logs,hasMore)})
+    if(holdSnapshot)await new Promise(ok=>{releaseSnapshot=ok})
+    return captured
   },
-  readOlder:async()=>{if(olderFault)throw Object.assign(Error('Changed archive'),{code:'ctxModPanel/archive-changed'});return auditPage([])},
+  readOlder:async()=>{if(olderFault)throw Object.assign(Error('Changed archive'),{code:olderFault===true?'ctxModPanel/archive-changed':olderFault});return auditPage(oldRows)},
   run:async(id,line)=>{
     records.push('write:'+id+':'+line)
     if(line.startsWith('/ctx-mod threshold'))return new Promise(ok=>saver=()=>{ratio=.63;records.push('commit:0.63');ok('saved')})
@@ -98,7 +107,44 @@ async function main(){
  await act(async()=>{button('Older events').props.onClick();await tick();await tick()})
  assert.equal(r.root.findAllByType('input').length,0);assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/)
  assert.match(JSON.stringify(r.toJSON()),/archive file identity changed/)
+ // A cached older page, raw event details and its download must all use
+ // the verification status from the latest authorized host read.
+ olderFault=false;oldRows=[{auditId:2,phase:'success',trigger:'manual',timestamp:1,before:100,after:31,projectedAfter:35}]
+ await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ await act(async()=>{button('Older events').props.onClick();await tick();await tick()})
+ assert.equal(JSON.parse(r.root.findByType('pre').props.children).phase,'success')
+ integrity={phase:'archive-conflict',trigger:'integrity',timestamp:2,before:null,after:null,reason:'Archive diverged'}
+ await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ const details=JSON.parse(r.root.findByType('pre').props.children)
+ await act(async()=>{button('Download displayed audit events').props.onClick();await tick()})
+ await act(async()=>{button('Download').props.onClick();await tick()})
+ const downloaded=JSON.parse(await exportedBlob.text())
+ assert.equal(downloaded.integrityNotice.phase,'archive-conflict');assert.deepEqual(downloaded.rows,[details])
+ // Two independent reads can overlap. A delayed *older* snapshot cannot
+ // resurrect state after the newer page request reports a replaced archive.
+ integrity=null;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ const droppedUnverifiedPage=!button('Latest events')
+ if(!droppedUnverifiedPage)await act(async()=>{button('Latest events').props.onClick();await tick()})
+ holdSnapshot=true
+ await act(async()=>{button('Refresh from host').props.onClick();await tick()})
+ assert.ok(releaseSnapshot);olderFault=true
+ await act(async()=>{button('Older events').props.onClick();await tick();await tick()})
+ assert.equal(r.root.findAllByType('input').length,0)
+ await act(async()=>{holdSnapshot=false;releaseSnapshot();await tick();await tick()})
+ assert.deepEqual({phase:details.phase,after:details.after,projectedAfter:details.projectedAfter,droppedUnverifiedPage,
+  cachedPanelsAfterFault:r.root.findAllByType('input').length},
+  {phase:'unverified-success',after:null,projectedAfter:null,droppedUnverifiedPage:true,cachedPanelsAfterFault:0})
+ // The old entry can still be present in this host's selector when another
+ // process tombstones it, or when a different Session reuses its ID.
+ for(const code of ['ctxModPanel/session-deleted','ctxModPanel/session-replaced'])for(const viaPage of [false,true]){
+   olderFault=archiveFault=false;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+   assert.ok(!input().props.disabled)
+   if(viaPage)olderFault=code;else archiveFault=code
+   await act(async()=>{button(viaPage?'Older events':'Refresh from host').props.onClick();await tick();await tick()})
+   assert.equal(r.root.findAllByType('input').length,0)
+   assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/);assert.match(JSON.stringify(r.toJSON()),/cached settings and logs were cleared/)
+ }
  await act(async()=>r.unmount())
- console.log(JSON.stringify({modelSwitchDuringWrite:true,postMutationRatio:0.63,highPrecisionCliRatio:ratio,immediateFailureLog:true,sessionFallback:true,highPrecisionCliRatioNotDirty:true,malformedSchemaRejected:true,authoritativeDenialClearsCache:true,archiveIdentityDriftClearsBothReads:true,records},null,2))
+ console.log(JSON.stringify({modelSwitchDuringWrite:true,postMutationRatio:0.63,highPrecisionCliRatio:ratio,immediateFailureLog:true,sessionFallback:true,highPrecisionCliRatioNotDirty:true,malformedSchemaRejected:true,authoritativeDenialClearsCache:true,archiveIdentityDriftClearsBothReads:true,deletionAndReusedIdClearCachedData:true,lateSnapshotCannotReviveCache:true,olderPageDownloadMatchesVerifiedView:true,records},null,2))
 }
 main().catch(e=>{console.error(e);process.exit(1)})

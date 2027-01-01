@@ -98,7 +98,14 @@ export const validate = (input, context)=>{
     }
     if (status === 'in_progress') {
         const given = raw.next_step;
-        const earlier = given===undefined?tasksOf(context.entries).find((task)=>task.taskId === taskId)?.nextStep?.value:undefined;
+        // One task's inherited next step does not require rebuilding every task.
+        // An explicit blank or any closed epoch stops inheritance, as in resolveField.
+        let earlier;
+        if(given===undefined)for(let i=context.entries.length-1;i>=0;i--){
+            const e=context.entries[i];if(e.task_id!==taskId)continue;
+            if(isClosedStatus(e.status))break;
+            if(typeof e.next_step==='string'){earlier=e.next_step;break}
+        }
         const hasStep = typeof given === 'string' ? given.trim() !== '' : given === undefined && (earlier ?? '').trim() !== '';
         if (!hasStep && (given === undefined || typeof given === 'string')) {
             problems.push('status 是 in_progress，必须写 next_step：换窗口后要接着做的下一步。任务做完了就标 done。');
@@ -114,7 +121,7 @@ export const validate = (input, context)=>{
         const record = context.history(refSeq);
         if (record === undefined) {
             problems.push(`request_ref #${refSeq} 在历史里不存在，请用 ctx_history 查一个真实的历史编号。`);
-        } else if (record.isPerson !== true && !isRelay(record)) {
+        } else if ((record.role !== 'user'||record.isPerson !== true) && !isRelay(record)) {
             problems.push(`request_ref #${refSeq} 的 role 是 ${record.role}，不是真人请求，也不是派发任务的转交，请指向用户亲口提的那条消息或派发这个任务的那条转交；都没有就省略 request_ref。`);
         }
     }
@@ -142,7 +149,7 @@ export const validate = (input, context)=>{
                 problems.push(`evidence #${seq} 的 role 是 ${record.role}，不是 tool，完成的证据要是工具结果。`);
             } else if (record.isError === true) {
                 problems.push(`evidence #${seq} 是一次报错的工具结果，不能当作完成的证据，请换成成功的工具结果。`);
-            } else if (start !== null && record.ts < start.ts) {
+            } else if (start !== null && ((start.afterSeq!==undefined ? seq<=start.afterSeq : record.ts<start.ts) || (context.nativeOrder&&refSeq!==undefined&&seq<=refSeq))) {
                 problems.push(`evidence #${seq} 的时间早于这个任务的起点（${start.from}），请换成任务开始之后的工具结果。`);
             }
         }
@@ -192,12 +199,14 @@ export const validate = (input, context)=>{
             }
             if (path === '' || match === '') return;
             const check = context.checkAnchor({
-                path,
-                match,
+                path: anchor.path,
+                match: anchor.match,
                 note: typeof anchor.note === 'string' ? anchor.note : ''
             });
-            if (check === 'missing-file') {
-                problems.push(`锚点 ${at} 的文件不存在：${path}，请确认路径，或先用工具读一下再写。`);
+            if (check === 'incomplete') {
+                problems.push(`锚点 ${at} 的历史分片不完整或过多，无法确认唯一位置；请用宿主工具完整重读文件。`);
+            } else if (check === 'missing-file') {
+                problems.push(`锚点 ${at} 的文件不存在或缺少可核对的读取：${path}，请先用宿主工具重读。`);
             } else if (check === 'no-match') {
                 problems.push(`锚点 ${at} 在 ${path} 里找不到 match 这段原文，请换一段确实存在于文件里的原文。`);
             } else if (check === 'ambiguous') {
@@ -215,12 +224,19 @@ export const defaultRequestSeq = (personSeq, relaySeq)=>{
     return Math.max(person, relay);
 };
 const taskStart = (taskId, refSeq, context)=>{
-    const first = context.entries.find((entry)=>entry.task_id === taskId);
+    let first,last,closed=false;
+    for(const e of context.entries)if(e.task_id===taskId){
+        if(!first||context.nativeOrder&&closed&&!isClosedStatus(e.status))first=e;
+        last=e;closed=isClosedStatus(e.status);
+        if(!context.nativeOrder)break;
+    }
+    if(context.nativeOrder&&closed)first=last;
     if (first !== undefined) {
         const ts = asInt(first.ts);
         return ts === undefined ? null : {
             ts,
-            from: `这个任务的第一条记录 #L${first.seq}`
+            ...(context.nativeOrder&&Number.isSafeInteger(first.through)?{afterSeq:Math.max(first.through,closed?(refSeq??defaultRequestSeq(context.latestPersonSeq,context.latestRelaySeq)??-1):-1)}:{}),
+            from: `这个任务本阶段的第一条记录 #L${first.seq}`
         };
     }
     const seq = refSeq ?? defaultRequestSeq(context.latestPersonSeq, context.latestRelaySeq);
@@ -229,6 +245,7 @@ const taskStart = (taskId, refSeq, context)=>{
     if (record === undefined) return null;
     return {
         ts: record.ts,
+        ...(context.nativeOrder?{afterSeq:seq}:{}),
         from: refSeq === undefined ? `省略 request_ref 时默认对应的请求 #${seq}；任务其实来自更早的请求，就用 request_ref 指明` : `request_ref 指向的 #${seq}`
     };
 };

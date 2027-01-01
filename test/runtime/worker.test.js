@@ -116,3 +116,14 @@ test('replacing the archived file after a stale reply strips fallback eligibilit
   try{await assert.rejects(runHandoffWorker(request),e=>e.code==='CTX_ARCHIVE_IDENTITY_CHANGED'&&/更换|身份/.test(e.message));assert(replaced)}
   finally{process.removeListener('worker',onWorker);if(replaced){rmSync(file,{force:true});renameSync(old,file)}}
 })
+test('large or non-JSON handoff metadata is rejected before worker startup and never treated as coverage failure',async t=>{
+  const {request}=await fixture(t)
+  for(const agents of [[{id:'x'.repeat(256*1024)}],new Map([['non-JSON','not a worker request']])]){
+    let workers=0;const spawned=()=>workers++;process.on('worker',spawned)
+    try{
+      await assert.rejects(runHandoffWorker({...request,option:{...request.option,agents}}),e=>/元数据/.test(e.message)&&e.code!=='CTX_MOD_LEDGER_STALE')
+      assert.equal(workers,0)
+    }finally{process.removeListener('worker',spawned)}
+  }
+  assert.match(await runHandoffWorker(request),/UTC/)
+})

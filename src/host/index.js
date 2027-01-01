@@ -6,7 +6,7 @@ import {renderPrompt} from '@deepseek-ai/dsh-system-prompt';
 import {createUserMessage,LlmError,CONTEXT_WINDOW_EXCEEDED_CODE} from '@deepseek-ai/dsh-llm';
 import {runtime} from '../runtime.js';
 import {estimateTokens} from '../core/index.js';
-import {answeredSpan,explicitRange,readSurfaceEvents,pressureThreshold,causeText,routeHeader,parseThreshold,modelRequestGate,allowsHostFallback,fallbackKey,failedAttempt,canRetryRecovery,requireHumanCommand,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed} from './policy.js';
+import {answeredSpan,explicitRange,readSurfaceEvents,pressureThreshold,causeText,proposalHeader,parseThreshold,checkModelRequest,allowsHostFallback,fallbackKey,failedAttempt,canRetryRecovery,requireHumanCommand,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed} from './policy.js';
 import {capturePresentation,nextPressure} from './pressure.js';
 import {registerTools} from './tools.js';
 import {panelText,logList} from './presentation.js';
@@ -21,6 +21,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
   static inject=[...BasicCompactionEngine.inject,'commands','tools'];
   constructor(ctx){
     super(ctx,{auto:false,quoteTokens:0,headroomTokens:0,maxTokens:2048,minSummaryTokens:128,maxSummaryOmissions:0});
+    this.freshSessions=new WeakSet();
     this.warned=new WeakMap();this.retried=new WeakMap();this.overflowAgents=new WeakMap();this.lastInspection=new WeakMap();
     this.queue=new WeakSet();this.ledgerWrites=new WeakMap();this.lastModelRequest=new WeakMap();
     this.reminders=new WeakMap();this.pendingNotes=new WeakMap();this.failures=new WeakMap();
@@ -96,7 +97,9 @@ export default class CtxModEngine extends BasicCompactionEngine {
       return config;
     },{prepend:true});
 
+    this.ctx.on('agent/created',({agent})=>{this.freshSessions.add(agent.session);},{prepend:true});
     this.ctx.on('session/event',(session,event)=>{
+      if(event.type==='request/header')this.freshSessions.delete(session);
       if(event.type==='assistant/message'&&!event.data.interrupted){
         const a=this.overflowAgents.get(session);if(a)this.retried.delete(a);
       }
@@ -185,7 +188,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
   async inspect(agent,signal,selected,projection={}){
     const session=agent.session,previous=session.requestHeader(),
       route=selected??agent.model?.current?.()??previous?.config??agent.options??{};
-    let base=routeHeader(previous,route)??(routeKey(route)?{config:{...route,...(agent.options?.maxTokens!==undefined?{maxTokens:agent.options.maxTokens}:{})}}:undefined);
+    let base=proposalHeader(previous,route,this.freshSessions.has(session),agent.options);
     if(projection.requestConfig&&routeKey(projection.requestConfig)===routeKey(route)){
       base={...base,config:{...projection.requestConfig}};delete base.adapterDefaults;
     }
@@ -233,21 +236,8 @@ export default class CtxModEngine extends BasicCompactionEngine {
     if(action==='new'){
       const s=agent.session,last=this.lastModelRequest.get(s),entry=this.ledgerWrites.get(s);
       if(!entry||(last&&entry<=last.entry))throw Error('请先为当前任务有效记账，再申请换窗');
-      // Query a rolling suffix until we know both the hourly count and the
-      // 30-settled-request gate; no full-history materialization on each ask.
-      const observations=[];let now=Date.now(),end=s.seq,settled=0,seenCheckpoint=false;
-      while(end>0){
-        const start=Math.max(0,end-512),rows=await s.readEvents(start,end);
-        if(rows.length!==end-start)throw Error('宿主历史缺口，未批准换窗');
-        observations.unshift(...rows);
-        for(let i=rows.length-1;i>=0&&!seenCheckpoint;i--){
-          const e=rows[i];if(e.type==='user/message'&&e.data?.source?.kind==='compact-checkpoint')seenCheckpoint=true;
-          else if(e.type==='assistant/message'||e.type==='assistant/attempt')settled++;
-        }
-        if(rows[0].time<now-3600000&&(seenCheckpoint||settled>=30))break;
-        end=start;
-      }
-      modelRequestGate(observations,await this.status(agent,signal),now);
+      const now=Date.now();
+      await checkModelRequest(s,()=>this.status(agent,signal),signal,now);
       signal?.throwIfAborted();
       if(this.queue.has(s))return '已排队，将在下一步安全检查。';
       this.queue.add(s);this.lastModelRequest.set(s,{entry,at:now});
@@ -466,7 +456,7 @@ export default class CtxModEngine extends BasicCompactionEngine {
     const session=agent.session,durable=session.requestHeader(),saved=session.requestContext(),
       route=agent.model?.current?.()??durable?.config??agent.options??{};
     const known=this.lastInspection.get(session),matches=routeKey(known)===routeKey(route);
-    let hdr=routeHeader(durable,route);
+    let hdr=proposalHeader(durable,route,this.freshSessions.has(session),agent.options);
     if(matches&&Number.isSafeInteger(known.reserve))hdr=hydrateDefaultOutput(hdr,{defaultMaxTokens:known.reserve},{maxOnly:true});
     const win=matches?known?.capacity??null:routeKey(route)&&routeKey(saved)===routeKey(route)?saved.contextWindow??null:null;
     const reserve=hdr?.config.maxTokens??(matches?known?.reserve??null:null),before=this.ctx.tokenMeter.measure(session,hdr).totalTokens,

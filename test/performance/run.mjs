@@ -24,7 +24,8 @@ const fs=statfsSync(base), mib=x=>+(x/2**20).toFixed(2), round=x=>+x.toFixed(2)
 // A conservative capacity guard, not a promised measured bound.
 const expected=events*sessions*3200+longKiB*1024*10
 assert(Number(fs.bavail)*Number(fs.bsize)>expected+256*2**20,'insufficient free disk for this stress run; choose --root')
-assert(!heavy||freemem()>Math.min(events*2500+500*2**20,3*2**30),'low available RAM; reduce --events')
+const available=process.availableMemory() // libuv may see a tighter process/container allowance than os.freemem()
+assert(!heavy||Math.min(freemem(),available)>Math.min(events*sessions*2500+500*2**20,3*2**30),'low available RAM; reduce --events')
 const treeBytes=p=>readdirSync(p,{withFileTypes:true}).reduce((s,d)=>s+(d.isDirectory()?treeBytes(join(p,d.name)):statSync(join(p,d.name)).size),0)
 const pkg=JSON.parse(readFileSync(join(target,'package.json'),'utf8'))
 const git=(...args)=>spawnSync('git',['-C',target,...args],{encoding:'utf8'}).stdout?.trim()
@@ -41,10 +42,10 @@ const rows=[], result={schema:1,source:{sourceTreeSha256:sourceHash(),runtimeCor
 async function measure(name,fn){
   let last=performance.now(),worst=0,ticks=0;const gaps=[];const tick=()=>{const n=performance.now();gaps.push(n-last);worst=Math.max(worst,n-last);last=n;ticks++}
   const timer=setInterval(tick,10);await delay(20);last=performance.now();worst=0;ticks=0;gaps.length=0
-  const wall=performance.now(),rssBefore=process.memoryUsage.rss();let value,elapsed
-  try{value=await fn();elapsed=performance.now()-wall;await delay(20)}finally{clearInterval(timer)}
+  const wall=performance.now(),rssBefore=process.memoryUsage.rss(),usage=process.resourceUsage();let value,elapsed,after
+  try{value=await fn();elapsed=performance.now()-wall;after=process.resourceUsage();await delay(20)}finally{clearInterval(timer)}
   gaps.sort((a,b)=>a-b);const pct=p=>gaps.length?round(gaps[Math.ceil(p*gaps.length)-1]):null
-  rows.push({name,p95GapMs:pct(.95),p99GapMs:pct(.99),ms:round(elapsed),maxHeartbeatGapMs:round(worst),maxHeartbeatOverdueMs:round(Math.max(0,worst-10)),ticks,rssBeforeMiB:mib(rssBefore),rssAfterMiB:mib(process.memoryUsage.rss()),processPeakRssMiB:round(process.resourceUsage().maxRSS/1024)})
+  rows.push({name,cpuUserMs:round((after.userCPUTime-usage.userCPUTime)/1000),cpuSystemMs:round((after.systemCPUTime-usage.systemCPUTime)/1000),fsReadOps:after.fsRead-usage.fsRead,fsWriteOps:after.fsWrite-usage.fsWrite,p95GapMs:pct(.95),p99GapMs:pct(.99),ms:round(elapsed),maxHeartbeatGapMs:round(worst),maxHeartbeatOverdueMs:round(Math.max(0,worst-10)),ticks,rssBeforeMiB:mib(rssBefore),rssAfterMiB:mib(process.memoryUsage.rss()),processPeakRssMiB:round(process.resourceUsage().maxRSS/1024)})
   return value
 }
 const fixed=1700000000000

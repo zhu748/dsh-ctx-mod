@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "synthetic": true,
+  "scenario": "same live Session, independent SQLite peer commits 4 more immutable log events before each sync",
+  "version": "0.3.0",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "startEvents": 20000,
+  "runs": [
+    {
+      "cursor": 20004,
+      "wallMs": 504.675,
+      "cpuMs": 583.77,
+      "maxHeartbeatGapMs": 36.54,
+      "ranges": 158,
+      "eventsRead": 20009,
+      "minSeq": 0
+    },
+    {
+      "cursor": 20008,
+      "wallMs": 405.276,
+      "cpuMs": 494.73,
+      "maxHeartbeatGapMs": 27.57,
+      "ranges": 158,
+      "eventsRead": 20013,
+      "minSeq": 0
+    },
+    {
+      "cursor": 20012,
+      "wallMs": 1213.747,
+      "cpuMs": 1235.44,
+      "maxHeartbeatGapMs": 243.82,
+      "ranges": 158,
+      "eventsRead": 20017,
+      "minSeq": 0
+    },
+    {
+      "cursor": 20016,
+      "wallMs": 526.965,
+      "cpuMs": 682.74,
+      "maxHeartbeatGapMs": 34.43,
+      "ranges": 158,
+      "eventsRead": 20021,
+      "minSeq": 0
+    },
+    {
+      "cursor": 20020,
+      "wallMs": 357.64,
+      "cpuMs": 373.35,
+      "maxHeartbeatGapMs": 25.63,
+      "ranges": 158,
+      "eventsRead": 20025,
+      "minSeq": 0
+    }
+  ]
+}

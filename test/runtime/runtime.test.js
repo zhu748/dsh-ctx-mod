@@ -194,7 +194,7 @@ test('delete is idempotent, removes all indexed state and prevents stale session
  for(const table of ['history','ledger','audit','event_hash','session_fallback'])assert.equal(db.prepare('SELECT count(*) n FROM '+table+' WHERE sid=?').get(s.id).n,0)
  }finally{db.close()}
  assert.match(await r.history(b,{action:'read',id:0}),/B-PRIVATE/)
- assert.equal(r.getSettings(s).summaryFallback,false)
+ assert.throws(()=>r.getSettings(s),{code:'CTX_SESSION_DELETED'})
 })
 test('DSH path tilde separators match host normalization',()=>{
  assert.equal(defaultRoot({DSH_HOME:'~\\test-home'}),join(homedir(),'test-home','data','ctx-mod'))
@@ -499,4 +499,111 @@ test('settled native and PTC ids may be reused by later host steps, exact result
  s.add('tool/call',{callId:'open',name:'bash',arguments:'{}'})
  s.add('tool/call',{callId:'open',name:'bash',arguments:'{}'})
  await assert.rejects(r.sync(s),/未结算调用中复用/)
+})
+test('a farther verified archive never widens a narrower explicit flush boundary',async t=>{
+ const {r}=setup(t),s=Session()
+ s.user('earlier');s.user('private retained tail');await r.sync(s)
+ await assert.rejects(r.history(s,{action:'read',id:1},{maxSeq:1}),/持久化边界/)
+ await assert.rejects(r.handoff(s,{maxSeq:1,emergency:true}),/持久化边界/)
+ assert.match(await r.history(s,{action:'read',id:1}),/private retained tail/)
+})
+test('prefix handoff cannot render a later retained person or relay through their ledger',async t=>{
+ const {r}=setup(t)
+ for(const kind of ['user','agent-message']){
+  const s=Session(kind);s.user('earlier work')
+  await r.ledgerAppend(s,{...entry,text:'EARLIER_PROGRESS'})
+  s.user('RETAINED_NEW_INPUT',kind)
+  await r.ledgerAppend(s,{...entry,task_id:'later',text:'DERIVED_FROM_RETAINED_INPUT'})
+  const checkpoint=await r.handoff(s,{budget:2000,range:{seqs:[0]}})
+  assert.match(checkpoint,/EARLIER_PROGRESS/)
+  assert.doesNotMatch(checkpoint,/RETAINED_NEW_INPUT|DERIVED_FROM_RETAINED_INPUT|#L2\b/)
+  assert.match(await r.ledgerRead(s,{query:'#L2'}),/DERIVED_FROM_RETAINED_INPUT/)
+ }
+})
+test('native input and path keep exact lone surrogates across restart and repair from verified legacy call',async t=>{
+ const {r,dir}=setup(t),s=Session(),arg='{"path":"a\uD800z"}'
+ s.add('tool/call',{name:'read',arguments:arg,callId:'opaque'})
+ await r.sync(s);r.close()
+ const result=s.add('tool/result',{message:{toolCallId:'opaque',content:[{type:'text',text:'original output'}]}})
+ const value=async field=>(await r.history(s,{action:'read',id:result,field})).split('\n').slice(1).join('\n')
+ assert.equal(await value('input'),arg);assert.equal(await value('path'),'a\uD800z')
+ r.close()
+ const old=new DatabaseSync(join(dir,'state.sqlite'))
+ try{
+   old.prepare('DELETE FROM field_utf16 WHERE sid=?').run(s.id)
+   old.prepare("UPDATE field_sizes SET meta=json_set(meta,'$.input[2]',0,'$.path[2]',0) WHERE sid=? AND seq=?").run(s.id,result)
+ }finally{old.close()}
+ const fork=Session();fork.e.push(...structuredClone(s.e));fork.e[0].data.arguments='{"path":"a\uDC00z"}'
+ await assert.rejects(r.sync(fork),/分叉/)
+ assert.equal(await value('input'),arg);assert.equal(await value('path'),'a\uD800z')
+})
+test('lossy session or call keys fail closed without touching a distinct well-formed key',async t=>{
+ const {r,dir}=setup(t),s=Session('sid-\uFFFD')
+ s.user('unchanged unrelated archive')
+ await r.sync(s)
+ await assert.rejects(r.deleteSession('sid-\uD800'),/会话 ID/)
+ await assert.rejects(r.sync(Session('sid-\uDC00')),/会话/)
+ assert.match(await r.history(s,{action:'read',id:0}),/unchanged unrelated archive/)
+ const other=Session('opaque');other.add('tool/call',{name:'read',callId:'id-\uDC00',arguments:'{}'})
+ await assert.rejects(r.sync(other),/精确区分/)
+ const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+   assert.equal(db.prepare('SELECT count(*) n FROM tombstone').get().n,0)
+   assert.equal(db.prepare('SELECT count(*) n FROM native_call WHERE sid=?').get(other.id).n,0)
+ }finally{db.close()}
+})
+test('every accepted session id fits its durable deletion marker after JSON escaping',async t=>{
+ const {r,dir}=setup(t),sid='\x01'.repeat(4096),s=Session(sid)
+ s.user('delete me');await r.sync(s);r.close();markPendingDeletion(dir,sid)
+ await assert.rejects(r.sync(s),/永久删除/)
+ await assert.rejects(r.sync(Session('a'.repeat(4097))),/会话/)
+})
+test('long NUL text uses bounded UTF-16 pages and exact offset after thousands of non-BMP characters',async t=>{
+ const {r,dir}=setup(t),s=Session(),body='\0head'+('😃z'.repeat(5000))+'TAIL\0after'
+ const id=s.tool('read',{path:'test'},body);await r.sync(s)
+ const result=await r.history(s,{action:'search',query:'tail\0af'})
+ assert.match(result,new RegExp('#'+id+' .*offset='+body.indexOf('TAIL')))
+ const get=async(off)=>(await r.history(s,{action:'read',id,offset:off,limit:17})).split('\n').slice(1).join('\n')
+ assert.equal(await get(14999),body.slice(14999,15016))
+ const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+   assert.equal(db.prepare("SELECT length(bytes) n FROM field_utf16 WHERE sid=? AND seq=? AND field='text'").get(s.id,id).n,body.length*2)
+ }finally{db.close()}
+})
+test('empty session settings, audit and deletion enforce birth identity before returning or mutating',async t=>{
+ const {r}=setup(t),first=Session('r',1),other=Session('r',2)
+ r.setSettings({summaryFallback:true},first)
+ assert.equal(r.getSettings(first).summaryFallback,true)
+ const mismatch={code:'CTX_SESSION_IDENTITY_CHANGED'},deleted={code:'CTX_SESSION_DELETED'}
+ assert.throws(()=>r.getSettings(other),mismatch)
+ assert.throws(()=>r.setSettings({thresholdRatio:.15},other),mismatch)
+ assert.throws(()=>r.audit(other,{attempt:'WRONG',phase:'no-change'}),mismatch)
+ await assert.rejects(r.logsPage(other),mismatch);assert.equal(r.getSettings().thresholdRatio,.8)
+ assert.equal((await r.logsPage(first)).rows.length,0)
+ await r.deleteSession(first.id)
+ assert.throws(()=>r.getSettings(first),deleted);assert.throws(()=>r.setSettings({thresholdRatio:.2},first),deleted)
+ assert.throws(()=>r.audit(first,{attempt:'DELETED',phase:'start'}),deleted)
+ await assert.rejects(r.logsPage(first),deleted);assert.equal(r.getSettings().thresholdRatio,.8)
+})
+test('legacy fallback opt-in without any recorded birth is never inherited by the next same-id session',async t=>{
+ const {r,dir}=setup(t),s=Session('unbound')
+ r.getSettings();const old=new DatabaseSync(join(dir,'state.sqlite'))
+ try{old.prepare('INSERT INTO session_fallback VALUES (?,1)').run(s.id)}finally{old.close()}
+ assert.equal(r.getSettings(s).summaryFallback,false)
+ await r.sync(s);r.close()
+ assert.equal(r.getSettings(s).summaryFallback,false)
+ r.setSettings({summaryFallback:true},s)
+ assert.equal(r.getSettings(s).summaryFallback,true)
+})
+test('short event logs containing long user text also render in a readonly worker',async t=>{
+ const {r}=setup(t),s=Session();s.user('a '.repeat(70000)+' LONG_REQ')
+ s.add('step/start',{})
+ await r.sync(s);await r.ledgerAppend(s,entry)
+ let workers=0
+ const inspect=()=>workers++
+ process.on('worker',inspect)
+ try{
+  const out=await r.handoff(s,{budget:1400})
+  assert.ok(workers>=1)
+  assert.match(out,/#L1/)
+  assert.match(await r.history(s,{action:'read',id:0,offset:140000}),/LONG_REQ/)
+ }finally{process.off('worker',inspect)}
 })

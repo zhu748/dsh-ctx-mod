@@ -35,8 +35,8 @@ function* clipped(text,cap){
   yield {type:'block-end',index:0,block:{type:'text',text}}
   yield {type:'finish',reason:{kind:'max-tokens',...(cap!==undefined?{maxTokens:cap}:{})}}
 }
-function* tool(name,args){
-  const id='fixture-'+plan.phase+'-'+(plan.phase.startsWith('reused')?'deliberately-fixed':randomUUID().slice(0,12))+'-'+calls,arg=JSON.stringify(args)
+function* tool(name,args,wireArguments){
+  const id='fixture-'+plan.phase+'-'+(plan.phase.startsWith('reused')?'deliberately-fixed':randomUUID().slice(0,12))+'-'+calls,arg=wireArguments??JSON.stringify(args)
   yield {type:'block-start',index:0,blockType:'tool-call'}
   yield {type:'tool-call-delta',index:0,id,name,argumentsDelta:arg}
   yield {type:'block-end',index:0,block:{type:'tool-call',id,name,arguments:arg}}
@@ -78,7 +78,45 @@ class Adapter extends LlmAdapter{
     if(options.purpose)throw Error('Unexpected auxiliary purpose: '+options.purpose)
     if(idleControls)await idleControls
     ++normal
-    if(normal>25)throw Error('Unexpected model loop')
+    if(normal>(plan.phase==='gateBoundary'?32:25))throw Error('Unexpected model loop')
+    if(plan.phase==='regionProbe'){
+      const retained=options.messages.filter(m=>m.source?.kind!=='compact-checkpoint')
+      trace({kind:'range-retained-visible',person:retained.some(m=>m.role==='user'&&textOf(m).includes('Track the separate task')),answer:retained.some(m=>m.role==='assistant'&&textOf(m).includes('RETAINED_ANSWER'))})
+      yield* out('REGION_CONTINUED');return
+    }
+    if(plan.phase==='regionNewBook'){
+      if(normal===1){yield* tool('ctx_ledger_append',book({task_id:'retained-task',title:'RETAINED_TASK_TITLE',text:'RETAINED_LEDGER_TEXT_V4',next_step:'RETAINED_NEXT_STEP_V4'}));return}
+      result('region-new-book',last);yield* out('RETAINED_ANSWER');return
+    }
+    if(plan.phase==='sourceSeed'){
+      if(normal===1){yield* ptc('for(const file_path of ["empty-source.js","missing-source.js","long-source.js"]) await tools.read({file_path});');return}
+      if(normal===2){yield* ptc(probe('ctx_ledger_append',book({anchors:[{path:'empty-source.js',match:'EMPTY_OLD_MARKER'},{path:'missing-source.js',match:'MISSING_OLD_MARKER'},{path:'long-source.js',match:'LONG_OLD_MARKER'}]})));return}
+      result('source-seed-book',last);yield* out('SOURCE_SEED_DONE');return
+    }
+    if(plan.phase==='sourceObserve'){
+      const files=['empty-source.js','missing-source.js','long-source.js']
+      if(normal>=1&&normal<=3){
+        if(normal>1)result('source-observation-'+(normal-1),last)
+        yield* tool('read',{file_path:files[normal-1]});return
+      }
+      if(normal===4)result('source-observation-3',last)
+      if(normal>=5)result('source-book-'+(normal-4),last)
+      const probes=[[files[0],'EMPTY_OLD_MARKER'],[files[1],'MISSING_OLD_MARKER'],[files[2],'LONG_OLD_MARKER'],[files[2],'AFTER_CLIPPED_VALID_MARKER']]
+      if(normal>=4&&normal<=7){
+        const [path,match]=probes[normal-4]
+        yield* tool('ctx_ledger_append',book({anchors:[{path,match}]}));return
+      }
+      yield* out('SOURCE_OBSERVED');return
+    }
+    if(plan.phase==='gateBoundary'){
+      if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
+      if(normal===2||normal===29){yield* tool('ctx_ledger_append',book());return}
+      if(normal===3||normal===30){yield* tool('ctx_context',{action:'new'});return}
+      if(normal===4)result('gate-too-soon',last)
+      if(normal<30){yield* tool('ctx_ledger_read',{view:'current',limit:1});return}
+      result('gate-accepted',last);trace({kind:'gate-resume',req:checkpoint.includes(req),next:checkpoint.includes(next)})
+      yield* out('GATE_CONTINUED');return
+    }
     if(plan.phase==='bookSeed'){
       if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
       if(normal===2){yield* tool('ctx_ledger_append',book());return}
@@ -224,6 +262,17 @@ class Adapter extends LlmAdapter{
       }
       result('reuse-raw',last);yield* out('REUSED_LOOKUP_DONE');return
     }
+    if(plan.phase==='inputUnitsSeed'){
+      // A provider can stream JS UTF-16 argument chunks with unpaired code
+      // units; DSH itself parses, accepts and persists this value. Compare
+      // the archive to that actual host wire spelling, not to a guessed JSON.
+      if(normal===1){yield* tool('ctx_history',{},'{"action":"search","query":"INPUT_MARKER|high=\ud800|low=\udc00|emoji=😀|  spaces  "}');return}
+      result('input-units-echo',last);yield* out('INPUT_UNITS_SEED');return
+    }
+    if(plan.phase==='inputUnitsResume'){
+      if(normal===1){yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'input'});return}
+      result('input-units-original',last);yield* out('INPUT_UNITS_DONE');return
+    }
     if(plan.phase==='unicodeSeed'){
       if(normal===1){yield* ptc('await tools.fixture_echo('+JSON.stringify({value:unicodeSample})+');');return}
       if(normal===2){yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
@@ -291,7 +340,7 @@ class Adapter extends LlmAdapter{
       if(normal===1){yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'raw',offset:0,limit:1200});return}
       result('emergency-original',last);yield* out('EMERGENCY_RESUMED');return
     }
-    if(plan.phase==='noBookSeed'){
+    if(['noBookSeed','priorExplicitCap'].includes(plan.phase)){
       if(normal===1){yield* tool('read',{file_path:'second.log',limit:1000});return}
       yield* out('NO_LEDGER');return
     }
@@ -305,6 +354,18 @@ class Adapter extends LlmAdapter{
 }
 export function apply(ctx){
   ctx.llm.registerAdapter(['ctx-regression'],new Adapter(ctx))
+  if(plan.phase==='regionProbe'){
+    let done=false
+    ctx.on('agent/pre-step',async({agent,signal},next)=>{
+      if(!done){
+        done=true
+        await ctx.get('compaction').compactRegion(plan.start,plan.end,agent,signal)
+        trace({kind:'public-explicit-region',start:plan.start,end:plan.end})
+      }
+      return next()
+    })
+  }
+  if(plan.phase==='priorExplicitCap')ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:28000}))
   if(plan.phase==='lateCap'){
     // Real DSH late per-request override, after pre-step projection but before
     // its prepared request reaches the actual adapter's output-cap fitter.
@@ -331,7 +392,7 @@ export function apply(ctx){
       return next()
     })
   }
-  if(plan.phase==='workerSeed'||plan.phase==='unicodeSeed'){
+  if(['workerSeed','unicodeSeed'].includes(plan.phase)){
     ctx.tools.register(defineTool({
       name:'fixture_echo',description:'Test-only read-only synthetic observation',
       host:'independent',parameters:{value:{type:'string',required:true}},

@@ -18,6 +18,10 @@ function mapArchiveFailure(error) {
   // stale copy from a connection whose file identity is no longer authoritative.
   if(error?.code==='CTX_ARCHIVE_IDENTITY_CHANGED')
     throw new RemoteError('ctxModPanel/archive-changed','CTX archive identity changed. Restart the host with the intended archive; cached state cannot be used.',{})
+  if(error?.code==='CTX_SESSION_DELETED')
+    throw new RemoteError('ctxModPanel/session-deleted','This Session was deleted or is pending deletion. Cached data cannot be used.',{})
+  if(error?.code==='CTX_SESSION_IDENTITY_CHANGED')
+    throw new RemoteError('ctxModPanel/session-replaced','This Session identity no longer matches the archive. Cached data cannot be used.',{})
   throw error
 }
 const codec = (name, parse) => ({mode:'strict',typeSymbol:name,create:()=>({parse})})

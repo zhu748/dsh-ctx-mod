@@ -244,10 +244,28 @@ let host,browser,page
   assert.deepEqual(counts(survivor),savedSurvivor)
   await page.getByRole('treeitem',{name:/Panel integration fixture/}).click();await page.getByText('OK',{exact:true}).first().waitFor()
   assert.ok(!events().some(e=>e.type==='command/run'&&e.data.name==='ctx-mod'&&e.data.args==='json'))
+  // A fresh browser context selects zh-CN through the native locale service.
+  // Inspect the same real Session via its labelled control, not a fixture DOM.
+  const chinese=await browser.newPage({locale:'zh-CN',viewport:{width:1280,height:820}})
+  try {
+    await chinese.goto(url,{waitUntil:'domcontentloaded'})
+    const cb=label=>chinese.getByRole('button',{name:label,exact:true}).first()
+    const start=cb('继续');await start.waitFor({state:'visible',timeout:4000}).catch(()=>{})
+    if(await start.isVisible())await start.click()
+    await chinese.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+    await cb('插件').click();await cb('dsh-ctx-mod').click()
+    const zh=chinese.getByRole('region',{name:'上下文压缩'})
+    await zh.getByText('64%',{exact:true}).waitFor()
+    assert.equal(await zh.getByRole('spinbutton',{name:'自动压缩比例（%）'}).inputValue(),'64')
+    await zh.getByRole('heading',{name:'最近的压缩记录'}).waitFor()
+    await zh.getByRole('button',{name:'立即压缩'}).click()
+    await zh.getByText('确认立即压缩此会话？',{exact:true}).waitFor()
+    await zh.getByRole('button',{name:'取消'}).click()
+  }finally{await chinese.close()}
   const result={host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
     platform:process.platform,arch:process.arch,browser:browser.version(),
     mode:'real DSH Web + Chromium, in-process scripted model; no external provider',
-    invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
+    chineseNativeLabelsAndConfirm:true,invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
     manual:{phase:'no-change',before:0,after:0,reason:saved[0].reason}}
   fs.writeFileSync(path.join(lab,'web-evidence.json'),JSON.stringify(result,null,2)+'\n')
   console.log(JSON.stringify(result,null,2),'\nDiscardable evidence:',lab)

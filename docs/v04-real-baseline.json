@@ -1,0 +1,34 @@
+{
+  "kind": "Observed failures of the unmodified, previously delivered v0.3.0 tarball; not candidate results",
+  "oldArtifact": {
+    "version": "0.3.0",
+    "sha256": "846bfc2405f1e2008e221be7dfa84aeab392a1a54c9bad13e458d03a784be01e"
+  },
+  "host": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "architecture": "x64",
+  "usesExternalModel": false,
+  "results": [
+    {
+      "case": "resumeCap",
+      "pass": false,
+      "error": "restart must not reject a fitting switch using obsolete explicit output controls: {\"kind\":\"error\",\"error\":{\"message\":\"\u5207\u6362\u6a21\u578b\u524d\u65e0\u6cd5\u5b89\u5168\u538b\u7f29\uff1b\u539f\u4f1a\u8bdd\u4fdd\u7559\uff1a\u8d26\u672c\u672a\u8986\u76d6\u5f53\u524d\u5de5\u4f5c\uff1a\u5f53\u524d\u7a97\u53e3\u6700\u8fd1\u7528\u6237\u8bf7\u6c42\u4e4b\u540e\u987b\u6709\u6548\u8bb0\u8d26\uff1b\u672a\u8bb0\u8d26\u5de5\u5177 1 \u6761\uff0c\u672a\u8bb0\u8d26\u5199\u64cd\u4f5c 0 \u9879\u3002\u672a\u6279\u51c6\u65e0\u6458\u8981\u6362\u7a97\u3002\",\"code\":\"MODEL_SWITCH_COMPACTION_FAILED\"}}\n+ actual - expected\n\n+ 'error'\n- 'completed'\n"
+    },
+    {
+      "case": "sourceObservations",
+      "pass": false,
+      "error": "{\"oldAnchorAccepted\":{\"afterEmpty\":true,\"afterRemoval\":true,\"afterChangedClippedLine\":true},\"acceptedVisibleLineBelowClipped\":false,\"books\":[\"\u5df2\u8bb0\u8d26 #L2 \u00b7 parser \u00b7 in_progress\uff08\u7a97\u53e3 1\uff09\",\"\u5df2\u8bb0\u8d26 #L3 \u00b7 parser \u00b7 in_progress\uff08\u7a97\u53e3 1\uff09\",\"\u5df2\u8bb0\u8d26 #L4 \u00b7 parser \u00b7 in_progress\uff08\u7a97\u53e3 1\uff09\",\"Error: \u8bb0\u8d26\u5931\u8d25\uff0c\u672c\u6279\u538b\u7f29\u5df2\u6682\u505c\uff1a\u951a\u70b9 1 \u5728 long-source.js \u91cc\u627e\u4e0d\u5230 match \u8fd9\u6bb5\u539f\u6587\uff0c\u8bf7\u6362\u4e00\u6bb5\u786e\u5b9e\u5b58\u5728\u4e8e\u6587\u4ef6\u91cc\u7684\u539f\u6587\u3002\"],\"missingRead\":\"Error: cannot read \\\"[isolated workspace]/missing-source.js\\\": not found\"}\n+ actual - expected\n\n  [\n+   true,\n+   true,\n+   true,\n    false,\n-   false,\n-   false,\n-   true\n  ]\n"
+    },
+    {
+      "case": "retainedLedger",
+      "pass": false,
+      "error": "prefix checkpoint must not claim still-visible later ledger facts: RETAINED_TASK_TITLE,RETAINED_LEDGER_TEXT_V4,RETAINED_NEXT_STEP_V4\n+ actual - expected\n\n+ [\n+   'RETAINED_TASK_TITLE',\n+   'RETAINED_LEDGER_TEXT_V4',\n+   'RETAINED_NEXT_STEP_V4'\n+ ]\n- []\n"
+    },
+    {
+      "case": "unicodeNativeInput",
+      "pass": false,
+      "error": "native input must equal the authoritative host tool/call argument string even across restart\n+ actual - expected\n\n+ '{\"action\":\"search\",\"query\":\"INPUT_MARKER|high=\ufffd|low=\ufffd|emoji=\ud83d\ude00|  spaces  \"}'\n- '{\"action\":\"search\",\"query\":\"INPUT_MARKER|high=\\ud800|low=\\udc00|emoji=\ud83d\ude00|  spaces  \"}'\n"
+    }
+  ]
+}

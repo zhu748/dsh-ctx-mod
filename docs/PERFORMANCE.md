@@ -1,5 +1,7 @@
 # 如何复核性能，而不碰正在工作的会话
 
+本轮 v0.4 的实测对照、资源边界和已知回归见 [独立性能复审](PERFORMANCE-v0.4.zh.md)。
+
 这是**组件压力测试**，不是模型跑分。夹具把合成事件按宿主的 Session 读取接口送入插件，实际使用插件的 SQLite、任务账本和交接渲染器。它不启动 DSH、不使用账号、不发送任何模型请求。真实宿主及模拟模型的执行单独见 `test/real-dsh/`；真实 Web 验收见 `test/panel/web-e2e.cjs`。
 
 ## 复跑
@@ -15,8 +17,8 @@ node test/performance/lock.mjs . 2000 --check
 # 长会话；--root 指向临时数据父目录，避免把大库放在 tmpfs
 node test/performance/run.mjs --events 100000 --sessions 1 --tasks 1000 --root test-results/tmp --json test-results/100k.json
 node test/performance/run.mjs --events 200000 --sessions 1 --tasks 1500 --root test-results/tmp --json test-results/200k.json
-# 专用机器：百万条、1 万任务、16 MiB 大字段，显式同意大负载
-node --max-old-space-size=6144 test/performance/run.mjs --large --events 1000000 --sessions 1 --tasks 10000 --long-kib 16384 --root test-results/tmp --json test-results/1m.json
+# 专用磁盘与足够余量：百万事件归档、暖校验与四条增量；默认 heap，不验证百万换窗
+node test/performance/run.mjs --large --events 1000000 --sessions 1 --phase cold --root test-results/tmp --json test-results/1m-cold.json
 ```
 
 比较版本时可用 `git worktree add --detach ../ctx-baseline v0.1.0` 签出老标签。在新仓库执行**同一份**脚本，只为旧版增加 `--target ../ctx-baseline`，两次使用完全相同的 `--events/--sessions/--tasks/--long-kib`。用 `node test/performance/compare.mjs old.json new.json` 对齐比较。建议在空闲机器预热后分别重复 3 次，保留各次 JSON；计时、磁盘缓存和共享主机负载会抖动。不要在生产会话上跑百万级测试；内存/磁盘检查只做初步筛选，并非可用空间保证。

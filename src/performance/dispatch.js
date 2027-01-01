@@ -3,6 +3,7 @@
 import {Worker} from 'node:worker_threads'
 import {lstatSync} from 'node:fs'
 import {dirname,isAbsolute} from 'node:path'
+import {estimateEvent,SMALL} from './event-budget.js'
 const MAX_QUEUE=16, JOB_TIMEOUT=120_000
 let active=false
 const queue=[]
@@ -51,7 +52,7 @@ function pump(){
       }else{
         const e=Error(typeof m.error?.message==='string'?m.error.message.slice(0,800):'只读交接失败，未换窗')
         // Only the runtime's explicit semantic coverage failure is eligible for host fallback.
-        if(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(m.error?.code))e.code=m.error.code
+        if(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED','CTX_SESSION_IDENTITY_CHANGED','CTX_SESSION_DELETED'].includes(m.error?.code))e.code=m.error.code
         reported=e // wait for normal exit and recheck file identity even on semantic errors
       }
     })
@@ -69,7 +70,9 @@ export function runHandoffWorker({file,sid,option,expectedRevision,signal}){
   if(signal?.aborted)return Promise.reject(abortError())
   if(queue.length>=MAX_QUEUE)return Promise.reject(Error('只读交接队列繁忙，未换窗；请稍后重试'))
   return new Promise((resolve,reject)=>{
-    const identity=fileIdentity(file),data=structuredClone({file,sid,option,expectedRevision})
+    const request={file,sid,option,expectedRevision}
+    if(estimateEvent(request)>=SMALL)throw Error('交接元数据超过安全内存预算，未换窗')
+    const identity=fileIdentity(file),data=structuredClone(request)
     const job={data,identity,signal,resolve,reject,running:false,finished:false}
     const stop=e=>{
       if(job.finished)return

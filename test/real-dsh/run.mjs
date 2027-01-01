@@ -1,6 +1,7 @@
 // Integration test against a separately installed, official, UNMODIFIED DSH CLI.
 // DSH_CLI_BIN=/abs/path/to/node_modules/@deepseek-ai/dsh/lib/bin.js node test/real-dsh/run.mjs
 // DSH_TEST_TARBALL=/absolute/plugin.tgz can test a release payload instead of packing the checkout.
+import {verifyInstalledPayload} from './installed-payload.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,realpathSync,readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -37,6 +38,7 @@ const add=exec(process.execPath,[bin,'plugin','--profile','headless','add',resol
 writeFileSync(join(lab,'install.log'),add.stdout+add.stderr)
 assert.ok(JSON.parse(readFileSync(join(profile,'package.json'))).dsh.profile.bundles.includes('dsh-ctx-mod'),'CLI must activate the installed bundle')
 const plugin={version:JSON.parse(readFileSync(join(profile,'node_modules','dsh-ctx-mod','package.json'))).version,sha256:createHash('sha256').update(readFileSync(pkg)).digest('hex')}
+verifyInstalledPayload(pkg,join(profile,'node_modules','dsh-ctx-mod'))
 console.log('Installed test package:',plugin.version,plugin.sha256)
 const fixture=new URL('fixture.mjs',import.meta.url).href
 const patch=model=>writeFileSync(join(profile,'cordis.patch.yml'),`- id: agent-default-model

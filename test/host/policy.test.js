@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseThreshold,pressureThreshold,routeHeader,answeredSpan,modelRequestGate,allowsHostFallback} from '../../src/host/policy.js';
+import {parseThreshold,pressureThreshold,routeHeader,proposalHeader,answeredSpan,checkModelRequest,allowsHostFallback} from '../../src/host/policy.js';
 import {panelText,logList} from '../../src/host/presentation.js';
 
 test('human settings reject nonsensical input; effective tokens follow route immediately',()=>{
@@ -15,6 +15,16 @@ test('route switch discards old adapter defaults; keeps explicit cap; never muta
   assert.deepEqual(routeHeader(h,small),{config:small});assert.ok(h.config.maxTokens);
   assert.equal(routeHeader({...h,adapterDefaults:{}},small).config.maxTokens,16000);
   assert.equal(routeHeader(h,h.config),h);
+});
+test('a resumed loop proposes only NEW agent options/selection; its later steps preserve explicit controls',()=>{
+  const old={config:{provider:'a',model:'large',maxTokens:28000,reasoningEffort:'high',temperature:0.7},
+    tools:[{name:'example'}],adapterDefaults:{reasoningEffort:true}};
+  const same={provider:'a',model:'large'}, next={provider:'b',model:'small',reasoningEffort:'low'};
+  assert.deepEqual(proposalHeader(old,same,true,{}),{config:same,tools:old.tools});
+  assert.deepEqual(proposalHeader(old,next,true,{maxTokens:500}),{config:{...next,maxTokens:500},tools:old.tools});
+  assert.equal(proposalHeader(old,same,false,{}),old);
+  assert.deepEqual(proposalHeader(old,next,false,{}),{config:{...next,maxTokens:28000,temperature:0.7},tools:old.tools});
+  assert.deepEqual(proposalHeader(undefined,same,true,{maxTokens:512}),{config:{...same,maxTokens:512}});
 });
 const ev=(seq,type)=>({seq,type});
 function make(surfaceNodes,events) {
@@ -45,16 +55,32 @@ test('panel distinguishes host estimates and no-change from commits',()=>{
 });
 
 
-test('model-request gate counts settled model attempts, not tools; persisted hourly limit survives restart',()=>{
+test('model-request gate counts settlements, not tools; latest checkpoint resets count, hour cap survives restart',async()=>{
   const steps=Array.from({length:30},()=>({type:'assistant/message'}));
   const tools=Array.from({length:75},()=>({type:'tool/result'}));
   const cp={type:'user/message',data:{source:{kind:'compact-checkpoint'}},time:12000};
-  const under={thresholdTokens:800,usedTokens:750}, full={...under,usedTokens:801};
-  assert.throws(()=>modelRequestGate(tools,under,50000),/0 次/);
-  assert.doesNotThrow(()=>modelRequestGate(steps,under,50000));
-  assert.throws(()=>modelRequestGate([...steps,cp],under,50000),/0 次/);
-  assert.doesNotThrow(()=>modelRequestGate([cp],full,50000));
-  assert.throws(()=>modelRequestGate([...Array(4).fill(cp),...steps],full,50000),/上限 4/);
+  const stub=events=>({seq:events.length,readEvents:async(a,b)=>events.slice(a,b).map((e,i)=>({...e,seq:a+i}))});
+  const under={thresholdTokens:800,usedTokens:750},full={...under,usedTokens:801};
+  const gate=(events,p)=>checkModelRequest(stub(events),p,undefined,50000);
+  await assert.rejects(gate(tools,under),/0 次/);
+  await gate(steps,()=>{throw Error('mature gate does not need a provider metadata lookup')});
+  await assert.rejects(gate([...steps,cp],under),/0 次/);
+  await gate([cp],full);
+  await assert.rejects(gate([...Array(4).fill(cp),...steps],full),/上限 4/);
+  await assert.rejects(gate([...steps,cp,...Array(1100).fill(tools[0]),steps[0]],under),/1 次/);
+  await gate([cp,{...cp,time:50000-3600000},cp,{...cp,time:50001},cp,...steps],under);
+  let reads=0;
+  const large={seq:200000,readEvents:async(a,b)=>{reads++;return Array.from({length:b-a},(_,i)=>({...cp,seq:a+i}))}};
+  await assert.rejects(checkModelRequest(large,()=>{throw Error('not needed')},undefined,50000),/上限 4/);
+  assert.equal(reads,1);
+  const stop=new AbortController(),interrupted={...large,readEvents:async(a,b)=>{stop.abort();return Array.from({length:b-a},(_,i)=>({...steps[0],seq:a+i}))}};
+  await assert.rejects(checkModelRequest(interrupted,full,stop.signal,50000),{name:'AbortError'});
+  const c=new AbortController();let release;
+  const hung={seq:1,readEvents:()=>new Promise(resolve=>{release=resolve})};
+  const waiting=checkModelRequest(hung,full,c.signal,50000);
+  c.abort();
+  try{await assert.rejects(waiting,{name:'AbortError'});}finally{release([])}
+  await assert.rejects(checkModelRequest({seq:2,readEvents:async()=>[{seq:1},{seq:1}]},full),/缺口/);
 });
 test('stock model fallback enabled only for classified fresh-ledger failure, never corruption or cancellation',()=>{
   const stale={code:'CTX_MOD_LEDGER_STALE'};
