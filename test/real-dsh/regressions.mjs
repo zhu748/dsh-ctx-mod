@@ -158,7 +158,7 @@ await test('fixedEnvelopeRepeat',()=>{
     const seed=run('fixedEnvelopeRepeat','UTC timestamps are mandatory.',{model:'tiny'});
     assert.equal(final(seed),'FIXED_ENVELOPE_COMPLETE');
     const calls=traceKind(seed,'request');
-    assert.equal(calls.length,13,'all twelve small ledger writes and the final reply completed');
+    assert.equal(calls.length,23,'all twenty-two small ledger writes and the final reply completed');
     assert.ok(calls.every(r=>r.purpose==='conversation'&&r.pressure<11000));
     const starts=seed.rows.filter(r=>r.type==='compaction/start'), ends=seed.rows.filter(r=>r.type==='compaction/end');
     assert.equal(starts.length,ends.length);
@@ -176,7 +176,7 @@ await test('fixedEnvelopeRepeat',()=>{
     const audit=db.prepare('SELECT event FROM audit ORDER BY id').all().map(r=>JSON.parse(r.event));db.close();
     const ok=audit.filter(r=>r.phase==='success'&&r.trigger==='pressure');
     assert.ok(ok.every(r=>r.projectedAfter<r.projectedBefore));
-    assert.ok(ok.length<=4);
+    assert.ok(ok.length>0&&ok.length<=4);
     assert.ok(audit.some(r=>r.phase==='no-change'&&r.surfaceChanged===false&&r.projectedBefore>=4800));
     return {requests:calls.length,compactions:ok.length,attempts:starts.length,maxPressure:Math.max(...calls.map(r=>r.pressure)),auxiliaryCalls:0};
   }finally{env.DSH_CTX_MOD_HOME=prev}

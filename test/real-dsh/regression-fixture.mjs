@@ -140,7 +140,7 @@ class Adapter extends LlmAdapter{
       yield* out('NARROW_SWITCH_CONTINUED');return;
     }
     if(plan.phase==='fixedEnvelopeRepeat'){
-      if(normal<13){yield* tool('ctx_ledger_append',book({text:'Completed a small synthetic operation ' + normal, next_step:'Proceed to operation ' + (normal+1)}));return}
+      if(normal<23){yield* tool('ctx_ledger_append',book({text:'Completed a small synthetic operation ' + normal, next_step:'Proceed to operation ' + (normal+1)}));return}
       yield* out('FIXED_ENVELOPE_COMPLETE');return;
     }
     if(plan.phase==='coreParitySeed'){
