@@ -39,7 +39,22 @@ npm pack
    ```
    对已有 Headless 会话用原来的 `--session-id` 恢复；已有的原始宿主事件按需导入，**不会编造安装前的账本**。以上两种安装择其一，除非两边都需要。环境的模型、授权、网络、支付设置仍由 DSH 管理。
 
-**让 DSH 模型帮你装：**把 tarball 放到宿主上的已知路径，告诉模型：“请在当前 DSH profile 安装这个本地 bundle：`/绝对路径/dsh-ctx-mod-0.0.1.tgz`，安装后核实已启用，并告诉我如何进入 CTX 编码。”有 DSH 的 `plugin_manager` 时走原生安装和批准流程；没有时用上述 CLI。在宿主上安装插件意味着允许运行该包代码，应先核实来源。也可在已发布仓库中使用**自己的实际仓库地址和已审阅的 commit**作为 pnpm 的 Git 安装目标；无需 npm 发布。
+### 让 DSH 模型自己安装（直接复制给模型）
+
+> 请在当前 DeepSeek Harness 实际使用的 profile 中安装 dsh-ctx-mod v0.0.1。项目地址：https://github.com/zhu748/dsh-ctx-mod ，正式安装包：https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/dsh-ctx-mod-0.0.1.tgz 。先检查 DSH 版本为 0.4.1-alpha.2、Node 版本符合 README 要求；下载该安装包并核对 Release 提供的 SHA-256，再通过原生 plugin_manager 或 `dsh plugin --profile <当前profile> add <本地安装包路径>` 安装。不要重置现有 profile，不要擅自安装到其他 profile。完成后核实插件已启用；Web 告诉我如何选择「CTX 编码」会话，Headless 告诉我如何检查 `/ctx-mod`。如果安装或兼容性检查失败，请报告原始错误而不是强行绕过。
+
+也可手动执行（以 Web profile 为例）：
+
+```sh
+curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/dsh-ctx-mod-0.0.1.tgz
+curl -fL -O https://github.com/zhu748/dsh-ctx-mod/releases/download/v0.0.1/SHA256SUMS
+sha256sum -c SHA256SUMS
+dsh plugin --profile web add ./dsh-ctx-mod-0.0.1.tgz
+dsh --profile web --dump-config
+```
+
+如果无法下载 Release，可按上面的源码获取方法从 GitHub 的 v0.0.1 tag 克隆、审查并 `npm pack`，再安装生成的本地 tarball。安装插件意味着允许运行包代码，应先核实来源。无需配置 GitHub token 或 npm 发布账户。
+
 
 ## 从离线 v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 升级（请先备份）
 
