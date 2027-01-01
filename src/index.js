@@ -13,7 +13,7 @@ export function apply(ctx) {
   // await this notification. Keep the listener on this root, not a Session's
   // preset whose revision may already have retired.
   ctx.on('workspace/session-deleted', async({sessionIds})=>{await runtime.removeSessions(sessionIds)})
-  if(usesPresetPlane(rows,bundles)){
+  if(usesPresetPlane(rows,bundles,row=>rowDisabled(row,ctx))){
     ctx.inject(['agentPresets'],child=>mountDerivedPreset(child))
     if(bundles.includes('@deepseek-ai/dsh-web-app'))ctx.use(CtxModPanelRemote)
     else ctx.logger.info('dsh-ctx-mod: scoped mode available; explicitly select agent-preset-registry default: ctx-mod for SDK-preset. Existing defaults are not modified.')

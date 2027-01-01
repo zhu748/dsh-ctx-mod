@@ -1,16 +1,18 @@
 // Test-only scripted adapter. Actual official DSH host, native/PTC tool dispatch,
 // command control plane and persistence; never contacts a provider.
 import {createRequire} from 'node:module'
-import {appendFileSync} from 'node:fs'
+import {appendFileSync,readFileSync,existsSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHook} from 'node:async_hooks'
+import {randomUUID} from 'node:crypto'
 const reqModule=createRequire(process.env.E2E_DSH_BIN)
 const {LlmAdapter,CONTEXT_WINDOW_EXCEEDED_CODE}=await import(pathToFileURL(reqModule.resolve('@deepseek-ai/dsh-llm')))
 const {defineTool}=await import(pathToFileURL(reqModule.resolve('@deepseek-ai/dsh-tools')))
 export const name='ctx-mod-regression-fixture'
-export const inject=['llm','commands','tokenMeter','tools']
+export const inject=['llm','commands','tokenMeter','tools','sessions']
 const plan=JSON.parse(process.env.E2E_PLAN)
-const trace=d=>appendFileSync(process.env.E2E_TRACE,JSON.stringify({phase:plan.phase,...d})+'\n')
+const trace=d=>appendFileSync(process.env.E2E_TRACE,JSON.stringify({phase:plan.phase,at:Date.now(),...d})+'\n')
 const marker='ORIGINAL_PTC_A', line="export const originalMarker = 'ORIGINAL_PTC_A';"
 const latest="export const omittedLatestWrite = 'AFTER_LEDGER_PTC_B';"
 const req='UTC timestamps are mandatory', next='Continue parser in original order.'
@@ -18,6 +20,8 @@ const overflowMarker='CENTER_ONLY_α_EXIT_19: preserve  both  spaces'
 const textOf=m=>m?.content?.filter(b=>b.type==='text').map(b=>b.text).join('\n')||''
 let agent,calls=0,normal=0,idleControls,readSeq,pruneSeq,checkpointEnded=false,overflowStage=0,inCompaction=false,workerThreads=0,fixtureSettled=0
 const workerMarker='WORKER_ORIGINAL_α: preserve  both  spaces'
+const unicodeSample='ALIAS_MARKER|astral=😀|high=\ud800|low=\udc00|nul=\u0000|  spaces  |END'
+const crashLine="export const interruptedWrite = 'PTC_CRASH_ACTUAL_WRITE';"
 const command=async(ctx,line)=>{
   const run=await ctx.commands.execute(agent,line,[],AbortSignal.timeout(18000))
   trace({kind:'command',line,result:run?.result,pressure:ctx.tokenMeter.measure(agent.session).totalTokens})
@@ -25,8 +29,14 @@ const command=async(ctx,line)=>{
 }
 function* out(text){yield {type:'block-start',index:0,blockType:'text'};yield {type:'text-delta',index:0,text};yield {type:'block-end',index:0,block:{type:'text',text}};yield {type:'finish',reason:{kind:'stop'}}}
 function* fail(code,message){yield {type:'finish',reason:{kind:'error',failure:{code,message}}}}
+function* clipped(text,cap){
+  yield {type:'block-start',index:0,blockType:'text'}
+  yield {type:'text-delta',index:0,text}
+  yield {type:'block-end',index:0,block:{type:'text',text}}
+  yield {type:'finish',reason:{kind:'max-tokens',...(cap!==undefined?{maxTokens:cap}:{})}}
+}
 function* tool(name,args){
-  const id='fixture-'+plan.phase+'-'+calls,arg=JSON.stringify(args)
+  const id='fixture-'+plan.phase+'-'+(plan.phase.startsWith('reused')?'deliberately-fixed':randomUUID().slice(0,12))+'-'+calls,arg=JSON.stringify(args)
   yield {type:'block-start',index:0,blockType:'tool-call'}
   yield {type:'tool-call-delta',index:0,id,name,argumentsDelta:arg}
   yield {type:'block-end',index:0,block:{type:'tool-call',id,name,arguments:arg}}
@@ -41,14 +51,21 @@ const idOf=s=>Number(s.match(/^#(\d+)\b/m)?.[1])
 const cap=id=>id==='tiny'?12000:id==='medium'?40000:id==='small'||id==='wide-but-rejects'?100000:200000
 class Adapter extends LlmAdapter{
   constructor(ctx){super();this.ctx=ctx}
-  async resolveModel(provider,id){return {provider,id,name:id,context:{contextWindow:cap(id)},defaultMaxTokens:id==='tiny'||id==='medium'||id==='wide-but-rejects'?1000:20000}}
+  async resolveModel(provider,id){return {provider,id,name:id,context:{contextWindow:cap(id)},defaultMaxTokens:id==='medium'&&plan.phase==='dynamicReserve'?25000:id==='tiny'||id==='medium'||id==='wide-but-rejects'?1000:20000}}
   async *stream(options){
     const last=options.messages.findLast(m=>m.role==='tool')
     const checkpoint=options.messages.filter(m=>m.source?.kind==='compact-checkpoint').map(textOf).join('\n')
     const pressure=this.ctx.tokenMeter.measure(agent.session).totalTokens
     ++calls
-    trace({kind:'request',purpose:options.purpose||'conversation',calls,pressure,model:options.model,checkpoint:checkpoint.slice(0,26000),lastToolLength:textOf(last).length,toolNames:calls===1?options.tools?.map(t=>t.name):undefined})
+    trace({kind:'request',purpose:options.purpose||'conversation',calls,pressure,model:options.model,maxTokens:options.maxTokens,checkpoint:checkpoint.slice(0,26000),lastToolLength:textOf(last).length,toolNames:calls===1?options.tools?.map(t=>t.name):undefined})
     if(options.purpose==='compaction'){
+      if(plan.phase==='routeRevoke'){
+        if(options.model==='large'){
+          await command(this.ctx,'/ctx-mod fallback off')
+          yield* fail('BAD_REQUEST','Former summary route failed after authorization withdrawal');return
+        }
+        yield* out('SECOND_SUMMARY_ROUTE_MUST_NOT_BE_CALLED');return
+      }
       if(plan.phase==='fallbackRevoke'){
         // Actual owner command during the in-flight optional summary.
         // The result is synthetic, but approval withdrawal and checkpoint
@@ -67,6 +84,10 @@ class Adapter extends LlmAdapter{
       if(normal===2){yield* tool('ctx_ledger_append',book());return}
       result('book-result',last);yield* out('BOOKED');return
     }
+    if(plan.phase==='firstLarge'){
+      trace({kind:'initial-marker',intact:options.messages.some(m=>textOf(m).includes('FIRST_UNANSWERED_END'))})
+      yield* out('FIRST_INPUT_RETAINED');return
+    }
     if(plan.phase==='largePrompt'){
       if(pressure>=40000){
         trace({kind:'provider-overflow',pressure})
@@ -74,6 +95,43 @@ class Adapter extends LlmAdapter{
       }
       trace({kind:'large-input-preserved',hasMarker:options.messages.some(m=>textOf(m).includes('ADMISSION_END_MARKER'))})
       yield* out('LARGE_INPUT_DONE');return
+    }
+    if(['dynamicEnvelope','dynamicReserve','lateCap'].includes(plan.phase)){
+      if(pressure+(options.maxTokens??0)>=40000){
+        trace({kind:'provider-overflow',pressure,reserve:options.maxTokens})
+        yield* fail(CONTEXT_WINDOW_EXCEEDED_CODE,'Synthetic provider rejects request envelope over capacity');return
+      }
+      trace({kind:'dynamic-observed',systemMarker:options.messages.some(m=>m.role==='system'&&textOf(m).includes('DYNAMIC_SYSTEM_MARKER')),
+        toolMarker:options.tools?.some(t=>t.name==='dynamic_fixture'&&t.description?.includes('DYNAMIC_TOOL_MARKER')),
+        maxTokens:options.maxTokens,hasCheckpoint:!!checkpoint,req:checkpoint.includes(req)})
+      yield* out('DYNAMIC_RETAINED');return
+    }
+    if(plan.phase==='clipSeed'){
+      if(normal===1){yield* tool('ctx_ledger_append',book());return}
+      result('clip-book',last);yield* out('CLIP_SEED_DONE');return
+    }
+    if(plan.phase==='clipProbe'){
+      if(normal===1){trace({kind:'synthetic-fitted-cut',pressure});yield* clipped('PARTIAL_FITTED_OUTPUT',1000);return}
+      yield* out('CLIP_RECOVERED');return
+    }
+    if(plan.phase==='clipNoRange'){
+      trace({kind:'synthetic-fitted-cut',pressure});yield* clipped('PARTIAL_FITTED_NO_RANGE',1000);return
+    }
+    if(plan.phase==='overflowChain'){
+      // Older answered history is deliberately large (a user prompt), so
+      // pruning the unread tool result alone cannot fit the provider.
+      // A ledger is written before the tool call, in the SAME turn.
+      const hard=18500
+      if(pressure>=hard){
+        trace({kind:'provider-overflow',pressure,stage:overflowStage})
+        yield* fail(CONTEXT_WINDOW_EXCEEDED_CODE,'Synthetic provider has a tighter actual request limit');return
+      }
+      if(overflowStage===0){overflowStage=1;yield* tool('ctx_ledger_append',book());return}
+      if(overflowStage===1){result('chain-book',last);overflowStage=2;yield* tool('read',{file_path:'original.log',limit:1000});return}
+      if(overflowStage===2){
+        trace({kind:'chain-recovered',hasRequirement:checkpoint.includes(req),hasNext:checkpoint.includes(next),hasUnreadTool:textOf(last).length>0})
+        yield* out('CHAIN_RECOVERED');return
+      }
     }
     if(plan.phase==='overflow'){
       // The assistant issues TWO large reads in the same turn. Each can cause a
@@ -123,6 +181,61 @@ class Adapter extends LlmAdapter{
       if(normal===2){result('ptc-restored-raw',last);yield* ptc(probe('ctx_ledger_read',{view:'home'}));return}
       result('ptc-restored-ledger',last);yield* out('PTC_RESUMED');return
     }
+    if(plan.phase==='ptcCrash'){
+      if(normal===1){yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
+      if(normal===2){yield* ptc(probe('ctx_ledger_append',book()));return}
+      if(normal===3){result('ptc-crash-book',last);yield* ptc('await tools.write('+JSON.stringify({file_path:'ptc-crash.js',content:crashLine+'\n'})+');');return}
+      throw Error('The actual nested write should terminate this disposable host')
+    }
+    if(plan.phase==='ptcCrashRecover'){
+      if(normal===1){yield* ptc(probe('ctx_history',{action:'search',tool:'write',path:'ptc-crash.js'}));return}
+      if(normal===2){result('ptc-uncertain-search',last);yield* ptc(probe('ctx_history',{action:'read',id:plan.startSeq,field:'input'}));return}
+      if(normal===3){result('ptc-uncertain-input',last);yield* ptc('await tools.read({file_path:"ptc-crash.js"});');return}
+      if(normal===4){yield* ptc(probe('ctx_ledger_append',book({text:'Verified interrupted write through actual read: PTC_CRASH_ACTUAL_WRITE',anchors:[{path:'ptc-crash.js',match:crashLine,note:'re-read after crash'}]})));return}
+      if(normal===5)result('ptc-crash-rebook',last)
+      yield* out('PTC_CRASH_RECOVERED');return
+    }
+    if(plan.phase==='ptcCrashResume'){
+      if(normal===1){trace({kind:'recovered-ptc-checkpoint',record:checkpoint.includes(crashLine),indexed:checkpoint.includes('#L2')&&checkpoint.includes('ctx_ledger_read'),req:checkpoint.includes(req)});yield* ptc(probe('ctx_history',{action:'read',id:plan.startSeq,field:'input'}));return}
+      if(normal===2){result('ptc-uncertain-recovered',last);yield* ptc(probe('ctx_ledger_read',{query:'#L2'}));return}
+      result('ptc-anchor-recovered',last);yield* out('PTC_CRASH_RESUMED');return
+    }
+    if(plan.phase==='reusedPtcId'){
+      if(normal===1){yield* ptc('await tools.read('+JSON.stringify({file_path:plan.file})+');');return}
+      if(normal===2){yield* ptc(probe('ctx_history',{action:'search',tool:'read',query:plan.marker,allWindows:true}));return}
+      if(normal===3){
+        result('reuse-search',last);const id=idOf(textOf(last))
+        if(!id){yield* out('REUSED_LOOKUP_FAILED');return}
+        yield* ptc(probe('ctx_history',{action:'read',id,field:'raw'}));return
+      }
+      result('reuse-raw',last);yield* out('REUSED_LOOKUP_DONE');return
+    }
+    if(plan.phase==='reusedId'){
+      // The official DSH session accepts a provider tool call id reused in a
+      // different settled step/process. Exercise exactly that contract here;
+      // all other fixtures use fresh opaque call IDs to isolate the case.
+      if(normal===1){yield* tool('read',{file_path:plan.file});return}
+      if(normal===2){yield* tool('ctx_history',{action:'search',role:'tool',tool:'read',query:plan.marker,allWindows:true});return}
+      if(normal===3){
+        result('reuse-search',last)
+        const id=idOf(textOf(last))
+        if(!id){yield* out('REUSED_LOOKUP_FAILED');return}
+        yield* tool('ctx_history',{action:'read',id,field:'raw'});return
+      }
+      result('reuse-raw',last);yield* out('REUSED_LOOKUP_DONE');return
+    }
+    if(plan.phase==='unicodeSeed'){
+      if(normal===1){yield* ptc('await tools.fixture_echo('+JSON.stringify({value:unicodeSample})+');');return}
+      if(normal===2){yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
+      if(normal===3){yield* ptc(probe('ctx_ledger_append',book()));return}
+      result('unicode-book',last);yield* out('UNICODE_SEED_DONE');return
+    }
+    if(plan.phase==='unicodeResume'){
+      if(normal===1){yield* tool('ctx_history',{action:'search',role:'tool',tool:'fixture_echo',query:'ALIAS_MARKER',allWindows:true});return}
+      if(normal===2){result('unicode-search',last);yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'raw'});return}
+      if(normal===3){result('unicode-raw',last);yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'text'});return}
+      result('unicode-text',last);yield* out('UNICODE_RESUMED');return
+    }
     if(plan.phase==='workerSeed'){
       // Four real, bounded PTC programs: every subcall traverses the official
       // bridge and emits its own durable start/result events. A synthetic
@@ -140,7 +253,29 @@ class Adapter extends LlmAdapter{
     if(plan.phase==='workerResume'){
       if(normal===1){trace({kind:'worker-checkpoint',workerThreads,req:checkpoint.includes(req),next:checkpoint.includes(next)})
         yield* ptc(probe('ctx_history',{action:'read',id:plan.readSeq,field:'raw'}));return}
-      result('worker-original',last);yield* out('WORKER_RESUMED');return
+      if(normal===2){
+        result('worker-original',last);
+        if(plan.otherMarker){yield* ptc(probe('ctx_history',{action:'search',query:plan.otherMarker,allWindows:true}));return}
+      }
+      else if(plan.otherMarker)result('parallel-isolation',last)
+      yield* out('WORKER_RESUMED');return
+    }
+    if(plan.phase==='migrationLargeReport'){
+      if(normal===1){yield* ptc(probe('ctx_history',{action:'read',id:plan.readSeq,field:'raw'}));return}
+      if(normal===2){result('large-migrated-original',last);yield* ptc(probe('ctx_ledger_read',{view:'home'}));return}
+      if(normal===3){result('large-migrated-ledger',last);yield* ptc('inspect(await tools.read({file_path:"second.log",limit:1000}));');return}
+      if(normal===4){yield* ptc(probe('ctx_ledger_append',book({text:'Confirmed '+req+'; after upgrade verified latest diagnostic.'})));return}
+      result('large-migrated-book',last);yield* out('LARGE_MIGRATION_CONTINUED');return
+    }
+    if(plan.phase==='parallelSeed'){
+      if(normal===1){yield* ptc('inspect(await tools.read({file_path:"parallel-b.log",limit:1000}));');return}
+      if(normal===2){yield* ptc(probe('ctx_ledger_append',book({text:'Only session B owns its separate diagnostic.'})));return}
+      result('parallel-book',last);yield* out('PARALLEL_SEED');return
+    }
+    if(plan.phase==='parallelResume'){
+      if(normal===1){yield* ptc(probe('ctx_history',{action:'read',id:plan.readSeq,field:'raw',limit:1000}));return}
+      if(normal===2){result('parallel-own-original',last);yield* ptc(probe('ctx_history',{action:'search',query:plan.otherMarker,allWindows:true}));return}
+      result('parallel-isolation',last);yield* out('PARALLEL_RESUMED');return
     }
     if(plan.phase==='migrationNativeReport'){
       if(normal===1){yield* tool('ctx_history',{action:'read',id:plan.readSeq,field:'raw',offset:0,limit:1000});return}
@@ -170,7 +305,33 @@ class Adapter extends LlmAdapter{
 }
 export function apply(ctx){
   ctx.llm.registerAdapter(['ctx-regression'],new Adapter(ctx))
-  if(plan.phase==='workerSeed'){
+  if(plan.phase==='lateCap'){
+    // Real DSH late per-request override, after pre-step projection but before
+    // its prepared request reaches the actual adapter's output-cap fitter.
+    ctx.on('agent/request',async(_event,next)=>({...await next(),maxTokens:25000}))
+  }
+  if(plan.phase==='dynamicEnvelope'){
+    ctx.get('systemPrompt')?.section({name:'fixture-dynamic-envelope',order:499,interpolate:false,
+      text:'DYNAMIC_SYSTEM_MARKER '+('Synthetic diagnostic constraints for an actual host prompt contribution. '.repeat(1250))})
+    ctx.tools.register(defineTool({name:'dynamic_fixture',host:'independent',
+      description:'DYNAMIC_TOOL_MARKER '+('A new model-visible test tool schema description. '.repeat(80)),
+      parameters:{value:{type:'string',required:true}},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},
+      isConcurrencySafe:()=>true,execute:async({value})=>value}))
+  }
+  if(plan.phase==='ptcCrash'){
+    // The official PTC logging waterfall runs AFTER the real write settles,
+    // but before its settlement event is appended. Preserve the start event
+    // durably and kill only this disposable host at that exact uncertainty.
+    ctx.on('tools/ptc-dispatch-log',async(dispatch,next)=>{
+      if(dispatch.name==='write'&&!dispatch.isError&&readFileSync('ptc-crash.js','utf8')===crashLine+'\n'){
+        const dur=await ctx.sessions.flush(dispatch.agent.session)
+        trace({kind:'kill-after-ptc-write-before-settle',subCallId:dispatch.subCallId,flushConfirmed:dur===true,physicalWrite:true})
+        if(dur===true)process.kill(process.pid,'SIGKILL')
+      }
+      return next()
+    })
+  }
+  if(plan.phase==='workerSeed'||plan.phase==='unicodeSeed'){
     ctx.tools.register(defineTool({
       name:'fixture_echo',description:'Test-only read-only synthetic observation',
       host:'independent',parameters:{value:{type:'string',required:true}},
@@ -189,6 +350,18 @@ export function apply(ctx){
   }
   ctx.on('agent/created',async({agent:a})=>{
     agent=a
+    // Align the agent-created INITIALIZATION maintenance, not the subsequent
+    // idle callback: waiting after that callback would let headless's queued
+    // prompt wake the agent before the actual human maintenance command.
+    if(plan.barrierDir){
+      writeFileSync(join(plan.barrierDir,plan.phase+'.ready'),'ready')
+      const until=Date.now()+20000
+      while(!existsSync(join(plan.barrierDir,plan.peer+'.ready'))){
+        if(Date.now()>until)throw Error('Peer host did not reach initialization barrier')
+        await new Promise(r=>setTimeout(r,10))
+      }
+      trace({kind:'parallel-barrier'})
+    }
     const control=async()=>{for(const line of plan.commands||[])await command(ctx,line)}
     if((plan.commands||[]).some(x=>x==='/compact'||x==='/ctx-mod compact'||x==='/ctx-mod emergency confirm')){
       idleControls=agent.whenIdle().then(control);void idleControls.catch(()=>{});return

@@ -35,6 +35,7 @@ function* toolOutput(name,args) {
 }
 class Adapter extends LlmAdapter {
   constructor(ctx) { super(); this.ctx=ctx }
+  async listModels(provider) { return Promise.all(['large','small'].map(id=>this.resolveModel(provider,id))) }
   async resolveModel(provider,id) {
     return {provider,id,name:id,context:{contextWindow:id==='small' ? 100000:200000},defaultMaxTokens:20000}
   }

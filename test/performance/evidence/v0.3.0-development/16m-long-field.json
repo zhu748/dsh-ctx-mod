@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "source": {
+    "sourceTreeSha256": "7d3d1630e553150023afab946d3ad991d659b13f66da1ca44f23cd47401961c3",
+    "runtimeCoreSha256": "c214d3a51ea421280966e7f118d76b980b2673f6386bf149cb1f449f3481a1a3",
+    "version": "0.2.0",
+    "commit": "",
+    "trackedChanges": false,
+    "unchangedAtExit": true,
+    "runtimeCoreUnchangedAtExit": true
+  },
+  "host": {
+    "node": "v24.24.0",
+    "os": "linux",
+    "arch": "x64",
+    "sqlite": "3.54.1",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "release": "6.18.64",
+    "hostRamMiB": 9967.23
+  },
+  "synthetic": true,
+  "parameters": {
+    "eventsPerSession": 100,
+    "sessions": 1,
+    "syntheticTasks": 16,
+    "longFieldKiB": 16384,
+    "payload": {
+      "toolArgsChars": 650,
+      "toolOutputChars": 2400,
+      "assistantChars": 800
+    },
+    "heartbeatIntervalMs": 10
+  },
+  "rows": [
+    {
+      "name": "sync.cold.parallel-sessions",
+      "p95GapMs": 27.39,
+      "p99GapMs": 66.68,
+      "ms": 1148.35,
+      "maxHeartbeatGapMs": 66.68,
+      "maxHeartbeatOverdueMs": 56.68,
+      "ticks": 90,
+      "rssBeforeMiB": 40.95,
+      "rssAfterMiB": 106,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "sync.warm.parallel-sessions",
+      "p95GapMs": 65.36,
+      "p99GapMs": 118.6,
+      "ms": 1037.83,
+      "maxHeartbeatGapMs": 118.6,
+      "maxHeartbeatOverdueMs": 108.6,
+      "ticks": 56,
+      "rssBeforeMiB": 106,
+      "rssAfterMiB": 118.35,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "sync.incremental.four-events-each",
+      "p95GapMs": 18.18,
+      "p99GapMs": 63.14,
+      "ms": 463.13,
+      "maxHeartbeatGapMs": 63.14,
+      "maxHeartbeatOverdueMs": 53.14,
+      "ticks": 38,
+      "rssBeforeMiB": 118.48,
+      "rssAfterMiB": 117.59,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "ledger.append",
+      "p95GapMs": 19.45,
+      "p99GapMs": 19.45,
+      "ms": 19.33,
+      "maxHeartbeatGapMs": 19.45,
+      "maxHeartbeatOverdueMs": 9.45,
+      "ticks": 2,
+      "rssBeforeMiB": 117.59,
+      "rssAfterMiB": 117.59,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "ledger.exact",
+      "p95GapMs": 12.75,
+      "p99GapMs": 12.75,
+      "ms": 1.45,
+      "maxHeartbeatGapMs": 12.75,
+      "maxHeartbeatOverdueMs": 2.75,
+      "ticks": 2,
+      "rssBeforeMiB": 117.59,
+      "rssAfterMiB": 117.71,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.search.tail-hit",
+      "p95GapMs": 191.16,
+      "p99GapMs": 191.16,
+      "ms": 319.33,
+      "maxHeartbeatGapMs": 191.16,
+      "maxHeartbeatOverdueMs": 181.16,
+      "ticks": 3,
+      "rssBeforeMiB": 117.71,
+      "rssAfterMiB": 133.44,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.search.old-hit",
+      "p95GapMs": 93.07,
+      "p99GapMs": 93.07,
+      "ms": 94.5,
+      "maxHeartbeatGapMs": 93.07,
+      "maxHeartbeatOverdueMs": 83.07,
+      "ticks": 2,
+      "rssBeforeMiB": 133.44,
+      "rssAfterMiB": 117.93,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.search.miss",
+      "p95GapMs": 299.33,
+      "p99GapMs": 299.33,
+      "ms": 299.72,
+      "maxHeartbeatGapMs": 299.33,
+      "maxHeartbeatOverdueMs": 289.33,
+      "ticks": 2,
+      "rssBeforeMiB": 117.93,
+      "rssAfterMiB": 117.69,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.exact.deep-page",
+      "p95GapMs": 107.42,
+      "p99GapMs": 107.42,
+      "ms": 107.34,
+      "maxHeartbeatGapMs": 107.42,
+      "maxHeartbeatOverdueMs": 97.42,
+      "ticks": 2,
+      "rssBeforeMiB": 117.61,
+      "rssAfterMiB": 133.61,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.exact.burst-16",
+      "p95GapMs": 1392.8,
+      "p99GapMs": 1392.8,
+      "ms": 1392.65,
+      "maxHeartbeatGapMs": 1392.8,
+      "maxHeartbeatOverdueMs": 1382.8,
+      "ticks": 2,
+      "rssBeforeMiB": 146.98,
+      "rssAfterMiB": 160.21,
+      "processPeakRssMiB": 181.23
+    },
+    {
+      "name": "history.search.burst-8",
+      "p95GapMs": 265.4,
+      "p99GapMs": 265.4,
+      "ms": 1209.51,
+      "maxHeartbeatGapMs": 265.4,
+      "maxHeartbeatOverdueMs": 255.4,
+      "ticks": 9,
+      "rssBeforeMiB": 160.21,
+      "rssAfterMiB": 147.48,
+      "processPeakRssMiB": 193.11
+    },
+    {
+      "name": "handoff.runtime.large-history",
+      "p95GapMs": 62.65,
+      "p99GapMs": 62.65,
+      "ms": 62.59,
+      "maxHeartbeatGapMs": 62.65,
+      "maxHeartbeatOverdueMs": 52.65,
+      "ticks": 2,
+      "rssBeforeMiB": 147.48,
+      "rssAfterMiB": 149.85,
+      "processPeakRssMiB": 193.11
+    },
+    {
+      "name": "ledger.home.many-active",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 7.86,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 149.85,
+      "rssAfterMiB": 149.85,
+      "processPeakRssMiB": 193.11
+    },
+    {
+      "name": "handoff.many-active",
+      "p95GapMs": 10.35,
+      "p99GapMs": 10.35,
+      "ms": 9.12,
+      "maxHeartbeatGapMs": 10.35,
+      "maxHeartbeatOverdueMs": 0.35,
+      "ticks": 2,
+      "rssBeforeMiB": 149.85,
+      "rssAfterMiB": 149.85,
+      "processPeakRssMiB": 193.11
+    },
+    {
+      "name": "ledger.home.many-done",
+      "p95GapMs": 10.82,
+      "p99GapMs": 10.82,
+      "ms": 0.53,
+      "maxHeartbeatGapMs": 10.82,
+      "maxHeartbeatOverdueMs": 0.82,
+      "ticks": 2,
+      "rssBeforeMiB": 149.85,
+      "rssAfterMiB": 149.98,
+      "processPeakRssMiB": 193.11
+    },
+    {
+      "name": "decisions.render.many",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 0.21,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 149.98,
+      "rssAfterMiB": 149.98,
+      "processPeakRssMiB": 193.11
+    }
+  ],
+  "runtimeHandoffTokens": 1102,
+  "activeHomeTokens": 625,
+  "activeHandoffTokens": 390,
+  "onDiskMiBBeforeClose": 32.73,
+  "success": true
+}

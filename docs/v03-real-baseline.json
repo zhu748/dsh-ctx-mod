@@ -1,0 +1,94 @@
+{
+  "kind": "Actual official DSH CLI with local deterministic provider; exact v0.2.0 baseline, not v0.3.0 evidence",
+  "archiveRelease": "0.2.0",
+  "archivePackageSha256": "3c8e9e90c65c85d32e4d4dfed7f1e273d7f1c2f573e2382bca9477ee451fd5a6",
+  "dsh": "0.4.1-alpha.2",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "results": [
+    {
+      "case": "routeRevoke",
+      "pass": false,
+      "error": "withdrawal must fence stock summarizer internal alternate-route retry, observed large,small\n\n2 !== 1\n"
+    },
+    {
+      "case": "overflowChain",
+      "pass": false,
+      "error": "bounded second recovery must compact old answered history when pruning alone insufficient\n\n1 !== 0\n"
+    },
+    {
+      "case": "dynamicEnvelope",
+      "pass": true,
+      "existing": 19984,
+      "estimatedNewSystem": 22822,
+      "projectedBefore": 43868,
+      "projectedAfter": 30450,
+      "sent": 30695
+    },
+    {
+      "case": "dynamicReserve",
+      "pass": true,
+      "configuredReserve": 25000,
+      "actualReserve": 24886,
+      "threshold": 15000,
+      "before": 19984,
+      "sent": 6818
+    },
+    {
+      "case": "lateCap",
+      "pass": false,
+      "error": "plugin must preflight the actual late cap rather than silently accepting an unnecessarily fitted adapter cap, got {\"phase\":\"lateCap\",\"kind\":\"dynamic-observed\",\"systemMarker\":false,\"toolMarker\":false,\"maxTokens\":14995,\"hasCheckpoint\":false,\"req\":false}"
+    },
+    {
+      "case": "clippedOrder",
+      "pass": false,
+      "error": "non-failed discarded partial attempt must be durable BEFORE compaction/start"
+    },
+    {
+      "case": "restartBackoff",
+      "pass": false,
+      "error": "same stale ledger/routing/settings across immediate restart must not reset paid-summary backoff\n\n1 !== 0\n"
+    },
+    {
+      "case": "ptcCrash",
+      "pass": true,
+      "startSeq": 34,
+      "settledBeforeKill": false,
+      "physicalWrite": true,
+      "verifiedAfterReread": true
+    },
+    {
+      "case": "initialAdmission",
+      "pass": false,
+      "error": "threshold crossed by first unanswered input must be auditable as a safe no-op"
+    },
+    {
+      "case": "parallelLarge",
+      "pass": true,
+      "hostEvents": 8455,
+      "workerThreads": 1,
+      "sessionAOriginal": 23,
+      "sessionBOriginal": 21,
+      "actualOverlapMs": 11,
+      "migrationFrom": null,
+      "oldAuditPreserved": null,
+      "isolated": true
+    },
+    {
+      "case": "unicodeAlias",
+      "pass": false,
+      "error": "text field must preserve authoritative DSH UTF-16 including isolated surrogates/NUL if present\n+ actual - expected\n\n+ 'ALIAS_MARKER|astral=😀|high=�|low=�|nul=\\x00|  spaces  |END'\n- 'ALIAS_MARKER|astral=😀|high=\\ud800|low=\\udc00|nul=\\x00|  spaces  |END'\n"
+    },
+    {
+      "case": "reusedId",
+      "pass": false,
+      "error": "second invocation must not poison the host transcript projection"
+    },
+    {
+      "case": "reusedPtcId",
+      "pass": false,
+      "error": "second nested invocation must not poison transcript projection"
+    }
+  ]
+}

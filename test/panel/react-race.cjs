@@ -22,18 +22,22 @@ async function main(){
  const switchModel=()=>{sel={next:{provider:'test',model:'small'}};for(const f of listeners)f()}
  const byId={s1:{displayTitle:'A',retainedBy:{mainView:1}},s2:{displayTitle:'B',retainedBy:{mainView:0}}}
  const sessionList={ids:['s1','s2'],byId}
- let ratio=.8,saver,records=[],logs=[],malformed=false,allowed=true, fallback={s1:false,s2:false}
+ let ratio=.8,saver,records=[],logs=[],malformed=false,denied=false,archiveFault=false,olderFault=false,hasMore=false,allowed=true, fallback={s1:false,s2:false}
+ const auditPage=(rows,hasMore=false)=>({rows,hasMore,nextBeforeId:hasMore?rows.at(-1)?.auditId:null,integrityNotice:null})
  const props={view:'page',t:k=>dict[k],modelSource:id=>source,useSessions:select=>select(sessionList),useSessionAccess:()=>allowed,
   read:async(id)=>{
     records.push('read:'+id+':'+ratio+':'+sel.next.model)
+    if(denied)throw Object.assign(Error('Owner access denied'),{code:'ctxModPanel/owner-only'})
+    if(archiveFault)throw Object.assign(Error('Changed archive'),{code:'ctxModPanel/archive-changed'})
     return JSON.stringify({version:1,thresholdRatio:ratio,model:sel.next.model,provider:'test',summaryFallback:fallback[id],
-      windowTokens:sel.next.model==='large'?200000:100000,thresholdTokens:(sel.next.model==='large'?200000:100000)*ratio,
-      usedTokens:0,logs:malformed?[null]:logs})
+      windowTokens:sel.next.model==='large'?200000:100000,thresholdTokens:Math.floor((sel.next.model==='large'?200000:100000)*ratio),
+      usedTokens:0,measurement:'host-estimate',projectionSource:'current-surface',auditPage:auditPage(malformed?[null]:logs,hasMore)})
   },
+  readOlder:async()=>{if(olderFault)throw Object.assign(Error('Changed archive'),{code:'ctxModPanel/archive-changed'});return auditPage([])},
   run:async(id,line)=>{
     records.push('write:'+id+':'+line)
     if(line.startsWith('/ctx-mod threshold'))return new Promise(ok=>saver=()=>{ratio=.63;records.push('commit:0.63');ok('saved')})
-    if(line==='/ctx-mod compact'){logs=[{phase:'failure',trigger:'manual',timestamp:Date.now(),before:100,after:100,reason:'stale ledger'}];throw Error('stale ledger')}
+    if(line==='/ctx-mod compact if fallback off'){logs=[{auditId:3,phase:'failure',trigger:'manual',timestamp:Date.now(),before:100,after:100,reason:'stale ledger'}];throw Error('stale ledger')}
     if(line==='/ctx-mod fallback on if off'){fallback[id]=true;return 'saved'}
     if(line==='/ctx-mod fallback off if on'){fallback[id]=false;return 'saved'}
     throw Error(line)
@@ -58,7 +62,7 @@ async function main(){
  await act(async()=>{button('Confirm').props.onClick();await tick();await tick()})
  const ui=JSON.stringify(r.toJSON())
  assert.match(ui,/stale ledger/);assert.match(ui,/Operation failed or its outcome/)
- assert.match(ui,/"failure"/)
+ assert.match(ui,/"failure"/);assert.ok(records.includes('write:s1:/ctx-mod compact if fallback off'))
  // Fallback requires a separate explicit confirmation and is Session-scoped.
  await act(async()=>{button('Allow model fallback').props.onClick();await tick()})
  assert.equal(fallback.s1,false)
@@ -66,10 +70,35 @@ async function main(){
  assert.equal(fallback.s1,true);assert.equal(fallback.s2,false)
  await act(async()=>{r.root.findByType('select').props.onChange({target:{value:'s2'}});await tick();await tick()})
  assert.ok(button('Allow model fallback'))
+ // A high-precision ratio saved through CLI does not turn the rounded
+ // display field into an unsaved draft or cause a spurious CAS on Enter.
+ ratio=.63123456789;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.equal(input().props.value,'63.1235');assert.ok(button('Save ratio').props.disabled)
+ const writesBefore=records.filter(s=>s.startsWith('write:')).length
+ await act(async()=>{r.root.findByType('form').props.onSubmit({preventDefault(){}});await tick()})
+ assert.equal(records.filter(s=>s.startsWith('write:')).length,writesBefore)
  // Invalid schema must not crash or keep dangerous stale controls enabled.
  malformed=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
  assert.ok(input().props.disabled);assert.match(JSON.stringify(r.toJSON()),/Missing or unsupported host status/)
+ // Authoritative owner rejection wipes previously cached owner-only data,
+ // even if an integrator's generic useSessionAccess hook stays permissive.
+ malformed=false;denied=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.equal(r.root.findAllByType('input').length,0)
+ assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/)
+ assert.match(JSON.stringify(r.toJSON()),/Owner access denied/)
+ // Dedicated archive identity drift, from either authorized snapshot read or
+ // older-page fetch, cannot leave previous logs or settings visible.
+ denied=false;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.equal(input().props.disabled,false)
+ archiveFault=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.equal(r.root.findAllByType('input').length,0);assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/)
+ assert.match(JSON.stringify(r.toJSON()),/archive file identity changed/)
+ archiveFault=false;hasMore=true;await act(async()=>{button('Refresh from host').props.onClick();await tick();await tick()})
+ assert.ok(button('Older events'));olderFault=true
+ await act(async()=>{button('Older events').props.onClick();await tick();await tick()})
+ assert.equal(r.root.findAllByType('input').length,0);assert.doesNotMatch(JSON.stringify(r.toJSON()),/stale ledger/)
+ assert.match(JSON.stringify(r.toJSON()),/archive file identity changed/)
  await act(async()=>r.unmount())
- console.log(JSON.stringify({modelSwitchDuringWrite:true,postMutationRatio:ratio,immediateFailureLog:true,sessionFallback:true,malformedSchemaRejected:true,records},null,2))
+ console.log(JSON.stringify({modelSwitchDuringWrite:true,postMutationRatio:0.63,highPrecisionCliRatio:ratio,immediateFailureLog:true,sessionFallback:true,highPrecisionCliRatioNotDirty:true,malformedSchemaRejected:true,authoritativeDenialClearsCache:true,archiveIdentityDriftClearsBothReads:true,records},null,2))
 }
 main().catch(e=>{console.error(e);process.exit(1)})

@@ -113,6 +113,6 @@ test('replacing the archived file after a stale reply strips fallback eligibilit
     renameSync(file,old);replaced=true;writeFileSync(file,'not the same archive',{mode:0o600})
   })
   process.once('worker',onWorker)
-  try{await assert.rejects(runHandoffWorker(request),e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/更换|身份/.test(e.message));assert(replaced)}
+  try{await assert.rejects(runHandoffWorker(request),e=>e.code==='CTX_ARCHIVE_IDENTITY_CHANGED'&&/更换|身份/.test(e.message));assert(replaced)}
   finally{process.removeListener('worker',onWorker);if(replaced){rmSync(file,{force:true});renameSync(old,file)}}
 })

@@ -1,0 +1,292 @@
+{
+  "kind": "instrumented temporary clone; diagnostic only (do not compare throughput to normal run)",
+  "payload": "mixed",
+  "benchmark": {
+    "schema": 1,
+    "source": {
+      "sourceTreeSha256": "2ac6140e41c77b49f3d2fe23c4991a9b95c9f7ab28eb29d79923b7b75c72398c",
+      "runtimeCoreSha256": "c9784f907460c39cbba34f1ee1fdade32bd7b627f4ba45170ee54bcf3b10e330",
+      "version": "0.2.0",
+      "commit": "",
+      "trackedChanges": false,
+      "unchangedAtExit": true,
+      "runtimeCoreUnchangedAtExit": true
+    },
+    "host": {
+      "node": "v24.24.0",
+      "os": "linux",
+      "arch": "x64",
+      "sqlite": "3.54.1",
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "release": "6.18.64",
+      "hostRamMiB": 9967.23
+    },
+    "synthetic": true,
+    "parameters": {
+      "eventsPerSession": 10000,
+      "sessions": 1,
+      "syntheticTasks": 32,
+      "longFieldKiB": 512,
+      "payload": {
+        "toolArgsChars": 650,
+        "toolOutputChars": 2400,
+        "assistantChars": 800
+      },
+      "heartbeatIntervalMs": 10,
+      "payloadProfile": "mixed",
+      "phase": "cold"
+    },
+    "rows": [
+      {
+        "name": "sync.cold.parallel-sessions",
+        "p95GapMs": 21.98,
+        "p99GapMs": 39.26,
+        "ms": 4851.31,
+        "maxHeartbeatGapMs": 97.46,
+        "maxHeartbeatOverdueMs": 87.46,
+        "ticks": 370,
+        "rssBeforeMiB": 48.25,
+        "rssAfterMiB": 92.84,
+        "processPeakRssMiB": 98.38
+      },
+      {
+        "name": "sync.warm.parallel-sessions",
+        "p95GapMs": 62.7,
+        "p99GapMs": 62.7,
+        "ms": 62.6,
+        "maxHeartbeatGapMs": 62.7,
+        "maxHeartbeatOverdueMs": 52.7,
+        "ticks": 2,
+        "rssBeforeMiB": 92.84,
+        "rssAfterMiB": 94.22,
+        "processPeakRssMiB": 98.38
+      },
+      {
+        "name": "sync.incremental.four-events-each",
+        "p95GapMs": 79.74,
+        "p99GapMs": 79.74,
+        "ms": 79.62,
+        "maxHeartbeatGapMs": 79.74,
+        "maxHeartbeatOverdueMs": 69.74,
+        "ticks": 2,
+        "rssBeforeMiB": 94.22,
+        "rssAfterMiB": 95.09,
+        "processPeakRssMiB": 98.38
+      }
+    ],
+    "onDiskMiBBeforeClose": 25.87,
+    "success": true
+  },
+  "profiles": [
+    {
+      "diagnostic": true,
+      "wallMs": 4451.71,
+      "readCalls": 79,
+      "readWaitMs": 571.33,
+      "sql": [
+        {
+          "name": "select native_call",
+          "calls": 2500,
+          "ms": 464.65
+        },
+        {
+          "name": "insert history",
+          "calls": 5001,
+          "ms": 367.18
+        },
+        {
+          "name": "insert event_hash",
+          "calls": 10000,
+          "ms": 225.91
+        },
+        {
+          "name": "exec COMMIT",
+          "calls": 80,
+          "ms": 202.4
+        },
+        {
+          "name": "insert field_sizes",
+          "calls": 5001,
+          "ms": 112.22
+        },
+        {
+          "name": "insert calls",
+          "calls": 2500,
+          "ms": 62.71
+        },
+        {
+          "name": "insert details",
+          "calls": 5001,
+          "ms": 51.84
+        },
+        {
+          "name": "insert native_call",
+          "calls": 2500,
+          "ms": 33.58
+        },
+        {
+          "name": "select v2_state",
+          "calls": 160,
+          "ms": 11
+        },
+        {
+          "name": "select sessions",
+          "calls": 3,
+          "ms": 8.93
+        },
+        {
+          "name": "update v2_state",
+          "calls": 79,
+          "ms": 6.93
+        },
+        {
+          "name": "select tombstone",
+          "calls": 161,
+          "ms": 5.98
+        },
+        {
+          "name": "exec BEGIN",
+          "calls": 80,
+          "ms": 4.56
+        },
+        {
+          "name": "update sessions",
+          "calls": 79,
+          "ms": 1.55
+        },
+        {
+          "name": "update field_index_cursor",
+          "calls": 79,
+          "ms": 1.49
+        },
+        {
+          "name": "insert field_mark",
+          "calls": 106,
+          "ms": 0.51
+        },
+        {
+          "name": "insert sessions",
+          "calls": 1,
+          "ms": 0.08
+        },
+        {
+          "name": "insert v2_state",
+          "calls": 1,
+          "ms": 0.01
+        },
+        {
+          "name": "select field_index_cursor",
+          "calls": 1,
+          "ms": 0.01
+        },
+        {
+          "name": "insert field_index_cursor",
+          "calls": 1,
+          "ms": 0.01
+        }
+      ],
+      "cpuSelfSamples": [
+        {
+          "location": "(native/runtime):run",
+          "approxMs": 710.49
+        },
+        {
+          "location": "(native/runtime):(idle)",
+          "approxMs": 440.55
+        },
+        {
+          "location": "(native/runtime):get",
+          "approxMs": 436.85
+        },
+        {
+          "location": "_profile-projection.mjs:classify",
+          "approxMs": 332.21
+        },
+        {
+          "location": "store.js:jsonHash",
+          "approxMs": 298.25
+        },
+        {
+          "location": "search-index.js:addAll",
+          "approxMs": 238.13
+        },
+        {
+          "location": "store.js:argPath",
+          "approxMs": 238.13
+        },
+        {
+          "location": "_profile-projection.mjs:StatementSync.<computed>",
+          "approxMs": 237.44
+        },
+        {
+          "location": "(native/runtime):exec",
+          "approxMs": 205.33
+        },
+        {
+          "location": "(native/runtime):post",
+          "approxMs": 196.97
+        },
+        {
+          "location": "store.js:localProject",
+          "approxMs": 175.6
+        },
+        {
+          "location": "(native/runtime):(garbage collector)",
+          "approxMs": 157.7
+        },
+        {
+          "location": "store.js:putFieldSizes",
+          "approxMs": 129.11
+        },
+        {
+          "location": "store.js:(anonymous)",
+          "approxMs": 94.49
+        },
+        {
+          "location": "(native/runtime):Hash",
+          "approxMs": 90.3
+        },
+        {
+          "location": "(native/runtime):update",
+          "approxMs": 84.44
+        },
+        {
+          "location": "store.js:tx",
+          "approxMs": 81.71
+        },
+        {
+          "location": "(native/runtime):digest",
+          "approxMs": 81.06
+        },
+        {
+          "location": "_profile-projection.mjs:record",
+          "approxMs": 63.64
+        },
+        {
+          "location": "(native/runtime):(program)",
+          "approxMs": 44.55
+        },
+        {
+          "location": "search-index.js:signature",
+          "approxMs": 34.29
+        },
+        {
+          "location": "(native/runtime):(anonymous)",
+          "approxMs": 32.88
+        },
+        {
+          "location": "(native/runtime):createHash",
+          "approxMs": 27.15
+        },
+        {
+          "location": "store.js:sql",
+          "approxMs": 27.1
+        },
+        {
+          "location": "(native/runtime):wrappedFn",
+          "approxMs": 26.73
+        }
+      ]
+    }
+  ]
+}

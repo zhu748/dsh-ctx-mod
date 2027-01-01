@@ -79,6 +79,14 @@ async function sdkRun(profile,between){
  setPatch('headless',basePatch+'- id: dsh-ctx-mod\n  disabled: true\n')
  const stock=headless('/compact');assert.equal(stock.result.kind,'success','stock manual compact restored on component disable')
  setPatch('headless',basePatch);assert.equal(headless('/ctx-mod json').result.kind,'success')
+ // A dynamically disabled preset declaration must not misclassify a flat
+ // profile as scoped and leave both compaction services disabled.
+ setPatch('headless',basePatch+`- insert:
+    - id: unused-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      disabled: !!js 'true'
+`)
+ assert.equal(headless('/ctx-mod json').result.kind,'success','dynamically disabled declaration does not suppress flat engine')
  // A customized stock engine must not be silently replaced; leave it active.
  setPatch('headless',basePatch+'- id: compaction-basic\n  config:\n    auto: false\n')
  assert.equal(headless('/compact').result.kind,'success','custom stock configuration preserved')
@@ -117,6 +125,6 @@ async function sdkRun(profile,between){
  assert.match(doc.yaml,/id: tool-web\s+name: [^\n]*dsh-tool-web[^\n]*\n\s+disabled: true/)
  const status=commands().at(-1);assert.equal(status.line,'/ctx-mod json')
  assert.equal(JSON.parse(status.result.text).model,'large')
- console.log(JSON.stringify({host:host('headless','--version').stdout.trim(),headlessComponentDisableRestoresStock:true,reEnableCtx:true,removeRestoresStock:true,customStockPolicyPreserved:true,
+ console.log(JSON.stringify({host:host('headless','--version').stdout.trim(),headlessComponentDisableRestoresStock:true,reEnableCtx:true,removeRestoresStock:true,customStockPolicyPreserved:true,dynamicallyDisabledPresetPreservesFlatEngine:true,
   sdkPresetExplicitSelection:true,customPresetBashRemainsDisabled:true,customPresetHmrDisablesWebForNewSession:true,lab},null,2))
 })().catch(e=>{console.error(e);process.exit(1)})

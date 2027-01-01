@@ -2,18 +2,21 @@
 // initializer, updates rows, touches a user workspace, or invokes a model.
 import {workerData,parentPort} from 'node:worker_threads'
 import {DatabaseSync} from 'node:sqlite'
-import {fileIdentity} from './dispatch.js'
+import {assertFileIdentity} from './dispatch.js'
+import {bindStoreIdentity} from '../store.js'
 import {handoffRevision,renderInDb} from '../runtime.js'
 if(!parentPort)throw Error('只能在只读交接工作线程中运行')
 const {file,sid,option,expectedRevision,identity}=workerData
 let db,reply
 try{
-  if(fileIdentity(file)!==identity)throw Error('只读交接前档案文件身份改变，未换窗')
+  assertFileIdentity(file,identity)
   db=new DatabaseSync(file,{readOnly:true,allowExtension:false})
+  bindStoreIdentity(db,identity)
   db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100;')
   const want=JSON.stringify(expectedRevision)
   const check=()=>{
-    if(fileIdentity(file)!==identity||want!==JSON.stringify(handoffRevision(db,sid)))throw Error('交接期间会话归档或账本已经更改，未采用过期结果')
+    assertFileIdentity(file,identity)
+    if(want!==JSON.stringify(handoffRevision(db,sid)))throw Error('交接期间会话归档或账本已经更改，未采用过期结果')
   }
   check()
   let value
@@ -25,7 +28,7 @@ try{
   }
   check()
   reply={ok:true,value}
-}catch(e){reply={ok:false,error:{message:String(e.message??e).slice(0,800),...(e.code==='CTX_MOD_LEDGER_STALE'?{code:e.code}:{})}}}
+}catch(e){reply={ok:false,error:{message:String(e.message??e).slice(0,800),...(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(e.code)?{code:e.code}:{})}}}
 finally{
   try{db?.close()}catch{reply={ok:false,error:{message:'只读交接未能关闭档案，未换窗'}}}
 }

@@ -8,11 +8,15 @@ import {dirname,join,resolve} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {parseArgs} from 'node:util'
-const {values:v}=parseArgs({options:Object.fromEntries([...['target','events','sessions','tasks','long-kib','root','json'].map(k=>[k,{type:'string'}]),['large',{type:'boolean'}],['profile-handoff',{type:'boolean'}]])})
+const {values:v}=parseArgs({options:Object.fromEntries([...['target','events','sessions','tasks','long-kib','root','json','payload','phase','repeat'].map(k=>[k,{type:'string'}]),['large',{type:'boolean'}],['profile-handoff',{type:'boolean'}],['profile-append',{type:'boolean'}]])})
 const num=(k,d,lo,hi)=>{const n=Number(v[k]??d);assert(Number.isSafeInteger(n)&&n>=lo&&n<=hi,'invalid --'+k);return n}
 const target=resolve(v.target??fileURLToPath(new URL('../../',import.meta.url)))
 const events=num('events',10_000,100,1_000_000), sessions=num('sessions',2,1,8)
 const tasks=num('tasks',500,1,10_000), longKiB=num('long-kib',512,4,32768)
+const payloadProfile=v.payload??'repeated',phase=v.phase??'full'
+assert(['repeated','mixed'].includes(payloadProfile),'--payload repeated or mixed')
+assert(['full','cold','hot'].includes(phase),'--phase full, cold or hot')
+const repeat=num('repeat',3,1,8)
 const heavy=events*sessions>=350_000 || tasks>=5000 || longKiB>=16384
 assert(!heavy||v.large,'large profile: explicitly pass --large; see docs/PERFORMANCE.md')
 const base=resolve(v.root??tmpdir());mkdirSync(base,{recursive:true})
@@ -44,7 +48,34 @@ async function measure(name,fn){
   return value
 }
 const fixed=1700000000000
-const toolOut='x'.repeat(2400),cmd='a'.repeat(650),say='q'.repeat(800)
+if(payloadProfile!=='repeated')result.parameters.payloadProfile=payloadProfile
+if(phase!=='full')result.parameters.phase=phase
+if(phase==='hot')result.parameters.repeat=repeat
+// A separate mixed synthetic corpus models diverse command/diagnostic/code
+// lines; precompute a bounded ring so generator CPU does not dominate projection.
+const corpus=[]
+if(payloadProfile==='mixed'){
+  let seed=0x5f3759df
+  const rnd=()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return seed>>>0}
+  const hex=()=>rnd().toString(16).padStart(8,'0')
+  const names=['checkTimestamp','renderResult','updateRecords','restartWorker','normalizePath','readArguments','cacheSession','buildLedger','parseInput','retryRequest']
+  const files=['src/parser.ts','lib/context.js','test/rebuild.spec.mjs','tools/validate.py','src/session/store.ts','docs/状态.md']
+  const verbs=['WARN','INFO','ERROR','TRACE','DEBUG','NOTICE'],notes=['timeout','invalid input','version mismatch','preserve spacing','Unicode 🧪','retry next step','unexpected EOF','权限不足']
+  for(let k=0;k<128;k++){
+    const lines=[]
+    for(let n=0;n<42;n++){
+      const ident=names[rnd()%names.length],file=files[rnd()%files.length],note=notes[rnd()%notes.length],tag=hex()+hex()
+      switch(rnd()%4){
+        case 0: lines.push(`2026-09-27T10:23:${rnd()%60}Z [${verbs[rnd()%verbs.length]}] worker=${rnd()%99} task=${tag} ${note} (${file}:${rnd()%900})`);break
+        case 1: lines.push(`export async function ${ident}(entry_${n}, opts={}) { return Promise.resolve(entry_${n}?.value ?? "${tag}"); } // ${note}`);break
+        case 2: lines.push(`$ node --test "${file}" --name "${ident}" --trace-warnings # request=${tag} | exit=${rnd()%9}`);break
+        default: lines.push(JSON.stringify({path:file,id:tag,status:verbs[rnd()%verbs.length],offset:rnd()%99999,why:note,task:ident}))
+      }
+    }
+    const text=lines.join('\n');corpus.push({toolOut:text.slice(0,2400).padEnd(2400,' '),cmd:text.slice(901,1551).padEnd(650,' '),say:text.slice(1451,2251).padEnd(800,' ')})
+  }
+}
+const repeated={toolOut:'x'.repeat(2400),cmd:'a'.repeat(650),say:'q'.repeat(800)}
 function session(index){
   const sid='performance-'+index;let n=events
   const user={role:'user',source:{kind:'user'},content:[{type:'text',text:'必须保留 UTC，下一步测试解析器。'}]}
@@ -52,7 +83,7 @@ function session(index){
   const key='needle-end-'+sid,exact='tail_field_'+sid,first='historical-start-'+sid
   const long='😃'.repeat(longKiB*128)+exact+'中'.repeat(Math.floor(longKiB*512/3))
   function event(seq){
-    const block=Math.floor(seq/4),id=sid+'-'+block; let type,data
+    const block=Math.floor(seq/4),id=sid+'-'+block,{toolOut,cmd,say}=corpus.length?corpus[block%corpus.length]:repeated; let type,data
     switch(seq%4){
       case 0: type=seq===0?'user/message':'step/start';data=seq===0?user:{};break
       case 1:type='assistant/message';data={message:{role:'assistant',content:[{type:'text',text:say+block}]}};break
@@ -76,6 +107,23 @@ try{
   await measure('sync.warm.parallel-sessions',()=>Promise.all(ss.map(x=>r.sync(x))))
   ss.forEach(x=>x.advance())
   await measure('sync.incremental.four-events-each',()=>Promise.all(ss.map(x=>r.sync(x))))
+  if(phase==='hot'){
+    // Reuse a fully indexed synthetic archive for several hot operations;
+    // no keyword queries or large-field pages between repeats.
+    for(let i=0;i<repeat;i++){
+      const append=await measure('hot.ledger.append.'+(i+1),()=>r.ledgerAppend(s,{...entry,text:entry.text+' 验收 '+i}))
+      assert.match(append,/#L/)
+      const h=await measure('hot.handoff.'+(i+1),()=>r.handoff(s,{budget:1200,trigger:'manual'}))
+      assert.match(h,/解析/);assert(estimateTokens(h)<=1200)
+    }
+    if(v['profile-append']){
+      const {profileProjection}=await import('./projection-profile-probe.mjs')
+      const path=join(work,'append-profile.json')
+      await profileProjection(path,()=>r.ledgerAppend(s,{...entry,text:entry.text+' 诊断'}))
+      result.appendDiagnostic=JSON.parse(readFileSync(path,'utf8'));rmSync(path)
+    }
+  }
+  if(phase==='full'){
   const ledger=await measure('ledger.append',()=>r.ledgerAppend(s,entry));assert.match(ledger,/#L1/)
   const line=await measure('ledger.exact',()=>r.ledgerRead(s,{query:'#L1'}));assert.match(line,/解析/)
   for(const [name,q,seq] of [['tail-hit',s.key,s.aseq],['old-hit',s.first,3],['miss','NOT_IN_ANY_EVENT',null]]){
@@ -113,6 +161,7 @@ try{
   await measure('ledger.home.many-done',()=>readLedger({...large,ledger:active.map(e=>({...e,status:'done'}))}))
   const ds=active.map(e=>({seq:e.seq,window:1,text:'决定 '+e.seq+'：必须保存格式。',ts:e.ts}))
   const decision=await measure('decisions.render.many',()=>renderDecisions(ds,2500,1));assert(decision.includes('决定 '+tasks+'：'))
+  }
   result.onDiskMiBBeforeClose=mib(treeBytes(work));result.success=true
 } catch(e){result.success=false;result.error=e.message;process.exitCode=1}
 finally{try{await r?.close()}finally{rmSync(work,{recursive:true,force:true,maxRetries:5,retryDelay:120})}}

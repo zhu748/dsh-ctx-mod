@@ -9,6 +9,16 @@ on:
         type: choice
         options: ['10000', '100000', '200000', '1000000']
         default: '10000'
+      payload:
+        description: Synthetic text distribution (mixed is not real production logs)
+        type: choice
+        options: ['repeated', 'mixed']
+        default: 'repeated'
+      phase:
+        description: Full benchmark or cold/warm/incremental index only
+        type: choice
+        options: ['full', 'cold']
+        default: 'full'
 permissions:
   contents: read
 jobs:
@@ -105,7 +115,9 @@ jobs:
       - name: Measure one session (one million is explicitly opt-in)
         env:
           EVENTS: ${{ inputs.events }}
-        run: node --max-old-space-size=6144 test/performance/run.mjs --events "$EVENTS" --sessions 1 --large --root "$RUNNER_TEMP" --json test-results/scale.json
+          PAYLOAD: ${{ inputs.payload }}
+          PHASE: ${{ inputs.phase }}
+        run: node --max-old-space-size=6144 test/performance/run.mjs --events "$EVENTS" --sessions 1 --large --payload "$PAYLOAD" --phase "$PHASE" --root "$RUNNER_TEMP" --json test-results/scale.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

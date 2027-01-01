@@ -14,12 +14,20 @@ export function pressureThreshold(capacity, ratio, reserve=0) {
 }
 export function routeHeader(previous, selected) {
   const config = previous?.config;
-  if (!config || !selected?.provider || !selected?.model) return previous;
-  if (config.provider===selected.provider && config.model===selected.model) return previous;
-  const next = {...config, ...selected};
-  if (selected.reasoningEffort===undefined) delete next.reasoningEffort;
-  if (previous.adapterDefaults?.maxTokens) delete next.maxTokens;
-  const header = {...previous, config:next}; delete header.adapterDefaults; return header;
+  if (!config || !selected?.provider || !selected?.model || selected===config) return previous;
+  const sameRoute=config.provider===selected.provider&&config.model===selected.model;
+  // Re-selecting the same model may still change/remove reasoning effort.
+  // The loop's ModelSelection is an explicit proposal; a previous adapter
+  // default is not an explicit human selection.
+  const selectedEffort=selected.reasoningEffort, oldEffort=previous.adapterDefaults?.reasoningEffort?undefined:config.reasoningEffort;
+  if(sameRoute&&selectedEffort===oldEffort)return previous;
+  const next={...config,provider:selected.provider,model:selected.model},defaults={...(previous.adapterDefaults??{})};
+  if(selectedEffort===undefined)delete next.reasoningEffort;else next.reasoningEffort=selectedEffort;
+  delete defaults.reasoningEffort;
+  if(!sameRoute&&defaults.maxTokens){delete next.maxTokens;delete defaults.maxTokens;}
+  const header={...previous,config:next};
+  if(Object.keys(defaults).length)header.adapterDefaults=defaults;else delete header.adapterDefaults;
+  return header;
 }
 // Select a surface-position prefix of answered exchanges. Never split a tool call,
 // include a system message, or consume the newest unanswered prompt/tool results.
@@ -139,18 +147,18 @@ export const HISTORY_FIELDS=Object.freeze(['text','input','raw','error','path'])
 
 // A persisted effective maxTokens marked adapter-owned is not a fixed user
 // cap. A live same-route default change must also affect the next threshold.
-export function hydrateDefaultOutput(header, modelInfo) {
+export function hydrateDefaultOutput(header, modelInfo, {maxOnly=false}={}) {
   if(!header||!modelInfo)return header;
-  const old=header.config.maxTokens, owned=header.adapterDefaults?.maxTokens===true;
-  if(old!==undefined&&!owned)return header;
-  const value=modelInfo.defaultMaxTokens;
-  if(value===old&&((value!==undefined)===owned))return header;
   const config={...header.config},defaults={...header.adapterDefaults};
-  if(value!==undefined){config.maxTokens=value;defaults.maxTokens=true;}
-  else{delete config.maxTokens;delete defaults.maxTokens;}
+  for(const [key,value] of [['maxTokens',modelInfo.defaultMaxTokens],...(!maxOnly?[['reasoningEffort',modelInfo.reasoning?.defaultEffort]]:[])]){
+    const owned=defaults[key]===true;
+    if(config[key]!==undefined&&!owned)continue;
+    if(value!==undefined){config[key]=value;defaults[key]=true;}
+    else{delete config[key];delete defaults[key];}
+  }
   const next={...header,config};
   if(Object.keys(defaults).length)next.adapterDefaults=defaults;else delete next.adapterDefaults;
-  return next;
+  return JSON.stringify(next)===JSON.stringify(header)?header:next;
 }
 
 // A model summary can outlive the deterministic index's revision. Both
@@ -168,4 +176,11 @@ export async function guardedModelFallback({signal,validate,enabled,invoke}) {
   const result=await invoke();
   await fence();
   return result;
+}
+
+// Two bounded recovery requests: ordinary overflow may need both the native
+// text-prune and a later deterministic checkpoint. Never attempt a second
+// retry after a template, or on an unchanged/failed provider request.
+export function recoveryAllowed(previous,kind) {
+  return !previous || (previous.count===1&&previous.strategy==='tool-result-prune'&&kind==='overflow');
 }

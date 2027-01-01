@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "source": {
+    "sourceTreeSha256": "0a3b57052f168df3f2fbab93d9c51500e895a0efebf90aa93e46b3c4941641a6",
+    "runtimeCoreSha256": "359b5ce08812aae4966033b7533b486751ad5a04327bf0fd4e95fa9444dc5333",
+    "version": "0.3.0",
+    "commit": "",
+    "trackedChanges": false,
+    "unchangedAtExit": true,
+    "runtimeCoreUnchangedAtExit": true
+  },
+  "host": {
+    "node": "v24.24.0",
+    "os": "linux",
+    "arch": "x64",
+    "sqlite": "3.54.1",
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "release": "6.18.64",
+    "hostRamMiB": 9967.23
+  },
+  "synthetic": true,
+  "parameters": {
+    "eventsPerSession": 100000,
+    "sessions": 1,
+    "syntheticTasks": 32,
+    "longFieldKiB": 512,
+    "payload": {
+      "toolArgsChars": 650,
+      "toolOutputChars": 2400,
+      "assistantChars": 800
+    },
+    "heartbeatIntervalMs": 10,
+    "phase": "hot",
+    "repeat": 3
+  },
+  "rows": [
+    {
+      "name": "sync.cold.parallel-sessions",
+      "p95GapMs": 21.4,
+      "p99GapMs": 50.22,
+      "ms": 12310.98,
+      "maxHeartbeatGapMs": 320.86,
+      "maxHeartbeatOverdueMs": 310.86,
+      "ticks": 991,
+      "rssBeforeMiB": 40.7,
+      "rssAfterMiB": 102.09,
+      "processPeakRssMiB": 108.07
+    },
+    {
+      "name": "sync.warm.parallel-sessions",
+      "p95GapMs": 10.47,
+      "p99GapMs": 10.47,
+      "ms": 7.43,
+      "maxHeartbeatGapMs": 10.47,
+      "maxHeartbeatOverdueMs": 0.47,
+      "ticks": 2,
+      "rssBeforeMiB": 101.76,
+      "rssAfterMiB": 103.14,
+      "processPeakRssMiB": 108.07
+    },
+    {
+      "name": "sync.incremental.four-events-each",
+      "p95GapMs": 20.01,
+      "p99GapMs": 20.01,
+      "ms": 20.56,
+      "maxHeartbeatGapMs": 20.01,
+      "maxHeartbeatOverdueMs": 10.01,
+      "ticks": 3,
+      "rssBeforeMiB": 103.14,
+      "rssAfterMiB": 104.01,
+      "processPeakRssMiB": 108.07
+    },
+    {
+      "name": "hot.ledger.append.1",
+      "p95GapMs": 10.18,
+      "p99GapMs": 10.18,
+      "ms": 8.36,
+      "maxHeartbeatGapMs": 10.18,
+      "maxHeartbeatOverdueMs": 0.18,
+      "ticks": 2,
+      "rssBeforeMiB": 104.01,
+      "rssAfterMiB": 104.01,
+      "processPeakRssMiB": 108.07
+    },
+    {
+      "name": "hot.handoff.1",
+      "p95GapMs": 19.12,
+      "p99GapMs": 32.23,
+      "ms": 2529.88,
+      "maxHeartbeatGapMs": 38.4,
+      "maxHeartbeatOverdueMs": 28.4,
+      "ticks": 219,
+      "rssBeforeMiB": 104.01,
+      "rssAfterMiB": 233.14,
+      "processPeakRssMiB": 247.51
+    },
+    {
+      "name": "hot.ledger.append.2",
+      "p95GapMs": 10.24,
+      "p99GapMs": 10.24,
+      "ms": 9.99,
+      "maxHeartbeatGapMs": 10.24,
+      "maxHeartbeatOverdueMs": 0.24,
+      "ticks": 2,
+      "rssBeforeMiB": 233.26,
+      "rssAfterMiB": 233.26,
+      "processPeakRssMiB": 247.51
+    },
+    {
+      "name": "hot.handoff.2",
+      "p95GapMs": 18.83,
+      "p99GapMs": 25.46,
+      "ms": 1658.29,
+      "maxHeartbeatGapMs": 27.25,
+      "maxHeartbeatOverdueMs": 17.25,
+      "ticks": 151,
+      "rssBeforeMiB": 233.26,
+      "rssAfterMiB": 276.01,
+      "processPeakRssMiB": 290.63
+    },
+    {
+      "name": "hot.ledger.append.3",
+      "p95GapMs": 10.21,
+      "p99GapMs": 10.21,
+      "ms": 7.06,
+      "maxHeartbeatGapMs": 10.21,
+      "maxHeartbeatOverdueMs": 0.21,
+      "ticks": 2,
+      "rssBeforeMiB": 274.8,
+      "rssAfterMiB": 274.8,
+      "processPeakRssMiB": 290.63
+    },
+    {
+      "name": "hot.handoff.3",
+      "p95GapMs": 10.71,
+      "p99GapMs": 70.9,
+      "ms": 920.34,
+      "maxHeartbeatGapMs": 70.9,
+      "maxHeartbeatOverdueMs": 60.9,
+      "ticks": 86,
+      "rssBeforeMiB": 274.8,
+      "rssAfterMiB": 274.77,
+      "processPeakRssMiB": 290.63
+    }
+  ],
+  "onDiskMiBBeforeClose": 217.28,
+  "success": true
+}

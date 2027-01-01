@@ -1,6 +1,6 @@
 // Adapted from ctx-mod 0.2.0 (46128c34). Copyright (c) 2026 yadaz; MIT, see LICENSE.
 import { estimateTokens } from './types.js';
-export const pathKey = (p)=>(process.platform==='win32' || /^(?:[A-Za-z]:[\\/]|\\\\)/.test(p) ? p.replace(/\\/g,'/').toLowerCase() : p).replace(/\/+$/, '');
+export const pathKey = (p)=>(/^(?:[A-Za-z]:[\\/]|\\\\)/.test(p) ? p.replace(/\\/g,'/').toLowerCase() : p).replace(/\/+$/, '');
 const field = (input, name)=>typeof input === 'object' && input !== null ? input[name] : undefined;
 const asPath = (value)=>typeof value === 'string' && value.trim() !== '' ? value : undefined;
 const asLine = (value)=>typeof value === 'number' && Number.isFinite(value) ? value : undefined;

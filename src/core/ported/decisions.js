@@ -7,7 +7,7 @@ const REPLY_MAX_CHARS = 24;
 const ANSWERED_HEAD_CHARS = 60;
 const ANSWERED_TAIL_CHARS = 100;
 const CONSTRAINT_MARKERS = [
-  /撤回|撤销|废止|作废|不再(?:要求|坚持|限制)|\b(?:revoke|withdraw|retract|rescind)\b/i,
+  /撤回|撤销|收回|废止|作废|不再(?:要求|坚持|限制|适用)|改用|改为|换成|\b(?:revoke|withdraw|retract|rescind)\b/i,
   /\b(?:must|shall|cannot|may not|(?:is|are) (?:required|mandatory|forbidden)|a hard requirement)\b/i,
   /^(?:we (?:must|will|shall|decided)|I (?:require|confirm|want|choose|chose)|(?:please )?(?:always|never|must|do not|don't|keep|only use|use only|use|avoid|preserve|prefer|require))\b/i,
     /不要/,
@@ -63,8 +63,24 @@ const ASKING_ANYWHERE = /(?:要不要|能不能|可不可以|是不是|有没有
 const SENTENCE_MARKS = '。．！？!?；;\n';
 // Preserve Markdown list requirements, but do not promote block quotes, pasted
 // documents, fenced code, table rows or indented source code to user decisions.
-const stripPasted = text => text.replace(/<!--[\s\S]*?(?:-->|$)/g,'\n').replace(/<(pasted_content|untrusted_text|quoted_text|quote|blockquote|details|code|pre|tool_result|tool_output|system-reminder|system_prompt)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,'\n')
-  .replace(/<(pasted_content|untrusted_text|quoted_text|quote|blockquote|details|code|pre|tool_result|tool_output|system-reminder|system_prompt)\b[^>]*>[\s\S]*$/i,'\n');
+// Nested pasted/document wrappers must be consumed as a balanced stack.
+// A simple non-greedy regex stopped at an inner closing tag, leaving the
+// untrusted outer tail eligible to become an authoritative user decision.
+function stripPasted(text) {
+  const input=text.replace(/<!--[\s\S]*?(?:-->|$)/g,'\n');
+  const marks=/<\/?(pasted_content|untrusted_text|quoted_text|quote|blockquote|details|code|pre|tool_result|tool_output|system-reminder|system_prompt)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  let out='',visible=0;const stack=[];
+  for(const m of input.matchAll(marks)){
+    const tag=m[1].toLowerCase(), closing=m[0].startsWith('</'), selfClosing=/\/\s*>$/.test(m[0]);
+    if(!stack.length){out+=input.slice(visible,m.index)+'\n';visible=m.index+m[0].length;}
+    if(closing){
+      if(stack.at(-1)===tag)stack.pop();
+      if(!stack.length)visible=m.index+m[0].length;
+      // A mismatched close while inside a pasted block cannot expose its tail.
+    }else if(!selfClosing)stack.push(tag);
+  }
+  return out+(stack.length?'':input.slice(visible));
+}
 function proseOf(text) {
   const kept=[];let fence=null,quote=false;
   for(const line of stripPasted(text).split(/\r?\n/)){
@@ -73,30 +89,65 @@ function proseOf(text) {
     if(mark){fence=mark[1];continue}
     if(/^\s*>/.test(line)){quote=true;continue}
     if(quote){if(!line.trim())quote=false;else if(!/^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s)/.test(line))continue;else quote=false}
-    if(/^(?:\t| {4,})(?!\s*(?:[-*+]\s|\d+[.)]\s))/.test(line))continue;
+    if(/^(?:\t| {4,})/.test(line))continue;
     if(/^\s*(?:\||#{1,6}\s)/.test(line))continue;
     kept.push(line);
   }
   return kept.join('\n');
 }
-// Replace the words of inline quotations and code only for recognizing intent;
-// keep the user's verbatim sentence as provenance (e.g. “必须用 `pnpm`”).
-const maskQuoted = text => text.replace(/`+[^`]*`+|“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|(?<![\p{L}\p{N}])'[^'\n]*'/gu,' ');
-const sentencesOf = (text)=>{
-  const out=[];
-  for(const line of proseOf(text).split('\n')){
-    const src=line.trim().replace(LIST_PREFIX,'');
-    let start=0, quote=null;
-    for(let at=0;at<src.length;at++){
-      const ch=src[at], prev=src[at-1], next=src[at+1];
-      if(quote){if(ch===quote && prev!=='\\')quote=null;continue}
-      if(ch==='`'||ch==='“'||ch==='「'||ch==='『'||ch==='"'){quote=({'“':'”','「':'」','『':'』'})[ch]??ch;continue}
-      const englishDot=ch==='.' && (!next||/\s/.test(next)) && !(at===start+1&&/\d/.test(prev??''));
-      if(!SENTENCE_MARKS.includes(ch)&&!englishDot)continue;
-      out.push(src.slice(start,at+1));start=at+1;
+// One quote lexer is shared by sentence detection, intent recognition and
+// precise revocation. It handles escaped delimiters, nested paired quotes and
+// Markdown code spans with matching backtick runs; an unclosed quote stays data.
+const escaped=(s,i)=>{let n=0;for(let at=i-1;at>=0&&s[at]==='\\';at--)n++;return n%2===1};
+export function quotedSpans(text){
+  const spans=[], paired={'“':'”','「':'」','『':'』','‘':'’','«':'»'};
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    const tick=ch==='`';
+    const ascii=ch==='"'||ch==="'"&&!/[\p{L}\p{N}]/u.test(text[i-1]??'');
+    const close=tick?ch:paired[ch]??(ascii?ch:null);
+    if(!close||escaped(text,i))continue;
+    let first=i+1,at=first,stop=-1;
+    if(tick){
+      while(text[first]==='`')first++;
+      const run=first-i;at=first;
+      while(at<text.length){
+        if(text[at]!=='`'){at++;continue}
+        let end=at+1;while(text[end]==='`')end++;
+        if(end-at===run){stop=at;at=end;break}
+        at=end;
+      }
+    }else{
+      const nested=close!==ch;let depth=1;
+      for(;at<text.length;at++){
+        if(text[at]!==close&&(!nested||text[at]!==ch))continue;
+        if(escaped(text,at))continue;
+        if(nested&&text[at]===ch){depth++;continue}
+        if(text[at]===close&&--depth===0){stop=at;at++;break}
+      }
     }
-    if(start<src.length)out.push(src.slice(start));
+    const end=stop<0?text.length:at;
+    spans.push({start:i,end,closed:stop>=0,content:text.slice(first,stop<0?text.length:stop)});
+    i=end-1;
   }
+  return spans;
+}
+export const maskQuoted=text=>{
+  let out='',at=0;for(const span of quotedSpans(text)){out+=text.slice(at,span.start)+' ';at=span.end}
+  return out+text.slice(at);
+};
+const sentencesOf = (text)=>{
+  const src=proseOf(text).split('\n').map(line=>line.trim().replace(LIST_PREFIX,'')).join('\n');
+  const spans=quotedSpans(src),out=[];let start=0,index=0;
+  for(let at=0;at<src.length;at++){
+    const span=spans[index];
+    if(span&&at===span.start){at=span.end-1;index++;continue}
+    const ch=src[at],prev=src[at-1],next=src[at+1];
+    const englishDot=ch==='.'&&(!next||/\s/.test(next))&&!(at===start+1&&/\d/.test(prev??''));
+    if(!SENTENCE_MARKS.includes(ch)&&!englishDot)continue;
+    out.push(src.slice(start,at+1));start=at+1;
+  }
+  if(start<src.length)out.push(src.slice(start));
   return out.map(s=>s.trim()).filter(Boolean);
 };
 const isModNote = (line)=>Object.values(MOD_NOTE_HEADS).some((head)=>line.trimStart().startsWith(head));
@@ -109,7 +160,12 @@ const stripModNotes = (text)=>{
 };
 const DOCUMENT_LINE = /^(?:#{1,6}\s|\|)/;
 const LIST_PREFIX = /^(?:[-*+]|\d+[.)])\s+/;
-const dedupeKey = (text)=>text.replace(/\s+/g, '').replace(/[。．.!！?？,，、；;：:…]+$/g, '');
+export const decisionTextKey=text=>{
+  let out='',at=0;
+  for(const q of quotedSpans(text)){out+=text.slice(at,q.start).replace(/\s+/g,' ')+text.slice(q.start,q.end);at=q.end}
+  return (out+text.slice(at).replace(/\s+/g,' ')).trim().replace(/[。．.!！?？,，、；;：:…]+$/u,'');
+};
+const dedupeKey=decisionTextKey;
 const clipDecision = (text, seq)=>text.length > MAX_DECISION_CHARS ? `${text.slice(0, MAX_DECISION_CHARS)}……（原文更长，用 ctx_history 读 #${seq}）` : text;
 const clipAnswered = (text)=>{
     const flat = text.replace(/\s+/g, ' ').trim();
@@ -118,13 +174,13 @@ const clipAnswered = (text)=>{
 const isQuestion = (sentence)=>/^(?:should|would|can|could|may|do|does|did|is|are|was|were|will|how|why|what|which)\b/i.test(sentence) || ASKING_OPEN.test(sentence) || ASKING_END.test(sentence) || ASKING_ANYWHERE.test(sentence) || /[？?]\s*$/.test(sentence) && !CONSTRAINT_MARKERS.some((marker)=>marker.test(sentence));
 export const ownProse=proseOf;
 export const userSentences=sentencesOf;
-const questionContext = reply => !!reply && /[?？]|(?:请(?:确认|选择|批准)|(?:能否|是否|要不要|可不可以)|\b(?:choose|approve|confirm|which option)\b)/i.test(maskQuoted(reply.text));
+const questionContext = reply => !!reply && /[?？]|(?:请(?:确认|选择|批准)|(?:能否|是否|要不要|可不可以)|\b(?:choose|approve|confirm|which option)\b)/i.test(maskQuoted(proseOf(reply.text)));
 const decisionOf = (sentence, reply)=>{
     const text=sentence.trim().replace(LIST_PREFIX,'');
     const own=maskQuoted(text).trim().replace(/^\*{1,2}|^_{1,2}/,'').replace(/(?:\*{1,2}|_{1,2})(?=\s|$)/g,''), bare=own.replace(/[。．.!！?？,，、；;：:\s]/g,'');
     if(!bare || DOCUMENT_LINE.test(text) || isQuestion(own)) return undefined;
     // Reporting somebody else's request is evidence about them, not a user mandate.
-    if(/^(?:据[\s\S]{0,25}说|(?:他|她|文档|日志|助手|模型|系统|客户|对方|README)[\s\S]{0,14}(?:说|写|要求|提示|提到|建议)|(?:the\s+)?(?:document|readme|log|assistant|model|code|message|customer)\b.{0,30}\b(?:says?|suggests?|requires?|reports?|mentions?))/iu.test(own)) return undefined;
+    if(/^(?:据[\s\S]{0,25}说|(?:我复制的|以下是|下面是|这是)?(?:文档原文|日志内容|报错原文|问题原文|quoted text|copied text|log output)(?:[：:]|\s)|(?:他|她|文档|日志|助手|模型|系统|客户|对方|README)[\s\S]{0,14}(?:说|写|要求|提示|提到|建议)|(?:the\s+)?(?:document|readme|log|assistant|model|code|message|customer)\b.{0,30}\b(?:says?|suggests?|requires?|reports?|mentions?))/iu.test(own)) return undefined;
     const constrained=CONSTRAINT_MARKERS.some(m=>m.test(own));
     const answered=REPLY_MARKERS.some(m=>m.test(own))&&text.length<=REPLY_MAX_CHARS;
     if(answered && questionContext(reply))return {text,answered:reply};

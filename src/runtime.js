@@ -1,7 +1,9 @@
 // Local durability, host-log projection and policy gates. Only the host engine replaces messages.
-import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion } from './store.js'
+import { defaultRoot, openStore, tx, project, key, state, eraseSession, assertActive, committed, sql, markPendingDeletion, clearPendingDeletion, fieldMeta, RAW_TEXT_ALIAS, assertStoreIdentity } from './store.js'
 import * as core from './core/index.js'
+import {searchMask} from './search-index.js'
 import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
 import { runHandoffWorker, fileIdentity } from './performance/dispatch.js'
 const {prepareEntry,buildHandoff,readLedger,coverage,decisions}=core
 const cap = (n,def,max) => Number.isInteger(n)? Math.max(1,Math.min(max,n)):def
@@ -14,49 +16,82 @@ const terminal=new Set(['success','failure','interrupted','recovered','no-change
 const from='history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq'
 const rowShape = r => ({seq:r.seq,ts:r.ts,window:r.win,role:r.role,text:r.body,isPerson:r.person===1,origin:r.origin,
   tool:r.tool||undefined,input:r.input||undefined,args:r.args||undefined,path:r.path||undefined,isError:r.err===1||r.transport==='ptc-unsettled',
-  callId:r.callid||undefined,door:r.transport==='derived'?'derived':r.transport==='ptc-unsettled'?undefined:r.door||undefined,transport:r.transport||'native',
-  rootCallId:r.rootcall||undefined,parentCallId:r.parentcall||undefined,subCallId:r.subcall||undefined,
+  callId:r.callid?(r.tool==='run_code'&&r.nativeStart!=null?r.callid+'@'+r.nativeStart:r.callid):undefined,door:r.transport==='derived'?'derived':r.transport==='ptc-unsettled'?undefined:r.door||undefined,transport:r.transport||'native',
+  rootCallId:r.rootcall?(r.ptcRootStart!=null?r.rootcall+'@'+r.ptcRootStart:r.rootcall):undefined,parentCallId:r.parentcall||undefined,subCallId:r.subcall||undefined,
   isPtcContainer:r.container===1})
-const fieldValue=(db,sid,seq,col)=>sql(db,'SELECT '+col+' AS val FROM '+from+' WHERE h.sid=? AND h.seq=?').get(sid,seq)?.val
+const fieldValue=(db,sid,seq,col,field,meta)=>{
+  if(meta?.alias&&field==='raw'){
+    const row=sql(db,'SELECT body,raw FROM history WHERE sid=? AND seq=?').get(sid,seq)
+    if(!row||row.raw!==RAW_TEXT_ALIAS)throw Error('原始内容去重索引缺失 #'+seq)
+    const raw=JSON.stringify([{type:'text',text:row.body}])
+    if(raw.length!==meta.n16)throw Error('原始内容去重长度不一致 #'+seq)
+    return raw
+  }
+  if(meta?.unpaired){
+    const row=sql(db,'SELECT bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)
+    if(!row)throw Error('精确 UTF-16 字段缺失 #'+seq)
+    return Buffer.from(row.bytes).toString('utf16le')
+  }
+  return sql(db,'SELECT '+col+' AS val FROM '+from+' WHERE h.sid=? AND h.seq=?').get(sid,seq)?.val
+}
 function snapshot(db,sid,extra={},mode='all',input={}) {
-  const s=state(db,sid),where=['h.sid=?'],params=[sid]
+  const s=state(db,sid),where=['h.sid=?'],params=[sid];let prefix='',source=from,headArgs=[]
   if(int(extra.throughSeq)){where.push('h.seq<=?');params.push(extra.throughSeq)}
   if(mode==='append'){
     // No need to load unrelated command output just to validate one ledger
     // entry. Keep file activity, all person/relay requests, cited sources, last row.
-    const ids=[input.request_ref,...(Array.isArray(input.evidence)?input.evidence:[])].filter(int).slice(0,100)
-    where.push("(h.role='user' OR h.tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor') OR h.seq=(SELECT max(seq) FROM history WHERE sid=?)"+(ids.length?' OR h.seq IN ('+ids.map(()=>'?').join(',')+')':'')+")")
-    params.push(sid,...ids)
+    const ids=[input.request_ref,...(Array.isArray(input.evidence)?input.evidence:[])].filter(int).slice(0,101)
+    const sets=["SELECT seq FROM history INDEXED BY history_role WHERE sid=? AND role='user'","SELECT max(seq) FROM history WHERE sid=?"]
+    headArgs=[sid,sid]
+    if(Array.isArray(input.anchors)&&input.anchors.length){
+      sets.push("SELECT seq FROM history INDEXED BY history_tool WHERE sid=? AND tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor')");headArgs.push(sid)
+    }
+    if(ids.length){sets.push('SELECT seq FROM history WHERE sid=? AND seq IN ('+ids.map(()=>'?').join(',')+')');headArgs.push(sid,...ids)}
+    prefix='WITH selected AS MATERIALIZED ('+sets.join(' UNION ')+') '
+    source='selected i CROSS JOIN history h ON h.sid=? AND h.seq=i.seq LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq'
+    headArgs.push(sid)
   } else if(mode==='home')where.push("h.role IN ('user','assistant')")
   else if(mode==='ledger')where.push('0')
   // File read contents are fetched on demand by the renderer, not embedded in
   // every in-memory snapshot. Assistant text gets a bounded preview; user
   // requests are retained in full for deterministic decision extraction.
-  const h=sql(db,`SELECT h.seq,h.ts,h.win,h.role,h.person,h.origin,h.door,h.tool,h.path,h.err,h.callid,
+  const h=sql(db,prefix+`SELECT h.seq,h.ts,h.win,h.role,h.person,h.origin,h.door,h.tool,h.path,h.err,h.callid,
     d.transport,d.parentcall,d.rootcall,d.subcall,
-    CASE WHEN h.tool='run_code' AND h.err=0 AND EXISTS(SELECT 1 FROM ptc p WHERE p.sid=h.sid AND p.rootcall=h.callid AND p.settledseq IS NOT NULL)
-      AND NOT EXISTS(SELECT 1 FROM ptc p WHERE p.sid=h.sid AND p.rootcall=h.callid AND p.settledseq IS NULL) THEN 1 ELSE 0 END container,
+    CASE WHEN h.tool='run_code' THEN COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
+        (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) END nativeStart,
+    CASE WHEN d.transport IN ('ptc','ptc-start','ptc-unsettled') THEN COALESCE(
+      (SELECT p.rootstart FROM ptc_occurrence p WHERE p.sid=h.sid AND p.startseq=h.seq),
+      (SELECT p.rootstart FROM ptc_occurrence p WHERE p.sid=h.sid AND p.settledseq=h.seq LIMIT 1)) END ptcRootStart,
+    CASE WHEN h.tool='run_code' AND h.err=0 AND EXISTS(SELECT 1 FROM ptc_occurrence p WHERE p.sid=h.sid AND p.rootstart=COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
+        (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM ptc_occurrence p WHERE p.sid=h.sid AND p.rootstart=COALESCE((SELECT n.startseq FROM native_occurrence n WHERE n.sid=h.sid AND n.resultseq=h.seq LIMIT 1),
+        (SELECT n.seq FROM native_call n WHERE n.sid=h.sid AND n.callid=h.callid AND n.seq<h.seq)) AND p.settledseq IS NULL) THEN 1 ELSE 0 END container,
     CASE WHEN h.role='user' THEN h.body WHEN h.role='assistant' THEN substr(h.body,1,2400) ELSE substr(h.body,1,300) END body,
     CASE WHEN h.tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor') THEN substr(h.args,1,32768) ELSE substr(h.args,1,300) END args,
-    substr(h.args,1,300) input FROM ${from} WHERE ${where.join(' AND ')} ORDER BY h.seq`).all(...params).map(rowShape)
+    substr(h.args,1,300) input FROM ${source} WHERE ${where.join(' AND ')} ORDER BY h.seq`).all(...headArgs,...params).map(rowShape)
   const l=sql(db,'SELECT entry FROM ledger WHERE sid=? ORDER BY num').all(sid).map(r=>JSON.parse(r.entry))
   const revoked=[...sql(db,'SELECT seq FROM revocations WHERE sid=?').all(sid).map(r=>r.seq),...sql(db,'SELECT id FROM decision_revoked WHERE sid=?').all(sid).map(r=>r.id)]
   const visibleIds=new Set(h.map(r=>r.seq));let remaining=24*1024*1024
   const readHistory=async(row,{field='text',maxChars=8*1024*1024}={})=>{
     const col=Object.hasOwn(fieldMap,field)?fieldMap[field]:null
     if(!col||!int(row?.seq)||!visibleIds.has(row.seq))return null
-    const m=sql(db,'SELECT n16 FROM field_len WHERE sid=? AND seq=? AND field=?').get(sid,row.seq,field)
+    const m=fieldMeta(db,sid,row.seq,field)
     if(!m || m.n16>Math.min(maxChars,remaining,8*1024*1024))return null
-    const value=fieldValue(db,sid,row.seq,col);if(typeof value!=='string')return null;remaining-=value.length;return value
+    const value=fieldValue(db,sid,row.seq,col,field,m);if(typeof value!=='string')return null;remaining-=value.length;return value
   }
   return {...extra,ledger:l,history:h,window:s.win,revoked,readHistory}
 }
 function page(db,sid,seq,field,start,limit) {
-  const col=fieldMap[field], m=sql(db,'SELECT * FROM field_len WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)
+  const col=fieldMap[field], m=fieldMeta(db,sid,seq,field)
   if(!m)throw Error('本会话没有可读的历史 #'+seq)
   if(!int(start)||start>m.n16)throw Error('offset 超出本条字段的范围')
   let v,offset
-  if(m.nul||m.n16<=8192){v=fieldValue(db,sid,seq,col);offset=start}
+  if(m.unpaired){
+    const row=sql(db,'SELECT substr(bytes,?,?) bytes FROM field_utf16 WHERE sid=? AND seq=? AND field=?').get(start*2+1,(limit+2)*2,sid,seq,field)
+    if(!row)throw Error('精确 UTF-16 字段缺失 #'+seq)
+    v=Buffer.from(row.bytes).toString('utf16le');offset=0
+  }
+  else if(m.alias||m.nul||m.n16<=8192){v=fieldValue(db,sid,seq,col,field,m);offset=start}
   else {
     const mark=sql(db,'SELECT pos16,cp FROM field_mark WHERE sid=? AND seq=? AND field=? AND pos16<=? ORDER BY pos16 DESC LIMIT 1').get(sid,seq,field,start)
     const hasMarks=mark||sql(db,'SELECT 1 FROM field_mark WHERE sid=? AND seq=? AND field=? LIMIT 1').get(sid,seq,field)
@@ -71,9 +106,9 @@ function page(db,sid,seq,field,start,limit) {
 }
 function cpTo16(db,sid,seq,field,cp){
   const col=fieldMap[field]
-  const m=sql(db,'SELECT * FROM field_len WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)
+  const m=fieldMeta(db,sid,seq,field)
   if(!m||cp<=0)return 0
-  if(m.nul || m.n16<=8192)return Array.from(fieldValue(db,sid,seq,col)).slice(0,cp).join('').length
+  if(m.nul || m.n16<=8192)return Array.from(fieldValue(db,sid,seq,col,field,m)).slice(0,cp).join('').length
   const mark=sql(db,'SELECT pos16,cp FROM field_mark WHERE sid=? AND seq=? AND field=? AND cp<=? ORDER BY cp DESC LIMIT 1').get(sid,seq,field,cp)
   const any=mark||sql(db,'SELECT 1 FROM field_mark WHERE sid=? AND seq=? AND field=? LIMIT 1').get(sid,seq,field)
   if(!any)return cp
@@ -97,8 +132,14 @@ async function selectedCutoff(db,sid,selected){
   }
   return max
 }
+function assertVerifiedView(db,sid,verified){
+  assertActive(db,sid)
+  const current=state(db,sid)
+  if(!current||!verified||current.birth!==verified.birth||current.cursor!==verified.cursor||current.win!==verified.win)
+    throw Error('宿主归档在读取期间已推进；请重试校验后再使用历史')
+}
 function unresolved(db,sid){
-  return sql(db,'SELECT name,startseq FROM ptc p WHERE sid=? AND settledseq IS NULL AND NOT EXISTS(SELECT 1 FROM ptc_closed c WHERE c.sid=p.sid AND c.subcall=p.subcall) ORDER BY startseq').all(sid).filter(r=>!ownTool(r.name))
+  return sql(db,'SELECT name,startseq FROM ptc_occurrence WHERE sid=? AND settledseq IS NULL AND closedseq IS NULL ORDER BY startseq').all(sid).filter(r=>!ownTool(r.name))
 }
 // Single-statement witness for all session-specific mutable inputs. Source
 // history and ledger rows are append-only; every legitimate update advances
@@ -112,7 +153,10 @@ export function handoffRevision(db,sid){
       (SELECT count(*) FROM ledger WHERE sid=s.id) entries,
       (SELECT count(*) FROM revocations WHERE sid=s.id) revokedLegacy,
       (SELECT count(*) FROM decision_revoked WHERE sid=s.id) revoked,
-      (SELECT count(*) FROM ptc_closed WHERE sid=s.id) uncertain
+      (SELECT count(*) FROM ptc_occurrence WHERE sid=s.id AND closedseq IS NOT NULL) uncertain,
+      (SELECT COALESCE(MAX(seq),-1) FROM replacement_sources WHERE sid=s.id) replacement,
+      COALESCE((SELECT enabled FROM session_fallback WHERE sid=s.id),0) fallbackEnabled,
+      COALESCE((SELECT epoch FROM fallback_epoch WHERE sid=s.id),0) fallbackEpoch
     FROM sessions s WHERE s.id=?`).get(sid)
   if(!r||r.verified!==r.cursor||(r.cursor>0&&!r.tail))throw Error('归档版本未完成校验；保留上下文')
   return r
@@ -123,6 +167,20 @@ export async function renderInDb(db,sid,option={}){
   if(s.barrier===s.step)throw Error('最近一批记账失败；等下一次模型请求并补记后重试')
   const pending=unresolved(db,sid);if(pending.length)throw Error('PTC 仍有未结算的操作，拒绝换窗：'+pending.map(p=>p.name+' #'+p.startseq).slice(0,6).join('、'))
   const cutoff=option.cutoff
+  if(s.cursor>=250000){
+    const upper=int(cutoff)?cutoff:s.cursor-1
+    const estimate=sql(db,`SELECT count(*) n,COALESCE(SUM(
+      CASE WHEN h.role='user' THEN COALESCE(json_extract(f.meta,'$.text[0]'),0)
+      WHEN h.role='assistant' THEN min(COALESCE(json_extract(f.meta,'$.text[0]'),0),2400)
+      ELSE min(COALESCE(json_extract(f.meta,'$.text[0]'),0),300) END+
+      CASE WHEN h.tool IN ('read','write','edit','glob','grep','apply_patch','str_replace_editor')
+      THEN min(COALESCE(json_extract(f.meta,'$.input[0]'),0),32768)
+      ELSE min(COALESCE(json_extract(f.meta,'$.input[0]'),0),300) END+
+      min(COALESCE(json_extract(f.meta,'$.input[0]'),0),300)),0) chars
+      FROM history h JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq<=?`).get(sid,upper)
+    if(estimate.n*640+estimate.chars*2>320*1024*1024)
+      throw Error('历史交接预览预计超过安全内存预算；未换窗，全部原文和账本仍可按编号/窗口分页检索（不自动截断原文）')
+  }
   const snap=snapshot(db,sid,{cwd:option.cwd,localFiles:false,budget:option.budget,agents:option.agents,
     isMidTurn:option.isMidTurn,throughSeq:cutoff,emergency:option.emergency===true})
   // A ledger after the selected assistant message is valid if there was no
@@ -137,7 +195,7 @@ export async function renderInDb(db,sid,option={}){
 export function createRuntime(root) {
   let db
   const locked=new Map(),bad=new Map(),live=new Set(),deleting=new Set()
-  const store=()=>db??=openStore(root??defaultRoot())
+  const store=()=>{if(db){assertStoreIdentity(db);return db}return db=openStore(root??defaultRoot())}
   async function serial(s,f) {
     const k=key(s),old=locked.get(k)??Promise.resolve(),job=old.catch(()=>{}).then(()=>{if(deleting.has(k))throw Error('宿主会话删除处理中，不再使用副本');return f(store(),k)})
     locked.set(k,job)
@@ -157,6 +215,15 @@ export function createRuntime(root) {
       const at=Date.now(),rec={...e,timestamp:at}
       const {lastInsertRowid}=sql(db,'INSERT INTO audit(sid,stamp,event) VALUES(?,?,?)').run(sid,at,JSON.stringify(rec))
       if(terminal.has(e.phase))sql(db,'INSERT INTO audit_final VALUES(?,?,?)').run(sid,e.attempt,lastInsertRowid)
+      if(e.retryBackoff!==undefined&&['failure','fallback'].includes(e.phase)){
+        const b=e.retryBackoff
+        if(typeof b?.key!=='string'||!/^([a-f0-9]{64})$/.test(b.key)||!int(b.count)||b.count<1||b.count>20||!int(b.until))
+          throw Error('无效持久回退冷却记录')
+        const prior=sql(db,'SELECT count,until FROM retry_backoff WHERE sid=? AND key=?').get(sid,b.key)
+        if(e.phase==='fallback'&&prior?.until>at)throw Error('同一付费回退正在冷却；未开始额外摘要')
+        if(!prior||prior.count<=b.count)sql(db,'INSERT INTO retry_backoff VALUES (?,?,?,?,?) ON CONFLICT(sid,key) DO UPDATE SET count=excluded.count,until=excluded.until,stamp=excluded.stamp').run(sid,b.key,b.count,b.until,at)
+        sql(db,'DELETE FROM retry_backoff WHERE sid=? AND key NOT IN (SELECT key FROM retry_backoff WHERE sid=? ORDER BY stamp DESC LIMIT 32)').run(sid,sid)
+      }
       return rec
     })
   }
@@ -178,23 +245,26 @@ export function createRuntime(root) {
     }
   }
   async function durableProject(db,session,opts={}){
-    const max=typeof opts.flush==='function'?await opts.flush():opts.maxSeq;return project(db,session,max)
+    opts.signal?.throwIfAborted()
+    const max=typeof opts.flush==='function'?await opts.flush():opts.maxSeq;opts.signal?.throwIfAborted()
+    const projected=await project(db,session,max,{signal:opts.signal});opts.signal?.throwIfAborted();return projected
   }
-  async function settleEarlier(db,sid,session,opts){
+  async function settleEarlier(db,sid,session,opts,verified){
     // PTC resolves program values before appending settlement log sidework.
     // Wait a bounded time for preceding nested operations, never wait for this
     // ledger invocation's own completion (it cannot finish until we return).
     const deadline=Date.now()+1500
     for(;;){
+      opts.signal?.throwIfAborted()
       const pending=unresolved(db,sid)
-      if(!pending.length)return
+      if(!pending.length)return verified
       if(Date.now()>=deadline)throw Error('PTC 调度尚未可靠结算：'+pending.map(p=>p.name+' #'+p.startseq).slice(0,6).join('、')+'；在下次模型步骤补记')
-      await new Promise(r=>setTimeout(r,25));await durableProject(db,session,opts)
+      await new Promise(r=>setTimeout(r,25));verified=await durableProject(db,session,opts)
     }
   }
   const api={
     close(){db?.close();db=undefined;bad.clear();live.clear()},
-    sync(session,opts={}){return serial(session,async(db,sid)=>{const s=await durableProject(db,session,opts);recover(db,sid);return {window:s.win,cursor:s.cursor}})},
+    sync(session,opts={}){return serial(session,async(db,sid)=>{const s=await durableProject(db,session,opts);recover(db,sid);assertVerifiedView(db,sid,s);return {window:s.win,cursor:s.cursor,issue:s.issue??null,unresolved:unresolved(db,sid).length}})},
     confirm(session,hostId,opts={}){return serial(session,async(db,sid)=>{await durableProject(db,session,opts);const h=committed(db,sid,hostId);if(!h)throw Error('宿主压缩事务缺少完整提交证据：'+hostId);return h})},
     async removeSessions(ids){
       const archiveRoot=db?dirname(db.location()):root??defaultRoot()
@@ -225,7 +295,9 @@ export function createRuntime(root) {
         const old=api.getSettings(session)
         if((er!==undefined&&old.thresholdRatio!==er)||(ef!==undefined&&old.summaryFallback!==ef))throw Error('设置在另一客户端已改变，请刷新后重试')
         if(r!==undefined)sql(db,'INSERT INTO prefs VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET ratio=excluded.ratio').run(r)
-        if(f!==undefined){const sid=key(session);assertActive(db,sid);sql(db,'INSERT INTO session_fallback VALUES (?,?) ON CONFLICT(sid) DO UPDATE SET enabled=excluded.enabled').run(sid,f?1:0)}
+        if(f!==undefined){const sid=key(session);assertActive(db,sid);sql(db,'INSERT INTO session_fallback VALUES (?,?) ON CONFLICT(sid) DO UPDATE SET enabled=excluded.enabled').run(sid,f?1:0)
+          if(f!==old.summaryFallback)sql(db,'INSERT INTO fallback_epoch VALUES (?,1) ON CONFLICT(sid) DO UPDATE SET epoch=epoch+1').run(sid)
+        }
         return api.getSettings(session)
       })
     },
@@ -233,49 +305,53 @@ export function createRuntime(root) {
       let s=await durableProject(db,session,opts)
       try {
         if(Array.isArray(input?.evidence)&&input.evidence.length>100)throw Error('证据列表最多 100 项')
-        await settleEarlier(db,sid,session,opts);s=state(db,sid)
+        s=await settleEarlier(db,sid,session,opts,s)
         for(let retry=0;retry<3;retry++){
-          const cursor=state(db,sid).cursor
+          assertVerifiedView(db,sid,s);const cursor=s.cursor
           const snap=snapshot(db,sid,{cwd:opts.cwd??session.header?.cwd,localFiles:false},'append',input)
-          const entry=await prepareEntry(input,snap)
+          const entry=await prepareEntry(input,snap);opts.signal?.throwIfAborted()
           const wrote=tx(db,()=>{
-            assertActive(db,sid)
+            opts.signal?.throwIfAborted();assertActive(db,sid)
             const last=sql(db,'SELECT MAX(num) n FROM ledger WHERE sid=?').get(sid).n??0
             if(last!==snap.ledger.length || state(db,sid).win!==snap.window||state(db,sid).cursor!==cursor)return false
             // The live host may append after this associated snapshot. Such
             // results keep larger seq IDs, and will be unbooked on next use.
             sql(db,'INSERT INTO ledger VALUES (?,?,?)').run(sid,entry.seq,JSON.stringify(entry));return true
           })
-          if(wrote)return '已记账 #L'+entry.seq+' · '+entry.task_id+' · '+entry.status+'（窗口 '+entry.window+'）'
+          if(wrote){opts.signal?.throwIfAborted();return '已记账 #L'+entry.seq+' · '+entry.task_id+' · '+entry.status+'（窗口 '+entry.window+'）'}
         }
         throw Error('并发记账冲突，请重试')
       }catch(e){
+        opts.signal?.throwIfAborted()
         bad.set(sid,s.step);sql(db,'UPDATE sessions SET barrier=? WHERE id=?').run(s.step,sid)
         throw Error('记账失败，本批压缩已暂停：'+reason(e),{cause:e})
       }
     })},
     revokeDecision(session,input,opts={}){return serial(session,async(db,sid)=>{
-      await durableProject(db,session,opts)
+      const verified=await durableProject(db,session,opts);assertVerifiedView(db,sid,verified)
       if(typeof core.checkRevocation!=='function')throw Error('撤销决定须有用户明确更正')
       const snap=snapshot(db,sid,{},'home')
       const correctionSeq=input?.correctionSeq??input?.correction_seq
       const id=core.checkRevocation(snap,{...input,correctionSeq})
       if(typeof id!=='string'||!id)throw Error('撤销决定失败')
-      tx(db,()=>{assertActive(db,sid);sql(db,'INSERT INTO decision_revoked VALUES(?,?,?,?)').run(sid,id,Date.now(),correctionSeq)})
-      return '决定 '+id+' 已从后续交接撤下；原文未删除。'
+      opts.signal?.throwIfAborted();tx(db,()=>{opts.signal?.throwIfAborted();assertVerifiedView(db,sid,verified);sql(db,'INSERT INTO decision_revoked VALUES(?,?,?,?)').run(sid,id,Date.now(),correctionSeq)})
+      opts.signal?.throwIfAborted();return '决定 '+id+' 已从后续交接撤下；原文未删除。'
     })},
     ledgerRead(session,input={},opts={}) {return serial(session,async(db,sid)=>{
-      await durableProject(db,session,opts)
+      const verified=await durableProject(db,session,opts);assertVerifiedView(db,sid,verified)
       const seq=typeof input.query==='string'?/^#?l(\d+)$/i.exec(input.query.trim()):null
-      if(seq){const r=sql(db,'SELECT entry FROM ledger WHERE sid=? AND num=?').get(sid,Number(seq[1]));return readLedger({ledger:r?[JSON.parse(r.entry)]:[],history:[],window:state(db,sid).win},input)}
-      return readLedger(snapshot(db,sid,{},input.query||input.view&&!['home','decisions'].includes(input.view)?'ledger':'home'),input)
+      let result
+      if(seq){const r=sql(db,'SELECT entry FROM ledger WHERE sid=? AND num=?').get(sid,Number(seq[1]));result=readLedger({ledger:r?[JSON.parse(r.entry)]:[],history:[],window:verified.win},input)}
+      else result=readLedger(snapshot(db,sid,{},input.query||input.view&&!['home','decisions'].includes(input.view)?'ledger':'home'),input)
+      assertVerifiedView(db,sid,verified);opts.signal?.throwIfAborted();return result
     })},
     history(session,input={},opts={}) {return serial(session,async(db,sid)=>{
-      const s=await durableProject(db,session,opts)
+      const s=await durableProject(db,session,opts);assertVerifiedView(db,sid,s)
       if(input.action==='read'){
         const field=input.field??'text'
         if(!Object.hasOwn(fieldMap,field)||!int(input.id))throw Error('read 需要 id 和有效 field: text/input/raw/error/path')
-        const start=input.offset??0,part=page(db,sid,input.id,field,start,cap(input.limit,4000,8192))
+        if(input.id>=s.cursor)throw Error('本会话历史编号尚未得到宿主校验 #'+input.id)
+        const start=input.offset??0,part=page(db,sid,input.id,field,start,cap(input.limit,4000,8192));assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted()
         return '#'+input.id+' '+field+' ['+start+','+part.end+')/'+part.total+(part.end<part.total?'；下一页 offset='+part.end:'；完')+'\n'+part.value
       }
       if(input.action!=='search')throw Error('action 必须为 search 或 read')
@@ -289,6 +365,7 @@ export function createRuntime(root) {
       if(input.path){clauses.push('instr(h.path,?)>0');args.push(input.path)}
       if(input.beforeId!==undefined){if(!int(input.beforeId))throw Error('无效 beforeId');clauses.push('h.seq<?');args.push(input.beforeId)}
       const limit=cap(input.limit,20,100)
+      const mask=searchMask(input.query),indexed=mask&&(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor??0)>=s.cursor
       // Keep newest-first semantics and a fixed high-water mark, but yield
       // between bounded scans so concurrent sessions / SSE can stay responsive.
       const lookup=async(range,vs)=>{
@@ -297,8 +374,17 @@ export function createRuntime(root) {
         const statement=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq BETWEEN ? AND ? ORDER BY h.seq DESC LIMIT ?')
         while(hi>=(bounds.lo??0)&&found.length<=limit){
           const lo=Math.max(bounds.lo??0,hi-1023)
-          found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length));hi=lo-1
-          if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));assertActive(db,sid);tick=performance.now()}
+          if(indexed){
+            const candidates=sql(db,'SELECT seq FROM field_sizes WHERE sid=? AND seq>=? AND seq<=? AND (sig IS NULL OR ctx_might_contain(sig,?)=1) ORDER BY seq DESC').all(sid,lo,hi,mask)
+            if(candidates.length&&candidates.length<=128){
+              // The Bloom mask can only reject impossible candidates. Even a
+              // positive candidate must pass the original exact SQL search.
+              const exact=sql(db,"SELECT h.seq,h.win,h.role,h.tool,h.path,h.err,d.transport,substr(h.body,1,180) preview FROM "+from+" WHERE "+clauses.join(' AND ')+' AND '+range+' AND h.seq IN ('+candidates.map(()=>'?').join(',')+') ORDER BY h.seq DESC LIMIT ?')
+              found.push(...exact.all(...args,...vs,...candidates.map(r=>r.seq),limit+1-found.length))
+            }else if(candidates.length)found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
+          }else found.push(...statement.all(...args,...vs,lo,hi,limit+1-found.length))
+          hi=lo-1
+          if(performance.now()-tick>=12){await new Promise(r=>setImmediate(r));assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();tick=performance.now()}
         }
         return found
       }
@@ -322,7 +408,7 @@ export function createRuntime(root) {
         }
         return '#'+r.seq+' w'+r.win+' '+r.role+(r.tool?' '+r.tool:'')+(r.err||r.transport==='ptc-unsettled'?' [错误/未确认]':'')+' '+r.path+where+' '+detail.replace(/\s+/g,' ')
       })
-      return scope+'：'+(lines.length?'\n'+lines.join('\n')+(more?'\n更多：beforeId='+rows.at(-1).seq+'；allWindows:true':''):'无匹配')
+      assertVerifiedView(db,sid,s);opts.signal?.throwIfAborted();return scope+'：'+(lines.length?'\n'+lines.join('\n')+(more?'\n更多：beforeId='+rows.at(-1).seq+'；allWindows:true':''):'无匹配')
     })},
     handoff(session,options={}) {return serial(session,async(db,sid)=>{
       options.signal?.throwIfAborted()
@@ -339,7 +425,9 @@ export function createRuntime(root) {
       const option={cwd:options.cwd??session.header?.cwd,budget:options.budget,
         agents:Array.isArray(options.agents)?options.agents.slice(-12).map(a=>({id:a?.id??a?.name,status:a?.status??a?.state})):undefined,
         isMidTurn:options.isMidTurn,emergency:options.emergency===true,requireStale:options.requireStale===true,trigger:options.trigger,cutoff}
+      assertVerifiedView(db,sid,s)
       const revision=handoffRevision(db,sid),liveSeq=session.seq,birth=session.header?.createdAt,identity=fileIdentity(db.location())
+      if(revision.cursor!==s.cursor||revision.birth!==s.birth)throw Error('生成交接前归档已推进，请重试校验')
       // A readonly worker is advisory only; state can be changed by another
       // process or the user while it renders. A stale-coverage error can
       // authorize a paid fallback, so check it with exactly the same fence.
@@ -357,6 +445,20 @@ export function createRuntime(root) {
       }catch(e){if(e?.code==='CTX_MOD_LEDGER_STALE')fence();throw e}
       fence();return options.returnWitness?{text:out,witness:{sid,seq:liveSeq,birth,identity,revision}}:out
     })},
+    backoffState(session,opts={}){return serial(session,async(db,sid)=>{
+      const verified=await durableProject(db,session,opts);assertVerifiedView(db,sid,verified)
+      const rev=handoffRevision(db,sid)
+      if(rev.cursor!==verified.cursor||rev.birth!==verified.birth)throw Error('归档变化，请重新检查回退冷却')
+      // Cursor alone cannot reset the cooldown: ordinary commands or failed
+      // requests append events. Real ledger/policy/model/replacement changes do.
+      const signature=JSON.stringify(opts.signature??null)
+      if(signature.length>10000)throw Error('无效回退路由签名')
+      const key=createHash('sha256').update(JSON.stringify([rev.birth,rev.win,rev.ledgerTop,rev.revoked,rev.revokedLegacy,
+        rev.replacement,rev.fallbackEnabled,rev.fallbackEpoch,signature])).digest('hex')
+      const previous=sql(db,'SELECT key,count,until FROM retry_backoff WHERE sid=? AND key=?').get(sid,key)??null
+      assertVerifiedView(db,sid,verified);opts.signal?.throwIfAborted()
+      return {key,previous}
+    })},
     validateWitness(session,witness){return serial(session,async(db,sid)=>{
       if(!witness||witness.sid!==sid||session.seq!==witness.seq||session.header?.createdAt!==witness.birth||
          fileIdentity(db.location())!==witness.identity||JSON.stringify(handoffRevision(db,sid))!==JSON.stringify(witness.revision))
@@ -369,21 +471,28 @@ export function createRuntime(root) {
       else if(terminal.has(e.phase))live.delete(k)
       return r
     },
-    logs(session,limit=20,opts={}){return serial(session,async(db,sid)=>{
+    async logs(session,limit=20,opts={}){
+      const page=await api.logsPage(session,{...opts,limit});return page.integrityNotice?[page.integrityNotice,...page.rows]:page.rows
+    },
+    logsPage(session,opts={}){return serial(session,async(db,sid)=>{
       let failure
+      if(opts.beforeId!==undefined&&opts.beforeId!==null&&(!int(opts.beforeId)||opts.beforeId===0))throw Error('无效审计分页 beforeId')
       try{await durableProject(db,session,opts);recover(db,sid)}catch(e){
-        // Same-id but different session birth is not authorized to see an old
-        // session's metadata. A same-birth divergence stays inspectable.
+        // Same-id but different session birth cannot see old metadata.
         if(state(db,sid)?.birth!==session.header?.createdAt)throw e
-        failure=reason(e)
+        opts.signal?.throwIfAborted();failure=reason(e)
       }
       assertActive(db,sid)
-      const rows=sql(db,'SELECT event FROM audit WHERE sid=? ORDER BY id DESC LIMIT ?').all(sid,cap(limit,20,200)).map(r=>JSON.parse(r.event))
+      const limit=cap(opts.limit,20,200),records=opts.beforeId!=null
+        ?sql(db,'SELECT id,event FROM audit WHERE sid=? AND id<? ORDER BY id DESC LIMIT ?').all(sid,opts.beforeId,limit+1)
+        :sql(db,'SELECT id,event FROM audit WHERE sid=? ORDER BY id DESC LIMIT ?').all(sid,limit+1)
+      const hasMore=records.length>limit,rows=records.slice(0,limit).map(r=>({...JSON.parse(r.event),auditId:r.id}))
       for(const row of rows)if(row.phase==='success'&&(failure||row.hostCompactionId&&!committed(db,sid,row.hostCompactionId))){
         row.phase='unverified-success';row.reason='历史成功缺少当前已校验的宿主提交证据；原记录保留以供诊断';row.previousAfter=row.after;row.after=null
       }
-      if(failure)rows.unshift({phase:/分叉|日志短|冲突|替代|会话头/.test(failure)?'archive-conflict':'archive-unavailable',trigger:'integrity',timestamp:Date.now(),reason:failure,before:null,after:null})
-      return rows
+      const integrityNotice=failure?{phase:/分叉|日志短|冲突|替代|会话头/.test(failure)?'archive-conflict':'archive-unavailable',trigger:'integrity',timestamp:Date.now(),reason:failure,before:null,after:null}:null
+      assertActive(db,sid);opts.signal?.throwIfAborted()
+      return {rows,nextBeforeId:hasMore?rows.at(-1).auditId:null,hasMore,integrityNotice}
     })},
   }
   return api

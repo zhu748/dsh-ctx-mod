@@ -5,6 +5,22 @@ import { mkdirSync, lstatSync, fstatSync, openSync, closeSync, writeFileSync, re
 import { join, isAbsolute, resolve, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { fileIdentity } from './performance/dispatch.js'
+import { isMainThread } from 'node:worker_threads'
+import { signature, mightContain } from './search-index.js'
+// An open SQLite handle keeps its original inode even if a backup restore or
+// rename places a different archive at the pathname. Never read/write an old
+// detached handle: it may predate a newer deletion tombstone.
+const storeIdentities=new WeakMap()
+export function bindStoreIdentity(db,expected){
+  const file=db.location(),old=storeIdentities.get(db)
+  const drift=cause=>Object.assign(Error('插件数据库文件身份已改变；请关闭宿主并核实归档，拒绝读取旧副本',{cause}),{code:'CTX_ARCHIVE_IDENTITY_CHANGED'})
+  let identity
+  try{identity=fileIdentity(file)}catch(e){if(old||expected!==undefined)throw drift(e);throw e}
+  if((expected!==undefined&&identity!==expected)||(old&&old!==identity))throw drift()
+  storeIdentities.set(db,identity);return identity
+}
+export function assertStoreIdentity(db){return bindStoreIdentity(db,storeIdentities.get(db))}
 // Reuse hot prepared statements per connection. Cap dynamic search shapes.
 const statementCache=new WeakMap()
 export function sql(db,query){
@@ -54,6 +70,16 @@ CREATE TABLE IF NOT EXISTS tombstone (sid TEXT PRIMARY KEY,stamp INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS field_len (sid TEXT NOT NULL,seq INTEGER NOT NULL,field TEXT NOT NULL,n16 INTEGER NOT NULL,nul INTEGER NOT NULL,PRIMARY KEY(sid,seq,field));
 CREATE TABLE IF NOT EXISTS field_mark (sid TEXT NOT NULL,seq INTEGER NOT NULL,field TEXT NOT NULL,pos16 INTEGER NOT NULL,cp INTEGER NOT NULL,PRIMARY KEY(sid,seq,field,pos16)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS field_mark_cp ON field_mark(sid,seq,field,cp);
+CREATE TABLE IF NOT EXISTS field_sizes (sid TEXT NOT NULL,seq INTEGER NOT NULL,meta TEXT NOT NULL,sig BLOB,PRIMARY KEY(sid,seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS field_utf16 (sid TEXT NOT NULL,seq INTEGER NOT NULL,field TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(sid,seq,field)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS field_index_cursor (sid TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fallback_epoch (sid TEXT PRIMARY KEY,epoch INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS native_occurrence (sid TEXT NOT NULL,startseq INTEGER NOT NULL,callid TEXT NOT NULL,step INTEGER NOT NULL,resultseq INTEGER,PRIMARY KEY(sid,startseq));
+CREATE INDEX IF NOT EXISTS native_occurrence_result ON native_occurrence(sid,resultseq);
+CREATE TABLE IF NOT EXISTS ptc_occurrence (sid TEXT NOT NULL,startseq INTEGER NOT NULL,rootstart INTEGER NOT NULL,rootcall TEXT NOT NULL,parentcall TEXT NOT NULL,subcall TEXT NOT NULL,name TEXT NOT NULL,settledseq INTEGER,closedseq INTEGER,PRIMARY KEY(sid,startseq));
+CREATE INDEX IF NOT EXISTS ptc_occurrence_root ON ptc_occurrence(sid,rootstart,settledseq,closedseq);
+CREATE INDEX IF NOT EXISTS ptc_occurrence_result ON ptc_occurrence(sid,settledseq);
+CREATE TABLE IF NOT EXISTS retry_backoff (sid TEXT NOT NULL,key TEXT NOT NULL,count INTEGER NOT NULL,until INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(sid,key));
 `
 function privateDir(dir,create=false){
   if(create)mkdirSync(dir,{recursive:true,mode:0o700})
@@ -114,12 +140,14 @@ export function openStore(root) {
   const fd=openSync(file,constants.O_CREAT|constants.O_RDWR|(constants.O_NOFOLLOW??0),0o600);closeSync(fd)
   const fs=lstatSync(file)
   if(!fs.isFile()||fs.nlink!==1||(process.platform!=='win32' && (fs.mode&0o077))) throw Error('插件数据库必须为私有普通文件（POSIX 0600）')
-  const db=new DatabaseSync(file)
+  const identity=fileIdentity(file),db=new DatabaseSync(file)
   try {
+    bindStoreIdentity(db,identity)
     db.exec('PRAGMA busy_timeout=100; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;')
     const {user_version:v}=sql(db,'PRAGMA user_version').get()
-    if(![0,1,2].includes(v)) throw Error('不支持的插件数据库版本：'+v)
-    if(v!==2) tx(db,()=>{
+    db.function('ctx_might_contain',{deterministic:true,directOnly:true},mightContain)
+    if(![0,1,2,3].includes(v)) throw Error('不支持的插件数据库版本：'+v)
+    if(v!==3) tx(db,()=>{
       db.exec(schema)
       // Keep old audit rows for forensic continuity; select one terminal as the
       // idempotency witness, never delete or rewrite old records.
@@ -127,7 +155,11 @@ export function openStore(root) {
         SELECT sid,json_extract(event,'$.attempt'),MIN(id) FROM audit
         WHERE json_extract(event,'$.phase') IN ('success','failure','interrupted','recovered','no-change','skipped','error')
         AND json_type(event,'$.attempt')='text' GROUP BY sid,json_extract(event,'$.attempt');
-        PRAGMA user_version=2;`)
+        INSERT OR IGNORE INTO ptc_occurrence
+        SELECT p.sid,p.startseq,COALESCE(n.seq,-p.startseq-2),p.rootcall,p.parentcall,p.subcall,p.name,p.settledseq,c.rootend
+        FROM ptc p LEFT JOIN native_call n ON n.sid=p.sid AND n.callid=p.rootcall
+        LEFT JOIN ptc_closed c ON c.sid=p.sid AND c.subcall=p.subcall;
+        PRAGMA user_version=3;`)
     })
     replayPending(db,root);return db
   } catch(e) {db.close();throw e}
@@ -143,12 +175,12 @@ export function key(session){
   return session.id
 }
 export function state(db,sid){return sql(db,'SELECT * FROM sessions WHERE id=?').get(sid)}
-function active(db,sid){if(pending(db,sid)||sql(db,'SELECT 1 FROM tombstone WHERE sid=?').get(sid))throw Error('宿主会话已永久删除或待删除；不会重建副本')}
+function active(db,sid){assertStoreIdentity(db);if(pending(db,sid)||sql(db,'SELECT 1 FROM tombstone WHERE sid=?').get(sid))throw Error('宿主会话已永久删除或待删除；不会重建副本')}
 export function eraseSession(db,sid) {
   if(typeof sid!=='string'||!sid)throw Error('缺少有效会话 ID')
   return tx(db,()=>{
     sql(db,'INSERT OR IGNORE INTO tombstone VALUES(?,?)').run(sid,Date.now())
-    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark']){
+    for(const t of ['sessions','v2_state','event_hash','calls','native_call','history','ledger','revocations','audit','host_tx','ptc','ptc_closed','details','host_summary','replacement_sources','audit_final','session_fallback','decision_revoked','field_len','field_mark','field_sizes','field_utf16','field_index_cursor','fallback_epoch','retry_backoff','native_occurrence','ptc_occurrence']){
       sql(db,'DELETE FROM '+t+' WHERE '+(t==='sessions'?'id':'sid')+'=?').run(sid)
     }
   })
@@ -158,7 +190,7 @@ function texts(blocks) {return blocks.map(b=>b.type==='text'?b.text:b.type==='to
 function publicBlocks(content){return content.filter(b=>b&&typeof b==='object'&&b.type!=='reasoning'&&b.type!=='thinking'&&b.type!=='redacted-thinking')
   .map(b=>b.type==='image'?{type:'image',mediaType:b.mediaType??b.mimeType??'image'}:b)}
 function errorText(error){return error && typeof error==='object'?JSON.stringify(Object.fromEntries(['name','code','reason','message'].filter(k=>typeof error[k]==='string').map(k=>[k,error[k]]))):''}
-function argPath(args) {try {const a=JSON.parse(args);return [a?.path,a?.file_path,a?.filePath,a?.target_file].find(x=>typeof x==='string')??''}catch{return ''}}
+function argPath(args) {if(!args.includes('\\')&&!/"(?:path|file_path|filePath|target_file)"\s*:/.test(args))return '';try {const a=JSON.parse(args);return [a?.path,a?.file_path,a?.filePath,a?.target_file].find(x=>typeof x==='string')??''}catch{return ''}}
 function jsonHash(event){
   // Stable key order across memory/JSONL replay. Full event content is hashed
   // but hidden model/credentials/meta are never copied to an index field.
@@ -171,22 +203,75 @@ function verifyHash(db,sid,e) {
 }
 function fieldMarks(db,sid,seq,field,v){
   if(typeof v!=='string')return
-  sql(db,'INSERT OR IGNORE INTO field_len VALUES(?,?,?,?,?)').run(sid,seq,field,v.length,v.includes('\0')?1:0)
   // Only long non-ASCII fields need anchors. ASCII uses one-to-one offsets.
   if(v.length<=8192 || !/[\uD800-\uDBFF]/.test(v))return
   const add=sql(db,'INSERT OR IGNORE INTO field_mark VALUES(?,?,?,?,?)')
   let cp=0,off=0,last=0
   for(const ch of v){if(off-last>=4096){add.run(sid,seq,field,off,cp);last=off}off+=ch.length;cp++}
 }
+export function fieldMeta(db,sid,seq,field){
+  const packed=sql(db,'SELECT meta FROM field_sizes WHERE sid=? AND seq=?').get(sid,seq)
+  if(packed){
+    const m=JSON.parse(packed.meta)[field];return Array.isArray(m)?{n16:m[0],nul:m[1],unpaired:m[2]??0,alias:m[3]??0}:undefined
+  }
+  // Old v2 metadata stays available while the additive index is rebuilt.
+  return sql(db,'SELECT * FROM field_len WHERE sid=? AND seq=? AND field=?').get(sid,seq,field)
+}
+function putFieldSizes(db,sid,seq,fields,{existingMarks=false,rawAlias=false}={}){
+  const meta={}
+  for(const [field,v] of Object.entries(fields)){
+    const unusual=v.isWellFormed()?0:1
+    meta[field]=[v.length,v.includes('\0')?1:0,unusual,field==='raw'&&rawAlias?1:0]
+    if(unusual)sql(db,'INSERT OR REPLACE INTO field_utf16 VALUES(?,?,?,?)').run(sid,seq,field,Buffer.from(v,'utf16le'))
+    if(!existingMarks&&!(field==='raw'&&rawAlias))fieldMarks(db,sid,seq,field,unusual?v.toWellFormed():v)
+  }
+  sql(db,'INSERT OR REPLACE INTO field_sizes VALUES(?,?,?,?)').run(sid,seq,JSON.stringify(meta),signature([fields.text,fields.input,fields.path,fields.error]))
+}
+export const RAW_TEXT_ALIAS='!ctx-raw-single-text-v3'
+function simpleText(blocks){const b=blocks[0];return blocks.length===1&&b?.type==='text'&&typeof b.text==='string'&&b.text.length<=65536&&b.text.isWellFormed()&&Object.keys(b).join(',')==='type,text'}
+function existingFields(row){
+  // V2 body was bound as SQLite TEXT, which may normalize an isolated
+  // surrogate. The user-visible content blocks retained their JSON escape;
+  // recover exact UTF-16 when the projection agrees after normalization.
+  let body=row.body
+  try{const v=texts(JSON.parse(row.raw));if(v.toWellFormed()===row.body&&v!==row.body)body=v}catch{}
+  return {text:body,input:row.args,raw:row.raw===RAW_TEXT_ALIAS?JSON.stringify([{type:'text',text:body}]):row.raw,path:row.path,error:row.error??''}
+}
+function refreshFields(db,sid,seq){
+  const row=sql(db,"SELECT h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.seq=?").get(sid,seq)
+  if(!row)throw Error('归档字段更新缺少原历史 #'+seq)
+  putFieldSizes(db,sid,seq,existingFields(row),{rawAlias:row.raw===RAW_TEXT_ALIAS})
+}
 const cols=['sid','seq','win','ts','role','person','origin','door','tool','path','args','err','body','raw','callid']
 function putHistory(db,s,row,detail={}) {
   // For v1 backfill, leave old rows untouched and compare original v1 columns.
-  const prev=sql(db,'SELECT * FROM history WHERE sid=? AND seq=?').get(s.id,row[1])
-  if(prev && cols.some((name,i)=>prev[name]!==row[i]))throw Error('v1 归档与宿主事件冲突 #'+row[1]+'；保留原档案')
-  if(!prev)sql(db,'INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...row)
+  const prev=s.legacyCursor>row[1]?sql(db,'SELECT * FROM history WHERE sid=? AND seq=?').get(s.id,row[1]):null
+  if(prev && cols.some((name,i)=>prev[name]!==row[i]&&(typeof row[i]!=='string'||prev[name]!==row[i].toWellFormed())))throw Error('v1 归档与宿主事件冲突 #'+row[1]+'；保留原档案')
+  const alias=!prev&&detail.simpleText===true
+  if(!prev){const stored=alias?row.map((v,i)=>i===13?RAW_TEXT_ALIAS:v):row;sql(db,'INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...stored)}
   sql(db,'INSERT OR IGNORE INTO details VALUES(?,?,?,?,?,?,?)').run(s.id,row[1],detail.error??'',detail.transport??'',detail.root??'',detail.parent??'',detail.sub??'')
-  for(const [field,i] of Object.entries({text:12,input:10,raw:13,path:9}))fieldMarks(db,s.id,row[1],field,row[i])
-  fieldMarks(db,s.id,row[1],'error',detail.error??'')
+  putFieldSizes(db,s.id,row[1],{text:row[12],input:row[10],raw:row[13],path:row[9],error:detail.error??''},{rawAlias:alias})
+}
+function currentNative(db,s,id){
+  const cached=s.nativeCalls?.get(id);if(cached)return cached
+  const c=sql(db,'SELECT n.seq startseq,c.name,c.args FROM native_call n JOIN calls c ON c.sid=n.sid AND c.callid=n.callid WHERE n.sid=? AND n.callid=?').get(s.id,id)
+  if(!c)return null
+  let occurrence=sql(db,'SELECT resultseq FROM native_occurrence WHERE sid=? AND startseq=?').get(s.id,c.startseq)
+  if(!occurrence){
+    // V2 map entries were globally unique. Recover its actual settled result
+    // before permitting a new invocation with that opaque provider id.
+    const old=sql(db,"SELECT min(h.seq) seq FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq WHERE h.sid=? AND h.callid=? AND h.seq>? AND h.role='tool' AND COALESCE(d.transport,'native')='native'").get(s.id,id,c.startseq)
+    occurrence={resultseq:old?.seq??null}
+    sql(db,'INSERT INTO native_occurrence VALUES(?,?,?,?,?)').run(s.id,c.startseq,id,-1,occurrence.resultseq)
+  }
+  const value={...c,resultseq:occurrence.resultseq}
+  s.nativeCalls?.set(id,value);return value
+}
+function rootStart(db,s,id){
+  const root=currentNative(db,s,id)
+  // Test-only/synthetic standalone dispatch logs have no native root; DSH
+  // real dispatches use the exact native invocation start seq.
+  return root?.startseq??-(s.step+2)
 }
 function localProject(db, s, e) {
   const {type:t,data:d,seq,time}=e,sid=s.id
@@ -204,26 +289,38 @@ function localProject(db, s, e) {
   if(t==='step/start'){s.step=seq;return}
   if(t==='tool/call'){
     if(typeof d.callId!=='string'||typeof d.arguments!=='string'||typeof d.name!=='string')throw Error('宿主工具调用字段不全 #'+seq)
-    const c=sql(db,'SELECT name,args FROM calls WHERE sid=? AND callid=?').get(sid,d.callId)
-    if(c && (c.name!==d.name||c.args!==d.arguments))throw Error('宿主工具调用冲突 #'+seq)
-    sql(db,'INSERT OR IGNORE INTO calls VALUES (?,?,?,?)').run(sid,d.callId,d.name,d.arguments)
-    sql(db,'INSERT INTO native_call VALUES(?,?,?)').run(sid,d.callId,seq);return
+    const prior=currentNative(db,s,d.callId)
+    if(prior&&prior.resultseq===null)throw Error('宿主在未结算调用中复用工具编号 #'+seq)
+    // The maps contain the latest active invocation only. Historical result
+    // rows retain their exact original args, and the occurrence journal binds
+    // every invocation to its unique host event seq.
+    sql(db,'INSERT INTO calls VALUES(?,?,?,?) ON CONFLICT(sid,callid) DO UPDATE SET name=excluded.name,args=excluded.args').run(sid,d.callId,d.name,d.arguments)
+    sql(db,'INSERT INTO native_call VALUES(?,?,?) ON CONFLICT(sid,callid) DO UPDATE SET seq=excluded.seq').run(sid,d.callId,seq)
+    sql(db,'INSERT INTO native_occurrence VALUES(?,?,?,?,NULL)').run(sid,seq,d.callId,s.step)
+    s.nativeCalls?.set(d.callId,{name:d.name,args:d.arguments,startseq:seq,resultseq:null})
+    return
   }
   if(t==='tool/ptc-dispatch-start'||t==='tool/ptc-dispatch'){
     const {rootCallId:root,parentCallId:parent,subCallId:sub,name}=d
     if(![root,parent,sub,name].every(x=>typeof x==='string')||!Object.hasOwn(d,'arguments'))throw Error('PTC 调度字段缺失 #'+seq)
     const args=JSON.stringify(d.arguments)
     if(t.endsWith('-start')){
-      sql(db,'INSERT OR IGNORE INTO ptc(sid,subcall,rootcall,parentcall,startseq,name,args) VALUES(?,?,?,?,?,?,?)').run(sid,sub,root,parent,seq,name,args)
+      const prior=sql(db,'SELECT p.startseq,o.settledseq,o.closedseq FROM ptc p LEFT JOIN ptc_occurrence o ON o.sid=p.sid AND o.startseq=p.startseq WHERE p.sid=? AND p.subcall=?').get(sid,sub)
+      if(prior&&prior.settledseq==null&&prior.closedseq==null)throw Error('PTC 未结算子调用编号复用 #'+seq)
+      const rs=rootStart(db,s,root)
+      sql(db,'INSERT INTO ptc(sid,subcall,rootcall,parentcall,startseq,name,args) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sid,subcall) DO UPDATE SET rootcall=excluded.rootcall,parentcall=excluded.parentcall,startseq=excluded.startseq,settledseq=NULL,name=excluded.name,args=excluded.args').run(sid,sub,root,parent,seq,name,args)
+      sql(db,'INSERT INTO ptc_occurrence VALUES(?,?,?,?,?,?,?,NULL,NULL)').run(sid,seq,rs,root,parent,sub,name)
       putHistory(db,s,[sid,seq,s.win,time,'tool',0,'ptc-start','ptc-pending',name,argPath(args),args,0,'[PTC 调度开始；此事件不是完成证据]','[]',sub],{transport:'ptc-start',root,parent,sub})
     } else {
       const start=sql(db,'SELECT * FROM ptc WHERE sid=? AND subcall=?').get(sid,sub)
-      if(sql(db,'SELECT 1 FROM ptc_closed WHERE sid=? AND subcall=?').get(sid,sub))throw Error('PTC 在宿主已关闭的根调度后出现结算 #'+seq)
+      const occurrence=start?sql(db,'SELECT * FROM ptc_occurrence WHERE sid=? AND startseq=?').get(sid,start.startseq):null
+      if(!occurrence||occurrence.closedseq!==null||occurrence.rootstart!==rootStart(db,s,root))throw Error('PTC 调度根调用已关闭或改变 #'+seq)
       if(!start||start.rootcall!==root||start.parentcall!==parent||start.name!==name||start.args!==args||start.settledseq!==null)throw Error('PTC 调度没有唯一匹配的开始事件 #'+seq)
       if(!Array.isArray(d.content)||typeof d.isError!=='boolean')throw Error('PTC 结算内容不完整 #'+seq)
       sql(db,'UPDATE ptc SET settledseq=? WHERE sid=? AND subcall=?').run(seq,sid,sub)
+      sql(db,'UPDATE ptc_occurrence SET settledseq=? WHERE sid=? AND startseq=?').run(seq,sid,start.startseq)
       const blocks=publicBlocks(d.content)
-      putHistory(db,s,[sid,seq,s.win,time,'tool',0,'ptc','',name,argPath(args),args,d.isError?1:0,texts(blocks),JSON.stringify(blocks),sub],{transport:'ptc',root,parent,sub,error:errorText(d.error)})
+      putHistory(db,s,[sid,seq,s.win,time,'tool',0,'ptc','',name,argPath(args),args,d.isError?1:0,texts(blocks),JSON.stringify(blocks),sub],{transport:'ptc',root,parent,sub,error:errorText(d.error),simpleText:simpleText(blocks)})
       if(name==='ctx_ledger_append'&&d.isError)sql(db,'UPDATE sessions SET barrier=? WHERE id=?').run(s.step,sid)
     }
     return
@@ -259,33 +356,44 @@ function localProject(db, s, e) {
   if(replacement && !sql(db,'SELECT 1 FROM history WHERE sid=? AND seq=?').get(sid,seq))return
   const role=t==='tool/result'?'tool':t.split('/')[0],person=role==='user'&&origin==='user'?1:0
   const blocks=publicBlocks(m.content),toolCallId=m.toolCallId??m.source?.callId??''
-  const c=role==='tool'?sql(db,'SELECT c.name,c.args FROM native_call n JOIN calls c ON c.sid=n.sid AND c.callid=n.callid WHERE n.sid=? AND n.callid=?').get(sid,toolCallId):null
+  let c=role==='tool'?currentNative(db,s,toolCallId):null
+  if(replacement){
+    // Legacy v1 recorded pruned derivative results. Match the original event
+    // lineage instead of an opaque id that may have since been reused.
+    for(const source of e.sourceEventSeqs??[]){
+      const old=sql(db,"SELECT tool name,args,callid FROM history WHERE sid=? AND seq=? AND role='tool'").get(sid,source)
+      if(old&&old.callid===toolCallId){c=old;break}
+    }
+  }else if(role==='tool'&&c){
+    if(c.resultseq!==null)throw Error('宿主重复结算同一工具调用 #'+seq)
+    sql(db,'UPDATE native_occurrence SET resultseq=? WHERE sid=? AND startseq=?').run(seq,sid,c.startseq)
+    c.resultseq=seq
+  }
   if(role==='tool'&&!replacement&&c?.name==='run_code'){
-    const unknown=sql(db,'SELECT subcall,startseq FROM ptc WHERE sid=? AND rootcall=? AND settledseq IS NULL').all(sid,toolCallId)
+    const unknown=sql(db,'SELECT subcall,startseq FROM ptc_occurrence WHERE sid=? AND rootstart=? AND settledseq IS NULL AND closedseq IS NULL').all(sid,c.startseq)
     if(unknown.length&&!m.isError)s.issue='PTC 根工具成功结束却缺少子调度结算 #'+seq+'；拒绝换窗'
     if(m.isError)for(const pending of unknown){
       // Official host may synthesize a failed root result after interruption.
       // This closes the running obligation, NOT the unknown child outcome.
-      sql(db,'INSERT OR IGNORE INTO ptc_closed VALUES(?,?,?)').run(sid,pending.subcall,seq)
+      sql(db,'UPDATE ptc_occurrence SET closedseq=? WHERE sid=? AND startseq=?').run(seq,sid,pending.startseq)
       const uncertainty='宿主根调度 #'+seq+' 已失败关闭；子调用未结算，可能已修改文件。先重读确认，不能作完成证据。'
       sql(db,"UPDATE details SET transport='ptc-unsettled',error=? WHERE sid=? AND seq=?").run(uncertainty,sid,pending.startseq)
-      sql(db,"DELETE FROM field_len WHERE sid=? AND seq=? AND field='error'").run(sid,pending.startseq)
-      fieldMarks(db,sid,pending.startseq,'error',uncertainty)
+      refreshFields(db,sid,pending.startseq)
     }
   }
   if(role==='tool' && c?.name==='ctx_ledger_append' && m.isError)sql(db,'UPDATE sessions SET barrier=? WHERE id=?').run(s.step,sid)
   if(role==='tool'&&!c)s.issue='工具结果 #'+seq+' 缺少原调用，拒绝零摘要换窗'
   const args=c?.args??''
   putHistory(db,s,[sid,seq,s.win,time,role,person,origin,role==='user'&&!person?origin:'',c?.name??'',argPath(args),args,m.isError?1:0,texts(blocks),JSON.stringify(blocks),toolCallId],
-    {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId})
+    {transport:replacement?'derived':'native',error:errorText(d.error),root:toolCallId,simpleText:simpleText(blocks)})
 }
 const seen=new WeakMap()
-export async function project(db, session, maxSeq){
+export async function projectInline(db, session, maxSeq, trust){
   const sid=key(session),birth=session.header?.createdAt
   if(!Number.isSafeInteger(birth)||!Number.isSafeInteger(session.seq)||typeof session.readEvents!=='function')throw Error('不支持的 DSH 日志接口/会话头')
   active(db,sid)
   const write=async fn=>{for(let i=0;;i++){try{return tx(db,fn)}catch(e){if(e.code!=='CTX_DB_BUSY'||i>=3)throw e;await new Promise(r=>setTimeout(r,30*(i+1)))}}}
-  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)) await write(()=>{active(db,sid);sql(db,'INSERT OR IGNORE INTO sessions(id,birth) VALUES (?,?)').run(sid,birth);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid)})
+  if(!state(db,sid)||!sql(db,'SELECT 1 FROM v2_state WHERE sid=?').get(sid)||!sql(db,'SELECT 1 FROM field_index_cursor WHERE sid=?').get(sid)) await write(()=>{active(db,sid);sql(db,'INSERT OR IGNORE INTO sessions(id,birth) VALUES (?,?)').run(sid,birth);sql(db,'INSERT OR IGNORE INTO v2_state(sid) VALUES (?)').run(sid);sql(db,'INSERT OR IGNORE INTO field_index_cursor(sid) VALUES(?)').run(sid)})
   if(maxSeq!==undefined&&(!Number.isSafeInteger(maxSeq)||maxSeq<0||maxSeq>session.seq))throw Error('无效宿主持久化边界')
   const end=maxSeq??session.seq,initial=state(db,sid)
   if(initial.birth!==birth)throw Error('同一会话编号对应不同的会话头；保留档案，不覆盖')
@@ -306,7 +414,14 @@ export async function project(db, session, maxSeq){
       await yieldIfNeeded()
     }
   }
-  if(verified && (!previous || previous.db!==db || previous.cursor!==verified))await verifyRange(0,verified)
+  if(trust&&Number.isSafeInteger(trust.cursor)&&trust.cursor>0&&trust.cursor<=verified&&
+     typeof trust.tail==='string'&&sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,trust.cursor-1)?.tail===trust.tail){
+    // A previously validated immutable prefix from the same live Session may
+    // be transferred by the private worker dispatcher. Re-read its boundary,
+    // and always verify any subsequently committed prefix before accepting it.
+    await verifyRange(trust.cursor-1,trust.cursor)
+    if(verified>trust.cursor)await verifyRange(trust.cursor,verified)
+  } else if(verified && (!previous || previous.db!==db || previous.cursor!==verified))await verifyRange(0,verified)
   else if(verified){
     const [e]=await session.readEvents(verified-1,verified);if(e?.seq!==verified-1)throw Error('宿主日志尾缺口');verifyHash(db,sid,e)
   }
@@ -319,22 +434,107 @@ export async function project(db, session, maxSeq){
     // proof that its events agree with THIS session instance.
     if(st.cursor>verifiedThrough){await verifyRange(verifiedThrough,st.cursor);verifiedThrough=st.cursor;continue}
     if(st.cursor>=end){
-      seen.set(session,{db,cursor:verifiedThrough});return state(db,sid)
+      // Additive v2 migration: derive the compact search index from the
+      // already verified original fields. Resume a partially built index.
+      for(;;){
+        const at=sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor??0
+        if(at>=verifiedThrough)break
+        const stop=Math.min(verifiedThrough,at+128)
+        await write(()=>{
+          active(db,sid);if(sql(db,'SELECT cursor FROM field_index_cursor WHERE sid=?').get(sid)?.cursor!==at)return
+          const rows=sql(db,"SELECT h.seq,h.body,h.args,h.raw,h.path,COALESCE(d.error,'') error FROM history h LEFT JOIN details d ON d.sid=h.sid AND d.seq=h.seq LEFT JOIN field_sizes f ON f.sid=h.sid AND f.seq=h.seq WHERE h.sid=? AND h.seq>=? AND h.seq<? AND f.seq IS NULL").all(sid,at,stop)
+          for(const row of rows)putFieldSizes(db,sid,row.seq,existingFields(row),{existingMarks:true,rawAlias:row.raw===RAW_TEXT_ALIAS})
+          sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=?').run(stop,sid)
+        });await yieldIfNeeded()
+      }
+      active(db,sid)
+      const current=state(db,sid),tail=vstate()
+      // Migration backfill yields between committed batches. Another process
+      // can advance the projection in that interval; never credit its cursor
+      // as verified for this Session object before checking the new prefix.
+      if(tail.cursor>verifiedThrough||current.cursor>verifiedThrough)continue
+      if(tail.cursor!==verifiedThrough||current.cursor!==verifiedThrough||current.birth!==birth)throw Error('归档游标在索引期间改变；保留原档案')
+      seen.set(session,{db,cursor:verifiedThrough});return current
     }
-    const begin=st.cursor,stop=Math.min(end,begin+128),evs=await session.readEvents(begin,stop)
-    if(!Array.isArray(evs)||evs.length!==stop-begin)throw Error('宿主日志有缺口，尚未推进游标')
+    const begin=st.cursor,evs=[]
+    // In a projection worker, combine up to four small transport batches
+    // into one durable transaction. This reduces FULL-sync journal churn.
+    // Never accumulate further after a large single event/aggregate.
+    let stop=begin,weight=0
+    const target=Math.min(end,begin+(isMainThread?128:512))
+    while(stop<target){
+      const next=Math.min(target,stop+128),batch=await session.readEvents(stop,next)
+      if(!Array.isArray(batch)||batch.length!==next-stop)throw Error('宿主日志有缺口，尚未推进游标')
+      for(const e of batch){evs.push(e);weight+=estimateEvent(e,4*1024*1024)}
+      stop=next
+      if(weight>=2*1024*1024)break
+    }
     const wrote=await write(()=>{
       active(db,sid);const v=vstate();if(v.cursor!==begin)return false
-      const s={...v,id:sid,legacyCursor:initial.cursor}
+      const s={...v,id:sid,legacyCursor:initial.cursor,nativeCalls:new Map()}
       for(let i=0;i<evs.length;i++){
         if(evs[i].seq!==begin+i)throw Error('宿主日志编号不连续，回滚本批索引')
         localProject(db,s,evs[i]);sql(db,'INSERT INTO event_hash VALUES (?,?,?)').run(sid,evs[i].seq,jsonHash(evs[i]))
       }
       sql(db,'UPDATE v2_state SET cursor=?,win=?,step=?,issue=? WHERE sid=?').run(stop,s.win,s.step,s.issue,sid)
+      sql(db,'UPDATE field_index_cursor SET cursor=? WHERE sid=? AND cursor=?').run(stop,sid,begin)
       if(stop>=initial.cursor)sql(db,'UPDATE sessions SET cursor=?,win=?,step=?,issue=? WHERE id=?').run(stop,s.win,s.step,s.issue,sid)
       return true
     });if(wrote)verifiedThrough=stop;await yieldIfNeeded()
   }
+}
+// Avoid copying or serializing huge content on the host's event loop merely
+// to choose a route. Bound traversal and inspect string lengths only.
+function estimateEvent(e,ceiling=256*1024){
+  const stack=[e];let chars=0,objects=0
+  while(stack.length){
+    const v=stack.pop()
+    if(typeof v==='string'){chars+=v.length;if(chars>=ceiling)return ceiling}
+    else if(v&&typeof v==='object'){
+      if(++objects>4096)return ceiling
+      if(Array.isArray(v)){if(v.length>4096)return ceiling;for(const item of v)stack.push(item)}
+      else for(const val of Object.values(v))stack.push(val)
+    }
+  }
+  return chars+objects*32
+}
+const heavyEvent=e=>estimateEvent(e)>=256*1024
+export async function project(db,session,maxSeq,opts={}){
+  const sid=key(session),birth=session.header?.createdAt,hostSeq=session.seq,end=maxSeq??hostSeq
+  if(!Number.isSafeInteger(birth)||!Number.isSafeInteger(hostSeq)||!Number.isSafeInteger(end)||end<0||end>hostSeq||typeof session.readEvents!=='function')
+    throw Error('不支持的 DSH 日志接口/宿主持久化边界')
+  active(db,sid);opts.signal?.throwIfAborted()
+  const prior=seen.get(session),old=state(db,sid),verified=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor??0
+  if(old&&old.birth!==birth)throw Error('同一会话编号对应不同的会话头；保留档案，不覆盖')
+  if((old?.cursor??0)>hostSeq||verified>hostSeq)throw Error('宿主日志短于已归档游标；保留原档案')
+  const trusted=prior?.db===db&&prior.cursor<=verified?prior.cursor:0
+  const start=trusted?trusted-1:0,knownEnd=Math.max(end,verified)
+  let offload=knownEnd-start>=256
+  // Very large single messages are handled even in newborn sessions.
+  if(!offload&&knownEnd>start){
+    const batch=await session.readEvents(start,knownEnd)
+    if(!Array.isArray(batch)||batch.length!==knownEnd-start)throw Error('宿主日志有缺口；保留原档案')
+    offload=batch.some(heavyEvent)
+  }
+  if(!offload)return projectInline(db,session,maxSeq)
+  const identity=fileIdentity(db.location()),trust=trusted?{cursor:trusted,tail:sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,trusted-1)?.tail}:undefined
+  const checkedRead=async(a,b)=>{
+    opts.signal?.throwIfAborted();active(db,sid)
+    if(session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq||a<0||b>hostSeq||b<a||b-a>128)throw Error('线程索引请求超出宿主可靠日志边界')
+    const rows=await session.readEvents(a,b)
+    if(Array.isArray(rows)){let estimate=0;for(const e of rows)estimate+=estimateEvent(e,64*1024*1024);if(estimate>=64*1024*1024)throw Error('单批宿主原始归档超过安全内存预算；原始宿主日志和已提交批次保留，未换窗（需更小归档批或工具输出）')}
+    if(session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq)throw Error('宿主历史在索引期间改变')
+    return rows
+  }
+  const {runProjectionWorker}=await import('./performance/projection-dispatch.js')
+  const result=await runProjectionWorker({file:db.location(),sid,birth,hostSeq,end,trust,readEvents:checkedRead,signal:opts.signal})
+  active(db,sid);opts.signal?.throwIfAborted()
+  const current=state(db,sid),cursor=sql(db,'SELECT cursor FROM v2_state WHERE sid=?').get(sid)?.cursor
+  const tail=result.cursor?sql(db,'SELECT hex(hash) tail FROM event_hash WHERE sid=? AND seq=?').get(sid,result.cursor-1)?.tail:null
+  if(fileIdentity(db.location())!==identity||session.id!==sid||session.header?.createdAt!==birth||session.seq<hostSeq||
+    !current||current.birth!==birth||current.cursor!==result.cursor||cursor!==result.cursor||tail!==result.tail||result.cursor<end||result.cursor>hostSeq)
+      throw Error('线程索引完成后归档或宿主历史发生变化；请重试，未采用旧游标')
+  seen.set(session,{db,cursor:result.cursor});return current
 }
 export function committed(db,sid,id) {
   const h=sql(db,'SELECT h.*,v.seq summary FROM host_tx h JOIN host_summary v ON h.sid=v.sid AND h.hostid=v.hostid WHERE h.sid=? AND h.hostid=?').get(sid,id)

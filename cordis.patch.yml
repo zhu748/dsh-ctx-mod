@@ -9,16 +9,16 @@
       const bundles = ctx.get('profileContext')?.startedBundles ?? [];
       const entry = ctx[Symbol.for('cordis.entry')];
       const rows = entry?.parent?.data ?? [];
+      const isDisabled = r => r?.disabled && typeof r.disabled.__jsExpr === 'string' ?
+        Boolean(entry.evaluate(r.disabled.__jsExpr)) : Boolean(r?.disabled);
       if (bundles.includes('@deepseek-ai/dsh-web-app') ||
           bundles.includes('@deepseek-ai/dsh-sdk-preset') ||
-          rows.some(r => r?.name === '@deepseek-ai/dsh-agent-preset' && r.disabled !== true)) return true;
+          rows.some(r => r?.name === '@deepseek-ai/dsh-agent-preset' && !isDisabled(r))) return true;
       const stock = rows.find(r => r?.id === 'compaction-basic');
       if (stock?.config != null && JSON.stringify(stock.config) !== '{}') return false;
       const replacement = rows.find(r => r?.id === 'dsh-ctx-mod' && r.name === 'dsh-ctx-mod');
       if (!replacement) return false;
-      const disabled = replacement.disabled;
-      return !(disabled && typeof disabled.__jsExpr === 'string' ?
-        Boolean(entry.evaluate(disabled.__jsExpr)) : Boolean(disabled));
+      return !isDisabled(replacement);
     })()
 
 - insert:

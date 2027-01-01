@@ -1,0 +1,668 @@
+{
+  "kind": "instrumented temporary clone; diagnostic SQL/CPU, not normal throughput",
+  "events": 100000,
+  "repeat": 3,
+  "benchmark": {
+    "schema": 1,
+    "source": {
+      "sourceTreeSha256": "0c961ed38fd47efe2684f2d117b2c3afb95c15721cc05f6d993733ce825668bf",
+      "runtimeCoreSha256": "bbd5c677c70d695a5b0c118c0b60ba24d91c8bd9d6591ddddcfaf64b86d38322",
+      "version": "0.2.0",
+      "commit": "7d9c420d58291b1c2a7e407dd56a7116c6475c0b",
+      "trackedChanges": true,
+      "unchangedAtExit": true,
+      "runtimeCoreUnchangedAtExit": true
+    },
+    "host": {
+      "node": "v24.24.0",
+      "os": "linux",
+      "arch": "x64",
+      "sqlite": "3.54.1",
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "release": "6.18.64",
+      "hostRamMiB": 9967.23
+    },
+    "synthetic": true,
+    "parameters": {
+      "eventsPerSession": 100000,
+      "sessions": 1,
+      "syntheticTasks": 32,
+      "longFieldKiB": 512,
+      "payload": {
+        "toolArgsChars": 650,
+        "toolOutputChars": 2400,
+        "assistantChars": 800
+      },
+      "heartbeatIntervalMs": 10,
+      "phase": "hot",
+      "repeat": 3
+    },
+    "rows": [
+      {
+        "name": "sync.cold.parallel-sessions",
+        "p95GapMs": 58,
+        "p99GapMs": 258.37,
+        "ms": 24467.3,
+        "maxHeartbeatGapMs": 736.87,
+        "maxHeartbeatOverdueMs": 726.87,
+        "ticks": 750,
+        "rssBeforeMiB": 40.82,
+        "rssAfterMiB": 88.7,
+        "processPeakRssMiB": 89.12
+      },
+      {
+        "name": "sync.warm.parallel-sessions",
+        "p95GapMs": 13.95,
+        "p99GapMs": 13.95,
+        "ms": 13.87,
+        "maxHeartbeatGapMs": 13.95,
+        "maxHeartbeatOverdueMs": 3.95,
+        "ticks": 2,
+        "rssBeforeMiB": 88.7,
+        "rssAfterMiB": 89.45,
+        "processPeakRssMiB": 89.45
+      },
+      {
+        "name": "sync.incremental.four-events-each",
+        "p95GapMs": 19.77,
+        "p99GapMs": 19.77,
+        "ms": 19.41,
+        "maxHeartbeatGapMs": 19.77,
+        "maxHeartbeatOverdueMs": 9.77,
+        "ticks": 2,
+        "rssBeforeMiB": 89.45,
+        "rssAfterMiB": 89.39,
+        "processPeakRssMiB": 90.33
+      },
+      {
+        "name": "hot.ledger.append.1",
+        "p95GapMs": 93.13,
+        "p99GapMs": 93.13,
+        "ms": 93.03,
+        "maxHeartbeatGapMs": 93.13,
+        "maxHeartbeatOverdueMs": 83.13,
+        "ticks": 2,
+        "rssBeforeMiB": 89.39,
+        "rssAfterMiB": 89.39,
+        "processPeakRssMiB": 90.33
+      },
+      {
+        "name": "hot.handoff.1",
+        "p95GapMs": 13.41,
+        "p99GapMs": 18.83,
+        "ms": 2800.63,
+        "maxHeartbeatGapMs": 30.25,
+        "maxHeartbeatOverdueMs": 20.25,
+        "ticks": 260,
+        "rssBeforeMiB": 89.39,
+        "rssAfterMiB": 290.32,
+        "processPeakRssMiB": 301.73
+      },
+      {
+        "name": "hot.ledger.append.2",
+        "p95GapMs": 96.69,
+        "p99GapMs": 96.69,
+        "ms": 96.62,
+        "maxHeartbeatGapMs": 96.69,
+        "maxHeartbeatOverdueMs": 86.69,
+        "ticks": 2,
+        "rssBeforeMiB": 290.32,
+        "rssAfterMiB": 290.32,
+        "processPeakRssMiB": 301.73
+      },
+      {
+        "name": "hot.handoff.2",
+        "p95GapMs": 15.02,
+        "p99GapMs": 17.76,
+        "ms": 2238.81,
+        "maxHeartbeatGapMs": 31.49,
+        "maxHeartbeatOverdueMs": 21.49,
+        "ticks": 204,
+        "rssBeforeMiB": 290.32,
+        "rssAfterMiB": 320.06,
+        "processPeakRssMiB": 331.8
+      },
+      {
+        "name": "hot.ledger.append.3",
+        "p95GapMs": 110.34,
+        "p99GapMs": 110.34,
+        "ms": 110.22,
+        "maxHeartbeatGapMs": 110.34,
+        "maxHeartbeatOverdueMs": 100.34,
+        "ticks": 2,
+        "rssBeforeMiB": 320.06,
+        "rssAfterMiB": 320.06,
+        "processPeakRssMiB": 331.8
+      },
+      {
+        "name": "hot.handoff.3",
+        "p95GapMs": 17.24,
+        "p99GapMs": 29.87,
+        "ms": 2278.38,
+        "maxHeartbeatGapMs": 54.42,
+        "maxHeartbeatOverdueMs": 44.42,
+        "ticks": 195,
+        "rssBeforeMiB": 320.06,
+        "rssAfterMiB": 285.02,
+        "processPeakRssMiB": 332.24
+      }
+    ],
+    "appendDiagnostic": {
+      "diagnostic": true,
+      "wallMs": 163.7,
+      "readCalls": 0,
+      "readWaitMs": 0,
+      "sql": [
+        {
+          "name": "select ptc",
+          "calls": 2,
+          "ms": 148.07
+        },
+        {
+          "name": "exec COMMIT",
+          "calls": 1,
+          "ms": 2.71
+        },
+        {
+          "name": "insert ledger",
+          "calls": 1,
+          "ms": 0.32
+        },
+        {
+          "name": "select ledger",
+          "calls": 2,
+          "ms": 0.2
+        },
+        {
+          "name": "select tombstone",
+          "calls": 3,
+          "ms": 0.2
+        },
+        {
+          "name": "select sessions",
+          "calls": 8,
+          "ms": 0.18
+        },
+        {
+          "name": "select v2_state",
+          "calls": 3,
+          "ms": 0.08
+        },
+        {
+          "name": "exec BEGIN",
+          "calls": 1,
+          "ms": 0.04
+        },
+        {
+          "name": "select event_hash",
+          "calls": 1,
+          "ms": 0.03
+        },
+        {
+          "name": "select revocations",
+          "calls": 1,
+          "ms": 0.02
+        },
+        {
+          "name": "select decision_revoked",
+          "calls": 1,
+          "ms": 0.01
+        }
+      ],
+      "cpuSelfSamples": [
+        {
+          "location": "(native/runtime):post",
+          "approxMs": 272.69
+        },
+        {
+          "location": "(native/runtime):all",
+          "approxMs": 145.74
+        },
+        {
+          "location": "(native/runtime):lstat",
+          "approxMs": 8.21
+        },
+        {
+          "location": "(native/runtime):exec",
+          "approxMs": 7.22
+        },
+        {
+          "location": "projection-profile-probe.mjs:StatementSync.<computed>",
+          "approxMs": 2.25
+        },
+        {
+          "location": "store.js:verifyHash",
+          "approxMs": 2.17
+        },
+        {
+          "location": "projection-profile-probe.mjs:classify",
+          "approxMs": 1.73
+        }
+      ]
+    },
+    "onDiskMiBBeforeClose": 251.38,
+    "success": true
+  },
+  "handoffProfiles": [
+    {
+      "diagnostic": true,
+      "wallMs": 2460.23,
+      "readCalls": 0,
+      "readWaitMs": 0,
+      "sql": [
+        {
+          "name": "select ptc",
+          "calls": 2,
+          "ms": 1948.91
+        },
+        {
+          "name": "select ledger",
+          "calls": 1,
+          "ms": 0.17
+        },
+        {
+          "name": "select sessions",
+          "calls": 2,
+          "ms": 0.13
+        },
+        {
+          "name": "select tombstone",
+          "calls": 2,
+          "ms": 0.09
+        },
+        {
+          "name": "select revocations",
+          "calls": 1,
+          "ms": 0.04
+        },
+        {
+          "name": "select decision_revoked",
+          "calls": 1,
+          "ms": 0.01
+        }
+      ],
+      "cpuSelfSamples": [
+        {
+          "location": "(native/runtime):(garbage collector)",
+          "approxMs": 852.32
+        },
+        {
+          "location": "(native/runtime):all",
+          "approxMs": 724.86
+        },
+        {
+          "location": "_profile-handoff.mjs:StatementSync.<computed>",
+          "approxMs": 400.38
+        },
+        {
+          "location": "runtime.js:rowShape",
+          "approxMs": 166.41
+        },
+        {
+          "location": "index.js:(anonymous)",
+          "approxMs": 80.55
+        },
+        {
+          "location": "(native/runtime):post",
+          "approxMs": 73.36
+        },
+        {
+          "location": "history.js:repliesAnswered",
+          "approxMs": 46.87
+        },
+        {
+          "location": "runtime.js:snapshot",
+          "approxMs": 36.16
+        },
+        {
+          "location": "index.js:coverage",
+          "approxMs": 21.49
+        },
+        {
+          "location": "index.js:makeReader",
+          "approxMs": 18.52
+        },
+        {
+          "location": "index.js:homeData",
+          "approxMs": 13.34
+        },
+        {
+          "location": "index.js:activities",
+          "approxMs": 13.15
+        },
+        {
+          "location": "decisions.js:(anonymous)",
+          "approxMs": 11.02
+        },
+        {
+          "location": "history.js:(anonymous)",
+          "approxMs": 10.99
+        },
+        {
+          "location": "decisions.js:extractDecisions",
+          "approxMs": 10.29
+        },
+        {
+          "location": "index.js:pastAgents",
+          "approxMs": 9.41
+        },
+        {
+          "location": "index.js:toolRow",
+          "approxMs": 9.08
+        },
+        {
+          "location": "types.js:isRelay",
+          "approxMs": 8.37
+        },
+        {
+          "location": "index.js:buildHandoff",
+          "approxMs": 7.51
+        },
+        {
+          "location": "history.js:isOwnRow",
+          "approxMs": 3.92
+        },
+        {
+          "location": "worker.js:(anonymous)",
+          "approxMs": 3.86
+        },
+        {
+          "location": "index.js:ordered",
+          "approxMs": 3.29
+        },
+        {
+          "location": "history.js:recentActions",
+          "approxMs": 2.44
+        },
+        {
+          "location": "ledger.js:renderHome",
+          "approxMs": 2.18
+        },
+        {
+          "location": "runtime.js:(anonymous)",
+          "approxMs": 2.11
+        }
+      ]
+    },
+    {
+      "diagnostic": true,
+      "wallMs": 1985.39,
+      "readCalls": 0,
+      "readWaitMs": 0,
+      "sql": [
+        {
+          "name": "select ptc",
+          "calls": 2,
+          "ms": 1417.07
+        },
+        {
+          "name": "select sessions",
+          "calls": 2,
+          "ms": 0.69
+        },
+        {
+          "name": "select tombstone",
+          "calls": 2,
+          "ms": 0.28
+        },
+        {
+          "name": "select ledger",
+          "calls": 1,
+          "ms": 0.13
+        },
+        {
+          "name": "select revocations",
+          "calls": 1,
+          "ms": 0.04
+        },
+        {
+          "name": "select decision_revoked",
+          "calls": 1,
+          "ms": 0.02
+        }
+      ],
+      "cpuSelfSamples": [
+        {
+          "location": "(native/runtime):all",
+          "approxMs": 754.46
+        },
+        {
+          "location": "(native/runtime):(garbage collector)",
+          "approxMs": 571.35
+        },
+        {
+          "location": "runtime.js:rowShape",
+          "approxMs": 181.97
+        },
+        {
+          "location": "_profile-handoff.mjs:StatementSync.<computed>",
+          "approxMs": 113.9
+        },
+        {
+          "location": "index.js:(anonymous)",
+          "approxMs": 95.23
+        },
+        {
+          "location": "runtime.js:snapshot",
+          "approxMs": 86
+        },
+        {
+          "location": "(native/runtime):post",
+          "approxMs": 68.53
+        },
+        {
+          "location": "history.js:repliesAnswered",
+          "approxMs": 50.77
+        },
+        {
+          "location": "decisions.js:(anonymous)",
+          "approxMs": 15.9
+        },
+        {
+          "location": "index.js:makeReader",
+          "approxMs": 13.56
+        },
+        {
+          "location": "index.js:pastAgents",
+          "approxMs": 11.72
+        },
+        {
+          "location": "index.js:buildHandoff",
+          "approxMs": 11.07
+        },
+        {
+          "location": "history.js:(anonymous)",
+          "approxMs": 9.85
+        },
+        {
+          "location": "index.js:toolRow",
+          "approxMs": 9.38
+        },
+        {
+          "location": "types.js:isRelay",
+          "approxMs": 6.66
+        },
+        {
+          "location": "history.js:isOwnRow",
+          "approxMs": 6.28
+        },
+        {
+          "location": "index.js:ordered",
+          "approxMs": 6.1
+        },
+        {
+          "location": "decisions.js:extractDecisions",
+          "approxMs": 6
+        },
+        {
+          "location": "index.js:activities",
+          "approxMs": 5.92
+        },
+        {
+          "location": "index.js:homeData",
+          "approxMs": 5.74
+        },
+        {
+          "location": "index.js:wrappers",
+          "approxMs": 4.74
+        },
+        {
+          "location": "ledger.js:renderHome",
+          "approxMs": 4.41
+        },
+        {
+          "location": "runtime.js:(anonymous)",
+          "approxMs": 4.17
+        },
+        {
+          "location": "decisions.js:decisionOf",
+          "approxMs": 3.66
+        },
+        {
+          "location": "_profile-handoff.mjs:classify",
+          "approxMs": 3.03
+        }
+      ]
+    },
+    {
+      "diagnostic": true,
+      "wallMs": 2047.4,
+      "readCalls": 0,
+      "readWaitMs": 0,
+      "sql": [
+        {
+          "name": "select ptc",
+          "calls": 2,
+          "ms": 1133.53
+        },
+        {
+          "name": "select sessions",
+          "calls": 2,
+          "ms": 1.37
+        },
+        {
+          "name": "select ledger",
+          "calls": 1,
+          "ms": 0.2
+        },
+        {
+          "name": "select tombstone",
+          "calls": 2,
+          "ms": 0.11
+        },
+        {
+          "name": "select revocations",
+          "calls": 1,
+          "ms": 0.04
+        },
+        {
+          "name": "select decision_revoked",
+          "calls": 1,
+          "ms": 0.02
+        }
+      ],
+      "cpuSelfSamples": [
+        {
+          "location": "(native/runtime):all",
+          "approxMs": 723.63
+        },
+        {
+          "location": "(native/runtime):(garbage collector)",
+          "approxMs": 389.84
+        },
+        {
+          "location": "index.js:(anonymous)",
+          "approxMs": 212.95
+        },
+        {
+          "location": "runtime.js:rowShape",
+          "approxMs": 179.31
+        },
+        {
+          "location": "history.js:repliesAnswered",
+          "approxMs": 157.58
+        },
+        {
+          "location": "(native/runtime):post",
+          "approxMs": 54.3
+        },
+        {
+          "location": "_profile-handoff.mjs:StatementSync.<computed>",
+          "approxMs": 53.67
+        },
+        {
+          "location": "index.js:makeReader",
+          "approxMs": 37.49
+        },
+        {
+          "location": "decisions.js:(anonymous)",
+          "approxMs": 35.73
+        },
+        {
+          "location": "index.js:toolRow",
+          "approxMs": 34.28
+        },
+        {
+          "location": "runtime.js:snapshot",
+          "approxMs": 33.81
+        },
+        {
+          "location": "index.js:activities",
+          "approxMs": 31.67
+        },
+        {
+          "location": "index.js:buildHandoff",
+          "approxMs": 22.05
+        },
+        {
+          "location": "index.js:coverage",
+          "approxMs": 19.99
+        },
+        {
+          "location": "types.js:isRelay",
+          "approxMs": 14.03
+        },
+        {
+          "location": "index.js:ordered",
+          "approxMs": 13.17
+        },
+        {
+          "location": "index.js:pastAgents",
+          "approxMs": 13.17
+        },
+        {
+          "location": "history.js:recentActions",
+          "approxMs": 9.92
+        },
+        {
+          "location": "index.js:latest",
+          "approxMs": 9.41
+        },
+        {
+          "location": "decisions.js:extractDecisions",
+          "approxMs": 8.81
+        },
+        {
+          "location": "history.js:isOwnRow",
+          "approxMs": 8.73
+        },
+        {
+          "location": "history.js:(anonymous)",
+          "approxMs": 8.5
+        },
+        {
+          "location": "(native/runtime):compileForInternalLoader",
+          "approxMs": 7.7
+        },
+        {
+          "location": "decisions.js:decisionOf",
+          "approxMs": 7.1
+        },
+        {
+          "location": "decisions.js:maskQuoted",
+          "approxMs": 5.71
+        }
+      ]
+    }
+  ]
+}

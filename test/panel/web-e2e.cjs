@@ -79,7 +79,7 @@ let host,browser,page
   await button('Edit path').click()
   const input=page.getByRole('textbox',{name:'Edit path'});await input.fill(work);await input.press('Enter')
   await button('Open').click()
-  await button('Select model').waitFor() // workspace and blank Session are both ready
+  await page.getByRole('button',{name:/^Select model/}).first().waitFor() // workspace and blank Session are both ready
   for(let retry=0;retry<4 && !await button('CTX 编码').isVisible();retry++){
     const item=page.getByRole('menuitem',{name:/CTX 编码/})
     if(!await item.isVisible())await button('Agent Mode').click()
@@ -98,9 +98,10 @@ let host,browser,page
   // Reload host status, rather than relying on the input's local value.
   await button('Refresh from host').click();await expectText('126,000 tokens')
   await button('Compact now').click();await button('Confirm').click()
-  await panel.getByRole('row',{name:/manual no-change 0 0/}).waitFor()
-  assert.match(await panel.getByRole('row',{name:/manual no-change 0 0/}).innerText(), /没有可安全替换.*保留当前上下文/)
-  await panel.getByRole('row',{name:/manual start 0/}).waitFor()
+  const noChange=panel.getByRole('row').filter({hasText:/manual.*no-change.*Before.*0.*After.*0/s}).first()
+  await noChange.waitFor()
+  assert.match(await noChange.innerText(), /没有可安全替换.*保留当前上下文/)
+  await panel.getByRole('row').filter({hasText:/manual.*start.*Before.*0/s}).first().waitFor()
   const db=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
   const saved=db.prepare('SELECT event FROM audit ORDER BY id DESC LIMIT 2').all().map(row=>JSON.parse(row.event))
   db.close()
@@ -119,7 +120,31 @@ let host,browser,page
   await panel.getByText(/On for this Session only/).waitFor()
   await button('Disable model fallback').click()
   await panel.getByText(/Off for this Session/).waitFor()
-  await panel.screenshot({path:path.join(lab,'web-panel.png')})
+  // Generate enough *real* audit events on this blank Session to page beyond
+  // the original last-20 display. Read-only page fetches cannot create writes.
+  for(let i=0;i<10;i++){
+    await button('Compact now').click();await button('Confirm').click()
+    await button('Compact now').waitFor()
+  }
+  await button('Older events').waitFor()
+  await button('Older events').click();await expectText('Audit page 2')
+  const downloadButton=button('Download displayed audit events')
+  await downloadButton.click();await panel.getByText(/Review before sharing/).waitFor()
+  const downloading=page.waitForEvent('download');await button('Download').click()
+  const download=await downloading, exported=path.join(lab,'audit-page.json');await download.saveAs(exported)
+  const exportedPage=JSON.parse(fs.readFileSync(exported,'utf8'))
+  assert.equal(exportedPage.format,'dsh-ctx-mod/audit-page-v1')
+  assert.ok(exportedPage.rows.length>0&&exportedPage.rows.length<20)
+  assert.ok(exportedPage.rows.every((e,i,a)=>Number.isSafeInteger(e.auditId)&&(!i||a[i-1].auditId>e.auditId)))
+  const auditDb=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
+  assert.deepEqual(exportedPage.rows.map(e=>e.auditId),auditDb.prepare('SELECT id FROM audit ORDER BY id DESC LIMIT 20 OFFSET 20').all().map(e=>e.id))
+  auditDb.close()
+  await button('Latest events').click();await button('Older events').waitFor()
+  // Capture the actual viewport, not the scrollable region's oversized box.
+  await panel.getByRole('heading',{name:'Context compaction',exact:true}).scrollIntoViewIfNeeded()
+  await page.screenshot({path:path.join(lab,'web-panel.png')})
+  await panel.getByRole('heading',{name:'Recent compactions',exact:true}).scrollIntoViewIfNeeded()
+  await page.screenshot({path:path.join(lab,'web-audit.png')})
   // Create a real user/assistant exchange without a ledger. Manual compaction
   // must reject deterministically, and the panel must refresh the failure log
   // without a second click. This also creates a non-blank persisted CTX Session.
@@ -129,7 +154,7 @@ let host,browser,page
   await button('Send message').click();await page.getByText('OK',{exact:true}).last().waitFor()
   await button('Plugins').click();await button('dsh-ctx-mod').click();await expectText('63%')
   await button('Compact now').click();await button('Confirm').click()
-  await panel.getByRole('row',{name:/manual failure/}).first().waitFor()
+  await panel.getByRole('row').filter({hasText:/manual.*failure/s}).first().waitFor()
   const refusal=panel.getByRole('alert').filter({hasText:/Operation failed/})
   await refusal.waitFor()
 
@@ -152,15 +177,79 @@ let host,browser,page
   await peerPanel.getByRole('alert').filter({hasText:/设置在另一客户端已改变/}).waitFor()
   await peerPanel.getByText('64%',{exact:true}).waitFor()
   assert.equal(await peerPanel.getByRole('spinbutton',{name:'Automatic trigger (%)'}).inputValue(),'64')
+  // A confirms with fallback visibly OFF; peer enables it afterwards. The
+  // stale human confirmation MUST never become consent for a model request.
+  await button('Compact now').click();await panel.getByText('Compact this Session now?',{exact:true}).waitFor()
+  assert.ok(!await panel.getByText(/manual compaction may incur model charges/).isVisible())
+  await pb('Allow model fallback').click();await pb('Confirm').click()
+  await peerPanel.getByText(/On for this Session only/).waitFor()
+  await button('Confirm').click()
+  await panel.getByRole('alert').filter({hasText:/Operation failed/}).waitFor()
+  await panel.getByText(/On for this Session only/).waitFor()
+  assert.ok(!fs.readFileSync(env.E2E_TRACE,'utf8').trim().split('\n').map(JSON.parse).some(e=>e.kind==='stream'&&e.purpose==='compaction'))
+  await button('Disable model fallback').click();await panel.getByText(/Off for this Session/).waitFor()
+  // Peer leaves settings and changes the same Session's model via DSH's own
+  // picker; A's open panel must refresh from native model selection projection.
+  await peer.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+  async function pickModel(name){
+    await peer.getByRole('button',{name:/^Select model/}).first().click()
+    let option=peer.getByRole('menuitemradio',{name,exact:true})
+    if(!await option.isVisible()){
+      const drill=peer.getByRole('menuitem',{name:/^Model/}).first()
+      if(await drill.isVisible())await drill.click()
+    }
+    await option.click()
+  }
+  await pickModel('small')
+  await expectText('ctx-e2e / small');await expectText('100,000 tokens');await expectText('64,000 tokens')
+  await pickModel('large')
+  await expectText('ctx-e2e / large');await expectText('200,000 tokens');await expectText('128,000 tokens')
   await peer.close()
   await button('Refresh from host').click();await expectText('64%')
+  const survivor=await panel.locator('select').inputValue()
+  // An explicitly confirmed native host deletion cleans precisely the deleted
+  // Session's live archive and audit. The real prior Session remains usable.
+  await page.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+  const create=page.getByRole('button',{name:/^(New session in |New session$)/i}).first()
+  if(await create.isVisible())await create.click();else await page.keyboard.press('Control+n')
+  await page.getByRole('treeitem',{name:'New Session',exact:true}).waitFor()
+  for(let retry=0;retry<4 && !await button('CTX 编码').isVisible();retry++){
+    const item=page.getByRole('menuitem',{name:/CTX 编码/})
+    if(!await item.isVisible())await button('Agent Mode').click()
+    await item.click({timeout:3000}).catch(()=>{});await button('CTX 编码').waitFor({timeout:1200}).catch(()=>{})
+  }
+  await button('CTX 编码').waitFor()
+  await page.locator('[contenteditable][role=textbox]').fill('Temporary cleanup fixture; synthetic only.')
+  await button('Send message').click();await page.getByText('OK',{exact:true}).last().waitFor()
+  await button('Plugins').click();await button('dsh-ctx-mod').click();await expectText('64%')
+  const deleted=await panel.locator('select').inputValue();assert.notEqual(deleted,survivor)
+  await button('Compact now').click();await button('Confirm').click()
+  await panel.getByRole('row').filter({hasText:/manual.*(?:failure|no-change)/s}).first().waitFor()
+  const counts=sid=>{
+    const sql=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
+    try{return {history:sql.prepare('SELECT count(*) n FROM history WHERE sid=?').get(sid).n,
+      audit:sql.prepare('SELECT count(*) n FROM audit WHERE sid=?').get(sid).n,
+      tombstone:sql.prepare('SELECT count(*) n FROM tombstone WHERE sid=?').get(sid).n}}finally{sql.close()}
+  }
+  assert.ok(counts(deleted).history>0&&counts(deleted).audit>0)
+  const savedSurvivor=counts(survivor);assert.ok(savedSurvivor.history>0&&savedSurvivor.audit>0)
+  await page.getByRole('treeitem',{name:/Temporary cleanup fixture/}).click({button:'right'})
+  await page.getByRole('menuitem',{name:'Delete',exact:true}).click()
+  const deletion=page.getByRole('alertdialog').or(page.getByRole('dialog')).filter({hasText:/Delete this session/})
+  await deletion.waitFor();await deletion.getByRole('button',{name:'Delete',exact:true}).click()
+  // Host notification is asynchronous; wait for its durable SQLite tombstone.
+  const deadline=Date.now()+15000
+  while(!counts(deleted).tombstone&&Date.now()<deadline)await new Promise(ok=>setTimeout(ok,100))
+  assert.deepEqual(counts(deleted),{history:0,audit:0,tombstone:1})
+  assert.deepEqual(counts(survivor),savedSurvivor)
+  await page.getByRole('treeitem',{name:/Panel integration fixture/}).click();await page.getByText('OK',{exact:true}).first().waitFor()
   assert.ok(!events().some(e=>e.type==='command/run'&&e.data.name==='ctx-mod'&&e.data.args==='json'))
   const result={host:exec(process.execPath,[bin,'--version']).trim(),node:process.version,
     platform:process.platform,arch:process.arch,browser:browser.version(),
     mode:'real DSH Web + Chromium, in-process scripted model; no external provider',
-    invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
+    invalidRatioRejected:true,hostAuditMatched:true,noReadCommandPollution:true,fallbackConfirmControls:true,immediateFailureLog:true,concurrentClientCas:true,manualFallbackConsentRaceRejected:true,realModelPickerUpdatesOpenPanel:true,stableAuditPagingAndLocalDownload:true,nativeDeletionOnlyTarget:true,ratioBefore:0.8,ratioAfter:0.63,window:200000,thresholdBefore:160000,thresholdAfter:126000,
     manual:{phase:'no-change',before:0,after:0,reason:saved[0].reason}}
   fs.writeFileSync(path.join(lab,'web-evidence.json'),JSON.stringify(result,null,2)+'\n')
   console.log(JSON.stringify(result,null,2),'\nDiscardable evidence:',lab)
-})().catch(async e=>{if(page)console.error((await page.locator('body').ariaSnapshot().catch(()=>'' )).slice(-3000));console.error(String(e?.message || e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})
+})().catch(async e=>{if(page){const aria=await page.locator('body').ariaSnapshot().catch(()=>'');console.error(aria.slice(0,4000)+'\n…\n'+aria.slice(-3000))};console.error(String(e?.message || e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})
   .finally(async()=>{try{if(browser)await browser.close()}finally{if(host)host.kill('SIGTERM')}})

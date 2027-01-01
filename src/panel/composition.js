@@ -13,9 +13,9 @@ export function rowDisabled(row,ctx) {
   }
   return Boolean(row.disabled)
 }
-export function usesPresetPlane(rows,bundles) {
+export function usesPresetPlane(rows,bundles,isDisabled=row=>Boolean(row.disabled)) {
   return bundles.includes('@deepseek-ai/dsh-web-app') || bundles.includes('@deepseek-ai/dsh-sdk-preset') ||
-    rows.some(x=>x?.name==='@deepseek-ai/dsh-agent-preset' && x.disabled!==true)
+    rows.some(x=>x?.name==='@deepseek-ai/dsh-agent-preset' && !isDisabled(x))
 }
 export function derivePreset(rows,isDisabled=row=>Boolean(row.disabled)) {
   const all=rows.filter(x=>x?.id==='preset-ptc' && x.name==='@deepseek-ai/dsh-agent-preset')
@@ -51,11 +51,10 @@ export function mountDerivedPreset(ctx) {
       issue=String(error?.message??error);fingerprint='error:'+issue
     }
     if(fingerprint===previous)return
-    previous=fingerprint
-    if(dispose){await dispose();dispose=undefined}
+    if(dispose){await dispose();dispose=undefined;previous=undefined}
     if(stopped)return
-    if(issue){ctx.logger.warn('dsh-ctx-mod: '+issue);return}
-    try {dispose=await ctx.agentPresets.register(definition)}
+    if(issue){previous=fingerprint;ctx.logger.warn('dsh-ctx-mod: '+issue);return}
+    try {dispose=await ctx.agentPresets.register(definition);previous=fingerprint}
     catch(error) {ctx.logger.warn('dsh-ctx-mod: CTX 预设注册失败：'+String(error?.message??error))}
   }
   function changed() {

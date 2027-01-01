@@ -20,7 +20,12 @@ const bin=fs.realpathSync(process.env.DSH_CLI_BIN),state=safeDir('state')
 const manifest=()=>JSON.parse(fs.readFileSync(path.join(profile,'package.json'),'utf8'))
 const original=manifest();assert.ok(original.dsh.profile.bundles.includes('dsh-ctx-mod'))
 const spec=original.dependencies['dsh-ctx-mod'];assert.ok(spec.startsWith('file:'))
-const tgz=path.resolve(profile,spec.slice(5));assert.ok(fs.statSync(tgz).isFile());assert.match(tgz,/\.tgz$/)
+const previousTgz=path.resolve(profile,spec.slice(5));assert.ok(fs.statSync(previousTgz).isFile());assert.match(previousTgz,/\.tgz$/)
+const tgz=process.env.DSH_WEB_UPGRADE_TARBALL?fs.realpathSync(process.env.DSH_WEB_UPGRADE_TARBALL):previousTgz
+assert.ok(fs.statSync(tgz).isFile());assert.match(tgz,/\.tgz$/)
+const upgrading=tgz!==previousTgz
+function readRatio(){const db=new (require('node:sqlite').DatabaseSync)(path.join(state,'state.sqlite'),{readOnly:true});try{return db.prepare('SELECT ratio FROM prefs WHERE singleton=1').get().ratio}finally{db.close()}}
+
 const env={...process.env,HOME:safeDir('home'),DSH_HOME:home,DSH_CTX_MOD_HOME:state,DSH_AGENTS_HOME:path.join(lab,'agents'),
  DSH_TELEMETRY_DISABLED:'1',DEEPSEEK_API_KEY:'',E2E_PLAN:'{"phase":"smoke"}',
  E2E_TRACE:path.join(lab,'recovery-fixture.jsonl'),E2E_DSH_BIN:bin}
@@ -63,6 +68,25 @@ async function withWeb(fn){
  }
 }
 ;(async()=>{
+ let upgradeVerified=false
+ if(upgrading){
+   const oldRatio=readRatio()
+   // Update only this previously validated *disposable* Web lab. Confirm old
+   // history and persisted settings after the new version loads, before its
+   // ordinary uninstall/same-version reinstall test.
+   plugin('add',tgz)
+   assert.equal(fs.realpathSync(path.resolve(profile,manifest().dependencies['dsh-ctx-mod'].slice(5))),tgz)
+   await withWeb(async(page,btn)=>{
+     await btn('Plugins').click();await btn('dsh-ctx-mod').click()
+     const panel=page.getByRole('region',{name:'Context compaction'})
+     await panel.getByText((100*oldRatio).toLocaleString('en-US',{maximumFractionDigits:12})+'%',{exact:true}).first().waitFor()
+     await page.getByRole('treeitem',{name:/Panel integration fixture/}).click()
+     const prior=await page.getByText('OK',{exact:true}).count()
+     await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation after plugin upgrade')
+     await btn('Send message').click();await page.getByText('OK',{exact:true}).nth(prior).waitFor()
+   })
+   assert.equal(readRatio(),oldRatio);upgradeVerified=true
+ }
  plugin('remove','dsh-ctx-mod')
  assert.ok(!manifest().dsh.profile.bundles.includes('dsh-ctx-mod'));assert.ok(fs.existsSync(path.join(state,'state.sqlite')))
  try{
@@ -77,11 +101,12 @@ async function withWeb(fn){
  }
  assert.ok(manifest().dsh.profile.bundles.includes('dsh-ctx-mod'))
  await withWeb(async(page,btn)=>{
+   const prior=await page.getByText('OK',{exact:true}).count()
    await page.locator('[contenteditable][role=textbox]').fill('Synthetic continuation after reinstall')
    await btn('Send message').click()
-   await page.getByText('OK',{exact:true}).nth(1).waitFor()
+   await page.getByText('OK',{exact:true}).nth(prior).waitFor()
  })
- const value={uninstallBlockedHistoricalResume:true,historyAndSidecarRetained:true,samePackageReinstallRestoresSameSession:true,provider:'local scripted model'}
+ const value={uninstallBlockedHistoricalResume:true,historyAndSidecarRetained:true,samePackageReinstallRestoresSameSession:true,...(upgrading?{previousPackageUpgradePreservesRatioAndSameSession:upgradeVerified}:{}),provider:'local scripted model'}
  fs.writeFileSync(path.join(lab,'web-recovery-evidence.json'),JSON.stringify(value,null,2)+'\n')
  console.log(JSON.stringify(value,null,2))
 })().catch(e=>{console.error(String(e?.message||e).replace(/token=[^\s]+/g,'token=[redacted]'));process.exitCode=1})

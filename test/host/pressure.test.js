@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {answeredSpan,explicitRange,readSurfaceEvents,failedAttempt,canRetryRecovery,routeTools,hydrateDefaultOutput,guardedModelFallback} from '../../src/host/policy.js';
+import {answeredSpan,routeHeader as routeHeaderForTest,explicitRange,readSurfaceEvents,failedAttempt,canRetryRecovery,routeTools,hydrateDefaultOutput,guardedModelFallback,recoveryAllowed} from '../../src/host/policy.js';
 import {nextPressure,measureMessages,capturePresentation} from '../../src/host/pressure.js';
 const message=(text,role='user')=>({role,content:[{type:'text',text}]});
 const meter={estimateMessage(m){return m.content.reduce((n,b)=>n+(b.type==='text'?Math.ceil(b.text.length/4):20),4);},
@@ -81,4 +81,20 @@ test('opt-in fallback never commits a response after witness changes and never r
   allow=true;const controller=new AbortController();
   await assert.rejects(guardedModelFallback({signal:controller.signal,validate,enabled:()=>allow,invoke:async()=>{calls++;controller.abort();return 'cancelled'}}),{name:'AbortError'});
   assert.equal(calls,4);
+});
+
+test('same route effort selection and adapter default changes produce the upcoming envelope',()=>{
+ const h={config:{provider:'p',model:'m',maxTokens:1000,reasoningEffort:'high'},adapterDefaults:{maxTokens:true,reasoningEffort:true}};
+ const s=routeHeaderForTest(h,{provider:'p',model:'m',reasoningEffort:'low'});
+ assert.equal(s.config.reasoningEffort,'low');assert.deepEqual(s.adapterDefaults,{maxTokens:true});
+ const d=hydrateDefaultOutput(h,{defaultMaxTokens:2000,reasoning:{defaultEffort:'medium'}});
+ assert.equal(d.config.reasoningEffort,'medium');assert.equal(d.config.maxTokens,2000);
+ const m=hydrateDefaultOutput(h,{defaultMaxTokens:2000},{maxOnly:true});assert.equal(m.config.reasoningEffort,'high');
+});
+test('bounded second overflow retry only follows durable native prune; no retry chain after a template or clipped output',()=>{
+ assert.equal(recoveryAllowed(undefined,'overflow'),true);
+ assert.equal(recoveryAllowed({count:1,strategy:'tool-result-prune'},'overflow'),true);
+ assert.equal(recoveryAllowed({count:1,strategy:'template'},'overflow'),false);
+ assert.equal(recoveryAllowed({count:1,strategy:'tool-result-prune'},'clipped'),false);
+ assert.equal(recoveryAllowed({count:2,strategy:'tool-result-prune'},'overflow'),false);
 });

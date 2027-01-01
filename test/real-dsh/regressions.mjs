@@ -3,7 +3,7 @@
 // Optional DSH_TEST_OLD_TARBALL enables the in-place upgrade scenario; CASES=ptc,overflow restricts the matrix.
 import assert from 'node:assert/strict'
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,realpathSync,readdirSync,copyFileSync} from 'node:fs'
-import {spawnSync} from 'node:child_process'
+import {spawnSync,spawn as spawnChild} from 'node:child_process'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {tmpdir,platform,arch} from 'node:os'
@@ -97,6 +97,28 @@ function run(phase,prompt,{model='large',ptc=false,commands=[],allowCommandFailu
   }
   return result
 }
+// Two separate official CLI host processes, one shared SQLite archive but
+// different durable session identities. A file barrier aligns idle commands.
+async function parallelRun(phase,prompt,sessionId,extra){
+  const traceFile=join(lab,phase+'.trace.jsonl');writeFileSync(traceFile,'')
+  const result=await new Promise((resolve,reject)=>{
+    let out='',err=''
+    const c=spawnChild(process.execPath,[bin,'--profile','headless','--json','--session-id',sessionId,'--approval-policy','never',prompt],{
+      cwd:work,env:{...env,E2E_TRACE:traceFile,E2E_PLAN:JSON.stringify({phase,commands:['/compact','/ctx-mod json'],...extra})}})
+    const t=setTimeout(()=>{c.kill('SIGKILL');reject(Error(phase+' concurrent disposable host timed out'))},180000)
+    c.stdout.setEncoding('utf8');c.stderr.setEncoding('utf8')
+    c.stdout.on('data',v=>{out+=v;if(out.length>20*1024*1024)c.kill('SIGKILL')})
+    c.stderr.on('data',v=>{err+=v;if(err.length>20*1024*1024)c.kill('SIGKILL')})
+    c.once('error',e=>{clearTimeout(t);reject(e)})
+    c.once('close',(status,signal)=>{clearTimeout(t);resolve({status,signal,out,err})})
+  })
+  writeFileSync(join(lab,phase+'.stdout.jsonl'),result.out);writeFileSync(join(lab,phase+'.stderr.txt'),result.err)
+  assert.equal(result.status,0,phase+' failed: '+result.err.slice(-1500))
+  const events=jsonLines(result.out)
+  assert.equal(events.find(e=>e.type==='session')?.sessionId,sessionId)
+  assert.equal(events.findLast(e=>e.type==='final')?.reason?.kind,'completed')
+  return {events,rows:jsonLines(readFileSync(traceFile,'utf8'))}
+}
 const durable=()=>{
   const p=readdirSync(join(home,'sessions'),{recursive:true}).find(s=>s.endsWith(sid+'/session.v4.jsonl'))
   assert.ok(p,'durable host JSONL file exists')
@@ -111,7 +133,7 @@ const successful=e=>e.type==='compaction/end'&&!e.data.error
 console.log('Disposable lab:',lab)
 console.log('Official DSH:',version,process.version,platform(),arch())
 console.log('Test tarball:',tgz,sha256(tgz))
-const cases=new Set((process.env.CASES??'ptc,input,overflow,crash,backoff,emergency,migration').split(','))
+const cases=new Set((process.env.CASES??'ptc,input,dynamicEnvelope,dynamicReserve,lateCap,clippedOrder,overflow,routeRevoke,overflowChain,crash,backoff,restartBackoff,emergency,ptcCrash,initialAdmission,reusedId,reusedPtcId,unicodeAlias,migration').split(','))
 const results=[]
 async function test(name,fn){
   if(!cases.has(name))return
@@ -168,6 +190,82 @@ await test('input',()=>{
   return {existing:pressure.usedTokens,threshold:pressure.thresholdTokens,projectedBefore:success.projectedBefore,projectedAfter:success.projectedAfter,sent:requests[0].pressure}
 })
 
+await test('initialAdmission',()=>{
+  const first=run('firstLarge','Analyze this large but fitting first user request. '+('The next application record is valid. '.repeat(1800))+'FIRST_UNANSWERED_END',{
+    model:'medium',commands:['/ctx-mod threshold 50%','/ctx-mod fallback off']})
+  assert.equal(final(first),'FIRST_INPUT_RETAINED')
+  assert.ok(first.rows.some(x=>x.kind==='initial-marker'&&x.intact),'first unanswered user input must not be swallowed')
+  assert.ok(!first.rows.some(x=>x.type==='compaction/summary'),'there is no answered history to replace')
+  const report=run('report','Inspect recorded initial admission decision.',{model:'medium',commands:['/ctx-mod json']})
+  const log=status(report).logs.find(x=>['no-change','skipped'].includes(x.phase)&&x.trigger==='pressure'&&x.projectedBefore>=x.thresholdTokens&&x.before<x.thresholdTokens&&!x.surfaceChanged)
+  assert.ok(log,'threshold crossed by first unanswered input must be auditable as a safe no-op')
+  return {projectedBefore:log.projectedBefore,threshold:log.thresholdTokens,firstInputIntact:true}
+})
+
+await test('dynamicEnvelope',()=>{
+  run('bookSeed','UTC timestamps are mandatory; read and book diagnostic work.',{model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  const next=run('dynamicEnvelope','Continue with the changed real host system and tools.',{model:'medium',commands:['/ctx-mod json'],allowTurnFailure:true})
+  const before=status(next)
+  assert.ok(before.usedTokens<before.thresholdTokens)
+  assert.equal(next.exit,0,'a recoverable newly admitted system/tool envelope must fit')
+  assert.equal(traceKind(next,'provider-overflow').length,0,'project pending envelope before provider dispatch')
+  const seen=next.rows.find(x=>x.kind==='dynamic-observed')
+  assert.ok(seen?.systemMarker&&seen.toolMarker&&seen.hasCheckpoint&&seen.req,'real provider saw both new declarations and preserved old requirement')
+  const confirm=run('report','Verify audit after changing the actual request envelope.',{model:'medium',commands:['/ctx-mod json']})
+  const log=status(confirm).logs.find(x=>x.phase==='success'&&x.trigger==='pressure')
+  assert.ok(log?.systemDeltaTokens>10000&&log.projectedBefore>=log.thresholdTokens&&log.projectedAfter<40000,'actual system contribution accounted in trigger')
+  return {existing:before.usedTokens,estimatedNewSystem:log.systemDeltaTokens,projectedBefore:log.projectedBefore,projectedAfter:log.projectedAfter,sent:traceKind(next,'request')[0].pressure}
+})
+
+await test('dynamicReserve',()=>{
+  run('bookSeed','UTC timestamps are mandatory; read and book diagnostic work.',{model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  const next=run('dynamicReserve','Same provider route now advertises a larger default completion cap.',{model:'medium',commands:['/ctx-mod json'],allowTurnFailure:true})
+  const before=status(next)
+  assert.equal(before.reservedOutputTokens,25000,'same-route adapter-owned default must be refreshed')
+  assert.equal(before.thresholdTokens,15000)
+  assert.ok(before.usedTokens>=before.thresholdTokens)
+  assert.equal(next.exit,0)
+  assert.equal(traceKind(next,'provider-overflow').length,0)
+  const seen=next.rows.find(x=>x.kind==='dynamic-observed')
+  const header=durable().findLast(e=>e.type==='request/header')?.data.header
+  assert.equal(header?.config.maxTokens,25000,'durable host envelope reflects adapter-owned current default')
+  assert.ok(seen?.maxTokens>=24000&&seen.hasCheckpoint&&seen.req,'actual fitted adapter cap is close to refreshed default, and the checkpoint exists')
+  return {configuredReserve:header.config.maxTokens,actualReserve:seen.maxTokens,threshold:before.thresholdTokens,before:before.usedTokens,sent:traceKind(next,'request')[0].pressure}
+})
+
+await test('lateCap',()=>{
+  run('bookSeed','UTC timestamps are mandatory; read and book diagnostic work.',{model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  const next=run('lateCap','Use the late middleware-requested large completion cap.',{model:'medium',commands:['/ctx-mod json'],allowTurnFailure:true})
+  const before=status(next),seen=next.rows.find(x=>x.kind==='dynamic-observed')
+  assert.ok(before.usedTokens<before.thresholdTokens,'old estimate initially assumes small default output')
+  assert.equal(next.exit,0)
+  const header=durable().findLast(e=>e.type==='request/header')?.data.header
+  assert.equal(header?.config.maxTokens,25000,'real DSH request middleware must have changed the configured cap')
+  assert.ok(seen?.hasCheckpoint&&seen.req&&seen.maxTokens>=24000,'plugin must preflight the actual late cap rather than silently accepting an unnecessarily fitted adapter cap, got '+JSON.stringify(seen))
+  return {oldThreshold:before.thresholdTokens,configuredCap:25000,adapterCap:seen.maxTokens,sent:traceKind(next,'request')[0].pressure}
+})
+
+await test('clippedOrder',()=>{
+  run('clipSeed','UTC timestamps are mandatory. '+('The next application record is valid. '.repeat(1200)),{
+    model:'medium',commands:['/ctx-mod fallback off','/ctx-mod threshold 95%']})
+  const flow=run('clipProbe','Continue work after an output-fitted-cap event.',{model:'medium',allowTurnFailure:true})
+  const events=durable(),cut=events.find(e=>e.type==='assistant/attempt'&&JSON.stringify(e.data).includes('PARTIAL_FITTED_OUTPUT')),
+        start=events.find(e=>e.type==='compaction/start')
+  const requests=traceKind(flow,'request').length
+  if(requests>1){
+    assert.ok(cut&&start&&cut.seq<start.seq,'non-failed discarded partial attempt must be durable BEFORE compaction/start')
+    assert.ok(events.some(e=>e.type==='compaction/end'&&!e.data.error),'resend must follow a real durable shrinking checkpoint')
+    assert.equal(final(flow),'CLIP_RECOVERED')
+  }else{
+    assert.ok(events.some(e=>e.type==='assistant/message'&&JSON.stringify(e.data).includes('PARTIAL_FITTED_OUTPUT')),'no safe retry must preserve partial model output')
+  }
+  sid=undefined
+  const empty=run('clipNoRange','No answered prior history.',{model:'medium',allowTurnFailure:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  assert.equal(traceKind(empty,'request').length,1,'zero safe range: no duplicate retry')
+  assert.ok(durable().some(e=>e.type==='assistant/message'&&JSON.stringify(e.data).includes('PARTIAL_FITTED_NO_RANGE')))
+  return {requests,discardedSeq:cut?.seq,compactionStartSeq:start?.seq,noRangePreserved:true}
+})
+
 await test('overflow',()=>{
   const flow=run('overflow','Read the two diagnostic files, then recover the first hidden marker exactly.',{model:'wide-but-rejects',commands:['/ctx-mod threshold 95%','/ctx-mod fallback off'],allowTurnFailure:true})
   assert.equal(flow.exit,0,'recoverable native tool overflow must not end the turn')
@@ -181,6 +279,35 @@ await test('overflow',()=>{
   const log=status(report).logs.filter(x=>x.strategy==='tool-result-prune'&&x.trigger==='context-overflow'&&x.phase==='success')
   assert.ok(log.length>=2&&log.every(x=>x.surfaceChanged&&x.after<x.before))
   return {prunes:flow.rows.filter(x=>x.type==='compaction/prune').length,providerOverflows:traceKind(flow,'provider-overflow').length,audit:log.map(x=>({before:x.before,after:x.after}))}
+})
+
+await test('routeRevoke',()=>{
+  run('noBookSeed','Read the build log without a ledger; use original route.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  const blocked=run('routeRevoke','Continue on a smaller selected route.',{model:'small',commands:['/ctx-mod fallback on','/ctx-mod threshold 12%'],allowTurnFailure:true})
+  const summary=blocked.rows.filter(x=>x.kind==='request'&&x.purpose==='compaction')
+  assert.ok(summary.length&&summary[0].model==='large','must actually dispatch old answering route summary')
+  assert.equal(command(blocked,'/ctx-mod fallback off')?.kind,'success','a human actually withdraws fallback during request')
+  assert.equal(summary.length,1,'withdrawal must fence stock summarizer internal alternate-route retry, observed '+summary.map(x=>x.model).join(','))
+  assert.ok(!blocked.rows.some(x=>x.type==='compaction/summary'||x.type==='compaction/end'&&!x.error),'no revoked summary checkpoint')
+  const report=run('report','Return to the previous model and preserve history.',{model:'large',commands:['/ctx-mod threshold 95%','/ctx-mod json']})
+  assert.equal(status(report).summaryFallback,false)
+  return {summaryRoutes:summary.map(x=>x.model),checkpointCommitted:false,withdrawn:true}
+})
+
+await test('overflowChain',()=>{
+  const flow=run('overflowChain','UTC timestamps are mandatory. '+('The next application record is valid. '.repeat(1200))+'LAST_USER_INPUT',{
+    model:'wide-but-rejects',commands:['/ctx-mod threshold 95%','/ctx-mod fallback off'],allowTurnFailure:true})
+  const rejects=traceKind(flow,'provider-overflow')
+  assert.ok(sample(flow,'chain-book').includes('#L'),'must genuinely book the historical user requirement before the oversized read')
+  assert.ok(rejects.length>=2,'must actually overflow again after pruning, observed '+JSON.stringify(rejects))
+  assert.equal(flow.exit,0,'bounded second recovery must compact old answered history when pruning alone insufficient')
+  assert.equal(final(flow),'CHAIN_RECOVERED')
+  const resumed=flow.rows.find(x=>x.kind==='chain-recovered')
+  assert.ok(resumed?.hasRequirement&&resumed.hasNext&&resumed.hasUnreadTool,'checkpoint must preserve requirements and unread tool response')
+  assert.equal(flow.rows.filter(x=>x.type==='compaction/prune').length,1)
+  assert.ok(flow.rows.some(x=>x.type==='compaction/end'&&!x.error),'must use actual host template checkpoint after insufficient pruning')
+  assert.equal(flow.rows.filter(x=>x.kind==='request'&&x.purpose!=='conversation').length,0)
+  return {overflows:rejects.map(x=>x.pressure),prunes:1,deterministicCheckpoint:true}
 })
 
 await test('crash',()=>{
@@ -216,6 +343,21 @@ await test('backoff',()=>{
   return {ordinary:repeat.rows.filter(x=>x.kind==='request'&&x.purpose==='conversation').length,auxiliary:calls,withdrawnFallbackRequests:revCalls,withdrawnFallbackCommitted:false}
 })
 
+await test('restartBackoff',()=>{
+  run('noBookSeed','Read and retain a log with no active ledger yet.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  const first=run('report','Attempt the explicitly enabled fallback; provider permanently refuses.',{commands:['/ctx-mod fallback on','/ctx-mod threshold 7.5%']})
+  const request=first.rows.find(x=>x.kind==='request'&&x.purpose==='compaction')
+  assert.ok(request,'first real summary attempt is required')
+  const again=run('report','Continue this same session immediately in a new DSH process.',{commands:['/ctx-mod json']})
+  const before=status(again),ordinary=again.rows.find(x=>x.kind==='request'&&x.purpose==='conversation')
+  assert.ok(before.summaryFallback&&before.usedTokens>=before.thresholdTokens&&ordinary)
+  const elapsed=ordinary.at-request.at
+  assert.ok(elapsed<10000,'the second process must be inside the actual 10s initial retry cooldown; got '+elapsed+'ms')
+  const repeated=again.rows.filter(x=>x.kind==='request'&&x.purpose==='compaction')
+  assert.equal(repeated.length,0,'same stale ledger/routing/settings across immediate restart must not reset paid-summary backoff')
+  return {firstAuxiliary:1,restartedAuxiliary:0,elapsedMs:elapsed}
+})
+
 await test('emergency',()=>{
   const seed=run('emergencySeed','UTC timestamps are mandatory; inspect the diagnostic but leave the ledger empty.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
   assert.ok(sample(seed,'model-emergency-probe').length,'the model-only invalid action must settle')
@@ -242,6 +384,79 @@ await test('emergency',()=>{
   return {originalSeq:read.seq,before:log.before,after:log.after}
 })
 
+await test('ptcCrash',()=>{
+  const killed=run('ptcCrash','UTC timestamps are mandatory; preserve diagnostic work and then implement the fixture.',{
+    ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off'],expectedKill:true})
+  const fault=killed.rows.find(x=>x.kind==='kill-after-ptc-write-before-settle')
+  assert.ok(fault?.flushConfirmed&&fault.physicalWrite,'actual write happened before logged nested settlement')
+  const old=durable(),start=old.find(e=>e.type==='tool/ptc-dispatch-start'&&e.data.subCallId===fault.subCallId)
+  assert.ok(start&&!old.some(e=>e.type==='tool/ptc-dispatch'&&e.data.subCallId===fault.subCallId),'durable start exists but no settle event survived')
+  assert.equal(readFileSync(join(work,'ptc-crash.js'),'utf8'),"export const interruptedWrite = 'PTC_CRASH_ACTUAL_WRITE';\n")
+  const recovery=run('ptcCrashRecover','Verify any interrupted physical write, bring the ledger up to date.',{
+    ptc:true,commands:['/compact','/ctx-mod json'],allowCommandFailure:['/compact'],extra:{startSeq:start.seq}})
+  const uncertain=sample(recovery,'ptc-uncertain-search')
+  assert.ok(uncertain.includes('#'+start.seq)&&/未确认|未结算|错误/.test(uncertain),'uncertain write start must remain searchable and explicitly not success')
+  assert.ok(sample(recovery,'ptc-uncertain-input').includes('PTC_CRASH_ACTUAL_WRITE'),'exact dispatched input must survive without claiming completion')
+  // If a safe older prefix was compacted while retaining the interrupted tool
+  // group, that is allowed. Never shadow the root assistant call before reread.
+  const rootCall=old.find(e=>e.type==='assistant/message'&&e.data.message.content.some(b=>b.type==='tool-call'&&b.id===start.data.rootCallId))
+  for(const e of recovery.rows.filter(x=>x.type==='compaction/summary'))assert.ok(!rootCall||!e.shadowed?.includes(rootCall.seq),'uncertain tool group must stay visible until verified')
+  assert.ok(sample(recovery,'ptc-crash-rebook').includes('#L'),'actual reread and rebooking should recover from interrupted nested write')
+  const resume=run('ptcCrashResume','Continue after reconciling interrupted write.',{ptc:true,commands:['/compact','/ctx-mod json'],extra:{startSeq:start.seq}})
+  assert.ok(resume.rows.some(x=>x.kind==='recovered-ptc-checkpoint'&&x.req&&(x.record||x.indexed)),'fresh handoff preserves requirement and either anchor or exact ledger index')
+  assert.ok(sample(resume,'ptc-anchor-recovered').includes("export const interruptedWrite = 'PTC_CRASH_ACTUAL_WRITE';"),'bounded handoff may omit inline snippet but exact verified anchor must be recoverable from ledger')
+  assert.ok(sample(resume,'ptc-uncertain-recovered').includes('PTC_CRASH_ACTUAL_WRITE'))
+  return {startSeq:start.seq,settledBeforeKill:false,physicalWrite:true,verifiedAfterReread:true}
+})
+
+await test('reusedId',()=>{
+  const aMarker='REUSED_ID_SESSION_TOOL_A',bMarker='REUSED_ID_SESSION_TOOL_B'
+  writeFileSync(join(work,'reuse-a.log'),aMarker+'\n')
+  writeFileSync(join(work,'reuse-b.log'),bMarker+'\n')
+  const a=run('reusedId','Read distinct file A and recover original result.',{commands:['/ctx-mod threshold 95%','/ctx-mod fallback off'],extra:{file:'reuse-a.log',marker:aMarker}})
+  const b=run('reusedId','Read distinct file B with the same provider-issued call ID in another settled turn.',{extra:{file:'reuse-b.log',marker:bMarker}})
+  const events=durable()
+  const reads=events.filter(e=>e.type==='tool/result'&&e.data.message.content.some(v=>v.type==='text'&&(v.text.includes(aMarker)||v.text.includes(bMarker))))
+  const callId='fixture-reusedId-deliberately-fixed-1'
+  const actual=reads.filter(e=>e.data.message.source?.callId===callId)
+  assert.equal(actual.length,2,'actual official DSH must accept and log two successful distinct tool executions sharing a provider call ID')
+  assert.ok(sample(a,'reuse-raw').includes(aMarker),'first original must be indexed')
+  assert.ok(sample(b,'reuse-raw').includes(bMarker),'second invocation must not poison the host transcript projection')
+  return {callId,actualSourceSeqs:actual.map(x=>x.seq),separateOriginals:true}
+})
+
+await test('reusedPtcId',()=>{
+  const aMarker='REUSED_PTC_SUBCALL_A',bMarker='REUSED_PTC_SUBCALL_B'
+  writeFileSync(join(work,'reuse-p-a.log'),aMarker+'\n');writeFileSync(join(work,'reuse-p-b.log'),bMarker+'\n')
+  const a=run('reusedPtcId','Read distinct file A through real PTC.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off'],extra:{file:'reuse-p-a.log',marker:aMarker}})
+  const b=run('reusedPtcId','Read distinct file B through the same provider-issued root call ID in a later turn.',{ptc:true,extra:{file:'reuse-p-b.log',marker:bMarker}})
+  const events=durable(),rootId='fixture-reusedPtcId-deliberately-fixed-1'
+  const actual=events.filter(e=>e.type==='tool/ptc-dispatch'&&e.data.rootCallId===rootId&&e.data.name==='read'&&!e.data.isError)
+  assert.equal(actual.length,2,'official DSH accepts and separately settles two roots sharing a provider call ID')
+  assert.equal(actual[0].data.subCallId,actual[1].data.subCallId,'actual PTC child identifier reused as derived root identity')
+  assert.ok(sample(a,'reuse-raw').includes(aMarker),'first PTC original must be indexed')
+  assert.ok(sample(b,'reuse-raw').includes(bMarker),'second nested invocation must not poison transcript projection')
+  return {rootId,subCallId:actual[0].data.subCallId,actualSourceSeqs:actual.map(e=>e.seq),separateOriginals:true}
+})
+
+await test('unicodeAlias',()=>{
+  const seed=run('unicodeSeed','UTC timestamps are mandatory; record a synthetic exact-text observation and diagnostic.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  assert.ok(sample(seed,'unicode-book').includes('#L'))
+  const source=durable().find(e=>e.type==='tool/ptc-dispatch'&&e.data.name==='fixture_echo'&&!e.data.isError)
+  assert.ok(source)
+  const expected=source.data.content.filter(b=>b.type==='text').map(b=>b.text).join('\n'),raw=JSON.stringify(source.data.content)
+  assert.ok(expected.includes('ALIAS_MARKER')&&expected.includes('  spaces  '))
+  // Switch to native tools after PTC seeding. This avoids conflating original
+  // DSH source bytes with the PTC program's display formatting of a string.
+  const resumed=run('unicodeResume','Recover both the raw blocks and exact text of the earlier PTC tool.',{
+    commands:['/compact','/ctx-mod json'],extra:{readSeq:source.seq}})
+  assert.ok(sample(resumed,'unicode-search').includes('#'+source.seq))
+  const body=s=>s.slice(s.indexOf('\n')+1)
+  assert.equal(body(sample(resumed,'unicode-raw')),raw,'raw blocks must match the authoritative host event exactly')
+  assert.equal(body(sample(resumed,'unicode-text')),expected,'text field must preserve authoritative DSH UTF-16 including isolated surrogates/NUL if present')
+  return {originalSeq:source.seq,utf16Length:expected.length,hostPreservedIsolatedHigh:expected.includes('\ud800'),hostPreservedIsolatedLow:expected.includes('\udc00'),nulPreserved:expected.includes('\u0000')}
+})
+
 await test('worker',()=>{
   const seed=run('workerSeed','UTC timestamps are mandatory; collect many small observations and book diagnostic work.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
   const events=durable().filter(e=>Number.isSafeInteger(e.seq))
@@ -258,6 +473,61 @@ await test('worker',()=>{
   assert.ok(sample(resumed,'worker-original').includes('WORKER_ORIGINAL_α: preserve  both  spaces'))
   assert.equal(resumed.rows.filter(x=>x.kind==='request'&&x.purpose!=='conversation').length,0)
   return {hostEvents:events.length,settledPtcCalls:nested.length,workerThreads:attestation.workerThreads,originalSeq:original.seq}
+})
+
+await test('parallelLarge',async()=>{
+  const prev=process.env.DSH_TEST_PREVIOUS_TARBALL?resolve(process.env.DSH_TEST_PREVIOUS_TARBALL):null
+  env.DSH_CTX_MOD_HOME=join(lab,'parallel-state')
+  let former=null
+  if(prev)former=install(prev,'parallel-old')
+  const seed=run('workerSeed','UTC timestamps are mandatory; gather many observations and book work.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback off']})
+  const before=durable().filter(e=>Number.isSafeInteger(e.seq)),nested=before.filter(e=>e.type==='tool/ptc-dispatch'&&e.data.name==='fixture_echo'&&!e.data.isError)
+  assert.ok(before.length>8192&&nested.length===4200&&sample(seed,'worker-book').includes('#L'))
+  const aOriginal=nested.find(e=>e.data.arguments.value==='WORKER_ORIGINAL_α: preserve  both  spaces')
+  assert.ok(aOriginal)
+  let oldAudit=null
+  if(prev){
+    const old=run('workerResume','Create a real old-format large-session checkpoint.',{ptc:true,commands:['/compact','/ctx-mod json'],extra:{readSeq:aOriginal.seq}})
+    oldAudit=status(old).logs.find(x=>x.phase==='success'&&x.hostCompactionId)
+    assert.ok(oldAudit&&sample(old,'worker-original').includes('WORKER_ORIGINAL_α'))
+    install(tgz,'parallel-upgraded')
+    const upgraded=run('migrationLargeReport','Continue the actual large historical Session after package update.',{
+      ptc:true,commands:['/ctx-mod json','/ctx-mod threshold 95%','/ctx-mod fallback off'],extra:{readSeq:aOriginal.seq}})
+    assert.ok(status(upgraded).logs.some(x=>['success','recovered'].includes(x.phase)&&x.hostCompactionId===oldAudit.hostCompactionId))
+    assert.ok(sample(upgraded,'large-migrated-original').includes('WORKER_ORIGINAL_α: preserve  both  spaces'))
+    assert.ok(sample(upgraded,'large-migrated-ledger').includes('Timestamp parser')&&sample(upgraded,'large-migrated-book').includes('#L'))
+  }
+  const sidA=sid;sid=undefined
+  const bMarker='CONCURRENT_B_ONLY_β: exact  separate  record'
+  writeFileSync(join(work,'parallel-b.log'),bMarker+'\n'+('Independent session B compiler diagnostic fixture.\n'.repeat(900)))
+  const bSeed=run('parallelSeed','Collect the separate session B diagnostic.',{ptc:true,commands:['/ctx-mod threshold 95%','/ctx-mod fallback on']})
+  const bOriginal=bSeed.rows.find(x=>x.type==='tool/ptc-dispatch'&&x.name==='read'&&x.args?.file_path==='parallel-b.log')
+  assert.ok(bOriginal&&sample(bSeed,'parallel-book').includes('#L'))
+  const sidB=sid
+  const barrierDir=join(work,'peer-barrier');mkdirSync(barrierDir,{recursive:true})
+  patch('large',true)
+  const [a,b]=await Promise.all([
+    parallelRun('workerResume','Compact session A independently and retrieve its archived record.',sidA,{readSeq:aOriginal.seq,otherMarker:'CONCURRENT_B_ONLY_β',barrierDir,peer:'parallelResume'}),
+    parallelRun('parallelResume','Compact session B independently and retrieve its archived record.',sidB,{readSeq:bOriginal.seq,otherMarker:'WORKER_ORIGINAL_α',barrierDir,peer:'workerResume'})
+  ])
+  const worker=a.rows.find(x=>x.kind==='worker-checkpoint')
+  assert.ok(worker?.workerThreads>=1&&worker.req&&worker.next)
+  assert.ok(sample(a,'worker-original').includes('WORKER_ORIGINAL_α: preserve  both  spaces'))
+  assert.ok(sample(b,'parallel-own-original').includes(bMarker))
+  assert.ok(sample(a,'parallel-isolation').includes('无匹配')&&sample(b,'parallel-isolation').includes('无匹配'),'zero cross-session history leakage')
+  assert.equal(status(a).summaryFallback,false);assert.equal(status(b).summaryFallback,true)
+  assert.ok([a,b].every(r=>r.rows.some(e=>e.type==='compaction/end'&&!e.error)))
+  assert.equal([...a.rows,...b.rows].filter(e=>e.kind==='request'&&e.purpose!=='conversation').length,0)
+  const starts=[a,b].map(r=>r.rows.find(x=>x.type==='compaction/start')?.at),ends=[a,b].map(r=>r.rows.find(x=>x.type==='compaction/end'&&!x.error)?.at)
+  const barriers=[a,b].map(r=>r.rows.find(x=>x.kind==='parallel-barrier')?.at),last=[a,b].map(r=>r.rows.at(-1)?.at)
+  assert.ok(Math.abs(barriers[0]-barriers[1])<500&&Math.max(...starts)<Math.min(...last),
+    'two independently running host processes must execute their native compactions while their peer is also active')
+  // Relative scheduler and SQLite admission can serialize short transaction
+  // brackets. Report measured overlap honestly instead of inventing/forcing it;
+  // the startup barrier and full activity windows prove concurrent host use.
+  return {hostEvents:before.length,workerThreads:worker.workerThreads,sessionAOriginal:aOriginal.seq,sessionBOriginal:bOriginal.seq,
+    actualCompactionOverlapMs:Math.max(0,Math.min(...ends)-Math.max(...starts)),compactionStartGapMs:Math.abs(starts[0]-starts[1]),
+    peerActiveDuringCompaction:true,migrationFrom:former?.version??null,oldAuditPreserved:prev?!!oldAudit:null,isolated:true}
 })
 
 await test('migration',()=>{

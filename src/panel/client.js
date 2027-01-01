@@ -35,7 +35,17 @@ window.__ModuleLoader__.load({
       savedFallback:'Fallback preference saved for this Session.', mutationFailed:'Operation failed or its outcome could not be confirmed. Check host logs and settings below before retrying.',
       statusFailed:'Could not read current status. Refresh to enable controls.', writeRunning:'An operation is in progress; wait for its host response.',
       readOnly:'Status can be viewed but settings and compaction cannot be changed.',
+      archiveChanged:'The archive file identity changed. Cached state was cleared. Stop DSH, check which archive should be used, then restart the host.',
       staleRoute:'The model or settings changed. Refreshing the effective value…',
+      auditLatest:'Latest events', auditOlder:'Older events', auditPrevious:'Newer page', auditPage:'Audit page', auditLoading:'Reading audit page…', auditReadFailed:'Unable to read audit page.',
+      fallbackYes:'Confirm', exportYes:'Download', auditExport:'Download displayed audit events', auditExportConfirm:'Download only the event metadata shown on this page? Errors can contain local paths or sensitive text. Review before sharing. No conversation history or account keys are intentionally included.', auditExported:'Audit page download requested.', auditExportFailed:'Could not download this page.', auditNoOlder:'No older events on this page.',
+      auditAttempt:'Attempt', auditModel:'Model / policy at execution', auditStrategy:'Strategy', auditReduction:'Estimated reduction',
+      measurement:'Host measurement', source:'Projection basis', systemDelta:'System prompt delta', hostEstimate:'Host estimate, not provider billing',
+      'projection.current-surface':'Current retained context only (not future queued input)', 'projection.idle-surface':'Idle retained context', 'projection.next-step-captured':'Captured upcoming request', 'projection.last-envelope-plus-admission':'Last known request envelope plus admitted input',
+      'phase.host-start':'Host transaction started','phase.skipped':'Skipped','phase.archive-conflict':'Archive conflict','phase.archive-unavailable':'Archive unavailable','phase.unverified-success':'Unverified success',
+      'trigger.clipped-output':'Clipped model output','trigger.integrity':'Archive integrity','trigger.explicit-region':'Host manual region','trigger.model':'Model request','trigger.user':'User request',
+      'strategy.template':'Deterministic checkpoint','strategy.tool-result-prune':'Tool output pruning','strategy.host-llm-plus-index':'Opt-in model fallback plus index','strategy.emergency-index':'User-confirmed emergency index','strategy.policy':'Pressure policy','strategy.backoff':'Retry backoff',
+
     }
     const zh = {
       intro: '免摘要的上下文压缩', heading: '上下文压缩', session: '查看会话', pick: '请选择会话',
@@ -60,7 +70,17 @@ window.__ModuleLoader__.load({
       savedFallback:'本会话回退设置已保存。', mutationFailed:'操作失败或结果未能确认。请先查看下方宿主设置及日志，再决定是否重试。',
       statusFailed:'无法读取当前状态；请刷新后操作。', writeRunning:'有操作正在执行，请等待宿主响应。',
       readOnly:'可查看状态，但不能调整设置或压缩。',
+      archiveChanged:'档案文件身份发生变化，已清除缓存。请停止 DSH，确认应使用的档案，再重启宿主。',
       staleRoute:'模型或设置变更，正在重新确认生效值…',
+      auditLatest:'最新记录', auditOlder:'更早的记录', auditPrevious:'上一页（较新）', auditPage:'审计页', auditLoading:'正在读取审计记录…', auditReadFailed:'无法读取审计页。',
+      fallbackYes:'确认开启', exportYes:'确认下载', auditExport:'下载当前页审计记录', auditExportConfirm:'仅下载本页显示的事件元数据？报错可能含本机路径或敏感文本，分享前请检查。不会有意包含对话原文或账户密钥。', auditExported:'已请求下载当前审计页。', auditExportFailed:'无法下载当前页。', auditNoOlder:'没有更早的记录。',
+      auditAttempt:'压缩编号', auditModel:'执行时模型和策略', auditStrategy:'压缩方法', auditReduction:'估算节省',
+      measurement:'测量方式', source:'预计依据', systemDelta:'系统提示增量', hostEstimate:'宿主估算，不是供应商账单',
+      'projection.current-surface':'当前保留上下文（不含未来排队输入）', 'projection.idle-surface':'空闲时保留上下文', 'projection.next-step-captured':'已捕获的下一次请求', 'projection.last-envelope-plus-admission':'上次已知请求结构加本次接纳输入',
+      'phase.host-start':'宿主事务开始','phase.skipped':'跳过','phase.archive-conflict':'档案冲突','phase.archive-unavailable':'档案不可用','phase.unverified-success':'成功记录未获核实',
+      'trigger.clipped-output':'模型输出截断','trigger.integrity':'档案完整性','trigger.explicit-region':'宿主手动范围','trigger.model':'模型申请','trigger.user':'用户请求',
+      'strategy.template':'确定性交接','strategy.tool-result-prune':'工具输出裁剪','strategy.host-llm-plus-index':'已授权模型摘要及检索索引','strategy.emergency-index':'用户确认的保底索引','strategy.policy':'压力策略','strategy.backoff':'重试退避',
+
     }
 
     function percent(text) {
@@ -69,24 +89,40 @@ window.__ModuleLoader__.load({
       const n = Number(text)
       return Number.isFinite(n) && n >= 5 && n <= 95 ? n : null
     }
+    const draftPercent=ratio=>Number((100*ratio).toFixed(4))
     const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
     const count=v=>Number.isSafeInteger(v)&&v>=0
     const maybeCount=v=>v==null||count(v)
     const maybeString=v=>v==null||typeof v==='string'
+    const validEvent=e=>record(e)&&typeof e.phase==='string'&&
+      maybeString(e.trigger)&&maybeString(e.attempt)&&maybeString(e.reason)&&maybeString(e.strategy)&&
+      maybeString(e.provider)&&maybeString(e.model)&&maybeString(e.projectionSource)&&maybeString(e.measurement)&&
+      maybeCount(e.before)&&maybeCount(e.after)&&maybeCount(e.windowTokens)&&maybeCount(e.thresholdTokens)&&
+      maybeCount(e.projectedBefore)&&maybeCount(e.projectedAfter)&&maybeCount(e.admissionTokens)&&maybeCount(e.systemDeltaTokens)&&
+      ((typeof e.timestamp==='string'||typeof e.timestamp==='number')&&Number.isFinite(new Date(e.timestamp).getTime()))
+    const cursor=v=>Number.isSafeInteger(v)&&v>0
+    function validatePage(p,beforeId) {
+      if(!record(p)||!Array.isArray(p.rows)||p.rows.length>20||typeof p.hasMore!=='boolean'||
+        p.rows.some((e,i)=>!validEvent(e)||!cursor(e.auditId)||(i>0&&p.rows[i-1].auditId<=e.auditId)||(beforeId!=null&&e.auditId>=beforeId))||
+        (p.integrityNotice!=null&&!validEvent(p.integrityNotice))||
+        (p.hasMore?(!cursor(p.nextBeforeId)||p.rows.at(-1)?.auditId!==p.nextBeforeId):p.nextBeforeId!==null))throw Error('Invalid audit page')
+      return p
+    }
+    const restricted=e=>['ctxModPanel/owner-only','remote-access/denied','permission_denied','forbidden','ctxModPanel/inactive','ctxModPanel/closed','ctxModPanel/not-ctx','ctxModPanel/archive-changed'].includes(e?.code)
+    function parseJSON(text) {
+      if(typeof text!=='string'||text.length>512*1024)throw Error('Response unavailable or too large')
+      return JSON.parse(text)
+    }
     function status(text, invalid) {
       let v
       try {
-        if(typeof text!=='string'||text.length>128*1024)throw Error()
-        v=JSON.parse(text)
+        v=parseJSON(text)
         if(!record(v)||v.version!==1||!Number.isFinite(v.thresholdRatio)||
           v.thresholdRatio<0.05||v.thresholdRatio>0.95||typeof v.summaryFallback!=='boolean'||
-          !maybeString(v.provider)||!maybeString(v.model)||!maybeString(v.reason)||
+          !maybeString(v.provider)||!maybeString(v.model)||!maybeString(v.reason)||!maybeString(v.projectionSource)||!maybeString(v.measurement)||
           !maybeCount(v.windowTokens)||!maybeCount(v.thresholdTokens)||!maybeCount(v.reservedOutputTokens)||
-          !count(v.usedTokens)||!maybeCount(v.projectedTokens)||!maybeCount(v.admissionTokens)||!Array.isArray(v.logs)||v.logs.length>40)throw Error()
-        if(v.logs.some(e=>!record(e)||typeof e.phase!=='string'||
-          !maybeString(e.trigger)||!maybeString(e.attempt)||!maybeString(e.reason)||
-          !maybeCount(e.before)||!maybeCount(e.after)||
-          !((typeof e.timestamp==='string'||typeof e.timestamp==='number')&&Number.isFinite(new Date(e.timestamp).getTime()))))throw Error()
+          !count(v.usedTokens)||!maybeCount(v.projectedTokens)||!maybeCount(v.admissionTokens)||!maybeCount(v.systemDeltaTokens))throw Error()
+        validatePage(v.auditPage)
       } catch { throw new Error(invalid) }
       return v
     }
@@ -99,6 +135,15 @@ window.__ModuleLoader__.load({
         return v
       })}],cancellation:{parameter:'signal'},
       result:codec('string',v=>{if(typeof v!=='string')throw Error('Invalid status');return v}),
+    }
+    const logsDescriptor={...descriptor,id:pkg+'#ctxModPanel/readLogs',method:'readLogs',
+      parameters:[...descriptor.parameters,{name:'beforeId',wire:'beforeId',source:'json',codec:codec('AuditCursor',v=>{
+        if(!cursor(v))throw Error('Invalid audit cursor');return v
+      })}]}
+    async function readLogs(remote,id,beforeId,signal) {
+      const rpc=await remote.readLogs(id,beforeId,signal)
+      if(!rpc?.ok)throw Object.assign(Error([rpc?.error?.code,rpc?.error?.message].filter(Boolean).join(': ')||'Audit page unavailable'),{code:rpc?.error?.code})
+      return validatePage(parseJSON(rpc.value),beforeId)
     }
     async function readStatus(remote,id,signal) {
       const rpc=await remote.read(id,signal)
@@ -121,25 +166,56 @@ window.__ModuleLoader__.load({
     const section = { display:'grid', gap:12, marginBlock:'1rem' }
     const row = { display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }
     const field = { margin:0, display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(130px,1fr))', gap:10 }
-    const td = { textAlign:'start', padding:'6px 8px', verticalAlign:'top', whiteSpace:'nowrap' }
+    // The native settings drawer is narrow: keep one event per wrapping cell,
+    // not six rigid table columns that squeeze Chinese reasons to one glyph.
+    const td = { textAlign:'start', padding:'10px 8px', verticalAlign:'top', overflowWrap:'anywhere', borderBlockEnd:'1px solid var(--border, currentColor)' }
+    function exportPage(audit) {
+      if(typeof document==='undefined'||typeof Blob==='undefined'||typeof URL==='undefined'||typeof URL.createObjectURL!=='function')throw Error('Local browser download unavailable')
+      const body=JSON.stringify({format:'dsh-ctx-mod/audit-page-v1',exportedAt:new Date().toISOString(),...audit},null,2)+'\n'
+      const url=URL.createObjectURL(new Blob([body],{type:'application/json'}))
+      const a=document.createElement('a');a.href=url;a.download='dsh-ctx-audit-page.json'
+      document.body.appendChild(a)
+      try{a.click()}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+    }
 
     const idleModel = {getSnapshot:()=>undefined, subscribe:()=>()=>{}}
-    function SessionCard({ id, useSessionAccess, read, perform, writeBusy, epoch, modelSource, t }) {
+    function SessionCard({ id, useSessionAccess, read, readOlder, perform, writeBusy, epoch, modelSource, t }) {
       const source = modelSource(id) || idleModel
       const selection = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
       const selectedModel = selection?.next || selection?.lastUsed
       const modelKey = JSON.stringify([selectedModel?.provider, selectedModel?.model, selectedModel?.reasoningEffort])
       const allowed = useSessionAccess(id, 'ctxModPanel/read')
       const writable = useSessionAccess(id, 'commands/execute')
+      const canReadOlder = useSessionAccess(id, 'ctxModPanel/readLogs')
       const [data, setData] = useState(null), [sample, setSample] = useState(null), [value, setValue] = useState('')
       const [reading, setReading] = useState(false), [readError, setReadError] = useState('')
       const [opError, setOpError] = useState(''), [notice, setNotice] = useState('')
       const [confirm, setConfirm] = useState(null)
+      const [older,setOlder]=useState(null),[paging,setPaging]=useState(false),[pageError,setPageError]=useState('')
+      const pageQuery=useRef({generation:0,controller:null}),pageAllowed=useRef(allowed&&canReadOlder)
+      pageAllowed.current=allowed&&canReadOlder
+      function cancelPage(){++pageQuery.current.generation;pageQuery.current.controller?.abort();pageQuery.current.controller=null}
+      function latestPage(){cancelPage();setOlder(null);setPageError('');setPaging(false);setConfirm(null)}
+      async function loadPage(cursors) {
+        if(!pageAllowed.current||paging||!cursors.length)return
+        cancelPage();const ticket=pageQuery.current.generation, controller=new AbortController()
+        pageQuery.current.controller=controller
+        setPaging(true);setPageError('');setConfirm(null)
+        try {
+          const page=await readOlder(id,cursors.at(-1),controller.signal)
+          if(ticket===pageQuery.current.generation&&pageAllowed.current&&alive.current)setOlder({page,cursors})
+        }catch(e){if(ticket===pageQuery.current.generation&&pageAllowed.current&&alive.current){
+          if(restricted(e)){latestPage();setData(null);setSample(null);setValue('');setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):String(e?.message||e))}
+          setPageError(String(e?.message||e))
+        }}
+        finally {if(ticket===pageQuery.current.generation&&alive.current)setPaging(false)}
+      }
+
       const query=useRef({generation:0,controller:null}), alive=useRef(false), permitted=useRef(allowed)
       permitted.current=allowed
       const current=useRef({modelKey,epoch});current.current={modelKey,epoch}
-      const edited=!!data&&(percent(value)===null||Math.abs(percent(value)-data.thresholdRatio*100)>1e-8)
-      const polling=useRef(false);polling.current=!reading&&!writeBusy&&!edited&&!confirm
+      const edited=!!data&&(percent(value)===null||percent(value)!==draftPercent(data.thresholdRatio))
+      const polling=useRef(false);polling.current=!reading&&!writeBusy&&!edited&&!confirm&&!paging
       // Refresh only a visible, idle card; do not overwrite someone's draft.
       // A manual/status refresh is still available, and writes compare the host
       // value atomically to avoid losing another browser's accepted settings.
@@ -151,7 +227,7 @@ window.__ModuleLoader__.load({
         return()=>clearInterval(timer)
       },[id,allowed])
       function cancelRead(){++query.current.generation;query.current.controller?.abort();query.current.controller=null}
-      useEffect(()=>{alive.current=true;return()=>{alive.current=false;cancelRead()}},[])
+      useEffect(()=>{alive.current=true;return()=>{alive.current=false;cancelRead();cancelPage()}},[])
       async function refresh() {
         if(!permitted.current||!alive.current)return
         cancelRead()
@@ -162,10 +238,14 @@ window.__ModuleLoader__.load({
         try {
           const next=status(await read(id,controller.signal),t('missing'))
           if(query.current.generation!==token||!permitted.current||!alive.current)return
-          setData(next);setSample({...stamp,at:typeof next.measuredAt==='number'&&Number.isFinite(next.measuredAt)?next.measuredAt:new Date().toISOString()});setValue(String(Number((100*next.thresholdRatio).toFixed(4))))
+          setData(next);setSample({...stamp,at:typeof next.measuredAt==='number'&&Number.isFinite(next.measuredAt)?next.measuredAt:new Date().toISOString()});setValue(String(draftPercent(next.thresholdRatio)))
         } catch(e) {
-          if(query.current.generation===token&&alive.current&&permitted.current)
-            setReadError(e?.code==='ctxModPanel/not-ctx'?t('notCtx'): ['ctxModPanel/inactive','ctxModPanel/closed'].includes(e?.code)?t('inactive'):String(e?.message||e))
+          if(query.current.generation===token&&alive.current&&permitted.current){
+            // Owner gate can still reject even when a cached/general resource
+            // grant says allowed. Never leave prior owner data visible.
+            if(restricted(e)){latestPage();setData(null);setSample(null);setValue('')}
+            setReadError(e?.code==='ctxModPanel/archive-changed'?t('archiveChanged'):e?.code==='ctxModPanel/not-ctx'?t('notCtx'): ['ctxModPanel/inactive','ctxModPanel/closed'].includes(e?.code)?t('inactive'):String(e?.message||e))
+          }
         } finally {
           if(query.current.generation===token&&alive.current)setReading(false)
         }
@@ -176,6 +256,7 @@ window.__ModuleLoader__.load({
         else {setData(null);setSample(null);setValue('');setReadError('');setOpError('');setNotice('');setConfirm(null);setReading(false)}
         return()=>{active=false;cancelRead()}
       },[id,allowed,modelKey,epoch])
+      useEffect(()=>{if(!allowed||!canReadOlder)latestPage();return cancelPage},[id,allowed,canReadOlder])
       // Reads may be invalidated by model selection or permissions; accepted
       // writes may not. The controller above this card holds a separate global
       // mutation lock and bumps epoch at settlement. This also refreshes the
@@ -184,10 +265,10 @@ window.__ModuleLoader__.load({
       const controls=allowed&&writable&&fresh&&!reading&&!writeBusy
       async function action(line, label) {
         if(!controls)return
-        setConfirm(null);setOpError('');setNotice('')
+        latestPage();setOpError('');setNotice('')
         try{
           const result=await perform(id,line)
-          if(alive.current&&permitted.current)setNotice(label+(result&&line==='/ctx-mod compact'?' '+result:''))
+          if(alive.current&&permitted.current)setNotice(label+(result&&line.startsWith('/ctx-mod compact')?' '+result:''))
         }catch(e){
           if(alive.current&&permitted.current)setOpError(String(e?.message||e))
         }
@@ -198,18 +279,37 @@ window.__ModuleLoader__.load({
       const n = percent(value)
       const shown = number => Number.isFinite(number) ? num(number) + ' ' + t('tokens') : t('unknown')
       const pair = (key, v) => h('div', {key}, h('dt', null, t(key)), h('dd', {style:{margin:0,fontWeight:600}}, v))
-      const logs = (data?.logs || []).slice(-40).slice().sort((a,b) => new Date(b.timestamp)-new Date(a.timestamp))
+      const auditPage=(canReadOlder&&older?.page)||data?.auditPage
+      const logs = auditPage?.rows||[]
+      const integrityNotice=data?.auditPage?.integrityNotice||auditPage?.integrityNotice
       const logLabel = (type, value) => {
         const key = type+'.'+value
         return Object.hasOwn(en,key) ? t(key) : String(value ?? '—')
       }
-      const logRows = logs.map((e, i) => h('tr', {key:String(e.attempt ?? '')+'-'+i},
-        h('td',{style:td},time(e.timestamp)),h('td',{style:td},logLabel('trigger',e.trigger)),
-        h('td',{style:td},logLabel('phase',e.phase)), h('td',{style:td},num(e.before)), h('td',{style:td},num(e.after)),
-        h('td',{style:{...td,whiteSpace:'normal',overflowWrap:'anywhere'}},
-          e.reason ? String(e.reason) : '—',
-          h('details',null,h('summary',null,t('more')),h('pre',{style:{whiteSpace:'pre-wrap'}},JSON.stringify(e,null,2))))))
-      return h('div', {'aria-busy':reading||writeBusy, style:section},
+      const item=(key,v)=>h('span',{key},t(key)+': '+v)
+      // An already loaded older page may predate an integrity warning from
+      // the newest status. Do not present its past success as freshly verified.
+      const logRows = logs.map(e => {
+        const staleSuccess=!!integrityNotice&&e.phase==='success'
+        return h('tr', {key:e.auditId},h('td',{style:td},
+        h('div',{style:row},h('time',{dateTime:new Date(e.timestamp).toISOString()},time(e.timestamp)),
+          h('strong',null,logLabel('trigger',e.trigger)),h('strong',null,logLabel('phase',staleSuccess?'unverified-success':e.phase))),
+        h('div',{style:row},item('before',num(e.before)),item('after',num(staleSuccess?null:e.after)),
+          !staleSuccess&&count(e.before)&&count(e.after)&&e.before>e.after&&item('auditReduction',num(e.before-e.after)+' '+t('tokens'))),
+        (e.provider||e.model||e.thresholdTokens!=null||e.windowTokens!=null)&&h('small',null,
+          t('auditModel')+': '+[e.provider,e.model].filter(Boolean).join(' / ')+' · '+t('effective')+' '+num(e.thresholdTokens)+' / '+num(e.windowTokens)+' '+t('tokens')),
+        e.reason&&h('p',{style:{marginBlock:'6px',overflowWrap:'anywhere'}},e.reason),
+        h('details',null,h('summary',null,t('more')+(e.attempt?' · '+t('auditAttempt')+' '+e.attempt.slice(0,8):'')),
+          e.strategy&&h('p',null,t('auditStrategy')+': '+logLabel('strategy',e.strategy)),
+          h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:'18rem',overflow:'auto'}},JSON.stringify(e,null,2)))))
+      })
+      function requestDownload() {
+        if(!fresh||!auditPage||paging)return
+        setConfirm(null);setOpError('');setNotice('')
+        try{exportPage({...auditPage,integrityNotice:integrityNotice??null});setNotice(t('auditExported'))}
+        catch(e){setOpError(t('auditExportFailed')+' '+String(e?.message||e))}
+      }
+      return h('div', {'aria-busy':reading||writeBusy||paging, style:section},
         h('div',{style:row}, h(Button,{type:'button',disabled:reading||writeBusy,onClick:()=>refresh()},t('refresh')),
           h('small',null,writeBusy?t('writeRunning'):reading?t('loading'):(sample?t('sample')+' '+time(sample.at):''))),
         !writable&&h('p',{role:'status'},t('readOnly')),
@@ -220,32 +320,43 @@ window.__ModuleLoader__.load({
         data && h(React.Fragment,null,
           h('dl',{style:field},
             pair('model',[data.provider,data.model].filter(Boolean).join(' / ') || t('unknown')),
-            pair('capacity',shown(data.windowTokens)), pair('current',num(data.thresholdRatio*100)+'%'),
+            pair('capacity',shown(data.windowTokens)), pair('current',(100*data.thresholdRatio).toLocaleString(undefined,{maximumFractionDigits:12})+'%'),
             pair('effective',shown(data.thresholdTokens)), pair('reserve',shown(data.reservedOutputTokens)), pair('usage',shown(data.usedTokens)),
-            pair('projected',shown(data.projectedTokens)), pair('admitted',shown(data.admissionTokens)), pair('fallback',data.summaryFallback===true?t('fallbackOn'):data.summaryFallback===false?t('fallbackOff'):t('unknown'))),
+            pair('projected',shown(data.projectedTokens)), pair('admitted',shown(data.admissionTokens)), pair('systemDelta',shown(data.systemDeltaTokens)),
+            pair('measurement',data.measurement==='host-estimate'?t('hostEstimate'):(data.measurement??t('unknown'))),pair('source',logLabel('projection',data.projectionSource)), pair('fallback',data.summaryFallback===true?t('fallbackOn'):data.summaryFallback===false?t('fallbackOff'):t('unknown'))),
           data.reason && h('p',null,String(data.reason)),
-          h('form',{style:section,onSubmit:e=>{e.preventDefault();if(n!==null && controls) void action('/ctx-mod threshold '+n+'% if '+data.thresholdRatio,t('updated'))}},
+          h('form',{style:section,onSubmit:e=>{e.preventDefault();if(n!==null && controls && edited) void action('/ctx-mod threshold '+n+'% if '+data.thresholdRatio,t('updated'))}},
             h('label',{htmlFor:'ctx-mod-threshold'}, t('threshold')),
             h('div',{style:row},h(Input,{id:'ctx-mod-threshold',type:'number',min:5,max:95,step:'any',required:true,
               value,disabled:!controls,'aria-describedby':'ctx-mod-help',onChange:e=>setValue(e.target.value),style:{maxWidth:'9rem'}}),
-            h(Button,{type:'submit',disabled:!controls || n===null || Math.abs(n-data.thresholdRatio*100)<1e-8},t('save'))),
+            h(Button,{type:'submit',disabled:!controls || n===null || !edited},t('save'))),
             h('small',{id:'ctx-mod-help'},t('minmax'))),
           h('div',{style:row},confirm==='fallback'
             ? h(React.Fragment,null,h('strong',null,t('fallbackConfirm')),
-              h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod fallback on if off',t('savedFallback'))},t('yes')),
+              h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod fallback on if off',t('savedFallback'))},t('fallbackYes')),
               h(Button,{type:'button',onClick:()=>setConfirm(null)},t('cancel')))
             : data.summaryFallback
               ? h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod fallback off if on',t('savedFallback'))},t('disableFallback'))
               : h(Button,{type:'button',disabled:!controls,onClick:()=>setConfirm('fallback')},t('enableFallback'))),
           h('div',{style:row},confirm==='compact' ? h(React.Fragment,null,h('strong',null,t('confirm')),
             data.summaryFallback&&h('p',null,t('manualFallback')),
-            h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod compact',t('submitted'))},t('yes')),
+            h(Button,{type:'button',disabled:!controls,onClick:()=>action('/ctx-mod compact if fallback '+(data.summaryFallback?'on':'off'),t('submitted'))},t('yes')),
             h(Button,{type:'button',onClick:()=>setConfirm(null)},t('cancel')))
             : h(Button,{type:'button',disabled:!controls,onClick:()=>setConfirm('compact')},t('compact'))),
           h('h3',null,t('log')),
-          logs.length ? h('div',{style:{overflowX:'auto'}},h('table',{style:{width:'100%',borderCollapse:'collapse'}},
-            h('thead',null,h('tr',null,...['time','trigger','phase','before','after','detail'].map(k=>h('th',{key:k,scope:'col',style:td},t(k))))),
-            h('tbody',null,...logRows))) : h('p',null,t('none'))))
+          integrityNotice&&h('p',{role:'alert'},logLabel('phase',integrityNotice.phase)+' · '+integrityNotice.reason),
+          pageError&&h('p',{role:'alert'},t('auditReadFailed')+' '+pageError),
+          h('div',{style:row},h('small',null,paging?t('auditLoading'):(older?t('auditPage')+' '+(older.cursors.length+1):t('auditLatest'))),
+            older&&h(Button,{type:'button',disabled:paging,onClick:latestPage},t('auditLatest')),
+            older&&h(Button,{type:'button',disabled:paging||!fresh,onClick:()=>older.cursors.length===1?latestPage():loadPage(older.cursors.slice(0,-1))},t('auditPrevious')),
+            canReadOlder&&auditPage?.hasMore&&h(Button,{type:'button',disabled:paging||!fresh,onClick:()=>loadPage([...(older?.cursors||[]),auditPage.nextBeforeId])},t('auditOlder'))),
+          logs.length ? h('div',{style:{overflowX:'auto'}},h('table',{'aria-label':t('log'),style:{width:'100%',borderCollapse:'collapse',tableLayout:'fixed'}},h('tbody',null,...logRows))) : h('p',null,t('none')),
+          auditPage&&!auditPage.hasMore&&logs.length>0&&h('small',null,t('auditNoOlder')),
+          (logs.length>0||integrityNotice)&&h('div',{style:row},confirm==='export'
+            ? h(React.Fragment,null,h('p',null,t('auditExportConfirm')),
+              h(Button,{type:'button',disabled:!fresh||paging,onClick:requestDownload},t('exportYes')),
+              h(Button,{type:'button',onClick:()=>setConfirm(null)},t('cancel')))
+            : h(Button,{type:'button',disabled:!fresh||paging,onClick:()=>setConfirm('export')},t('auditExport')))))
     }
     // Module-owned rather than card-owned: a settled write is not lost when
     // the user switches Sessions or leaves and reopens the Plugins panel.
@@ -253,7 +364,7 @@ window.__ModuleLoader__.load({
     const observers=new Set()
     const mutationStore={getSnapshot:()=>mutations,subscribe:f=>{observers.add(f);return()=>observers.delete(f)}}
     function publishMutation(next){mutations=next;for(const f of [...observers])f()}
-    function Settings({ useSessions, useSessionAccess, run, read, modelSource, t }) {
+    function Settings({ useSessions, useSessionAccess, run, read, readOlder, modelSource, t }) {
       const {busy:writeBusy,epoch}=useSyncExternalStore(mutationStore.subscribe,mutationStore.getSnapshot,mutationStore.getSnapshot)
       async function perform(id,line){
         if(mutations.busy)throw Error(t('writeRunning'))
@@ -270,19 +381,20 @@ window.__ModuleLoader__.load({
         h('label',{htmlFor:'ctx-mod-session'},t('session')),
         h('select',{id:'ctx-mod-session',value:id,onChange:e=>setPicked(e.target.value),style:{maxWidth:'100%'}},
           h('option',{value:'',disabled:true},t('pick')), ...list.ids.map(s=>h('option',{key:s,value:s},(list.byId[s]?.displayTitle || s)+' · '+s.slice(-8)))),
-        id ? h(SessionCard,{key:id,id,useSessionAccess,read,perform,writeBusy,epoch,modelSource,t}) : h('p',null,t('pick')),
+        id ? h(SessionCard,{key:id,id,useSessionAccess,read,readOlder,perform,writeBusy,epoch,modelSource,t}) : h('p',null,t('pick')),
         h('small',null,t('ready')))
     }
     function Panel(props) {
       return props.view === 'summary' ? props.t('intro') : h(Settings,props)
     }
     async function apply(ctx) {
-      await ctx.remote.$mount({package:pkg,descriptors:[descriptor]})
+      await ctx.remote.$mount({package:pkg,descriptors:[descriptor,logsDescriptor]})
       ctx.inject(['remote:ctxModPanel'],scope=>{
         scope.effect(()=>scope.locale.register(ns,{en,zh}), 'dsh-ctx-mod: panel language')
         scope.slots.inject('plugins.bundle.config',()=>scope.slots.register({
           name:'plugins.bundle.config',key:pkg,locale:ns,
           inject:()=>({run:(id,line)=>command(scope.remote.commands,id,line),read:(id,signal)=>readStatus(scope.remote.ctxModPanel,id,signal),
+            readOlder:(id,beforeId,signal)=>readLogs(scope.remote.ctxModPanel,id,beforeId,signal),
             modelSource:id=>scope.sessions.binding(id)?.session.projections.faceOf('modelSelection')})
         }, Panel))
       })

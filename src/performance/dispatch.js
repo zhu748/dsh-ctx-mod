@@ -15,6 +15,11 @@ export function fileIdentity(file){
   // Do not include mtime or size: writes to unrelated sessions are permitted.
   return [root.dev,root.ino,db.dev,db.ino,db.birthtimeNs].map(String).join(':')
 }
+export function assertFileIdentity(file,expected){
+  let cause
+  try{if(fileIdentity(file)===expected)return}catch(e){cause=e}
+  throw Object.assign(Error('交接或归档期间数据库文件身份改变，未换窗',{cause}),{code:'CTX_ARCHIVE_IDENTITY_CHANGED'})
+}
 function pump(){
   if(active)return
   const job=queue.shift();if(!job)return
@@ -30,7 +35,7 @@ function pump(){
   }
   try{
     if(job.signal?.aborted)return finish(abortError())
-    if(fileIdentity(job.data.file)!==job.identity)return finish(Error('交接排队期间数据库身份改变，未换窗'))
+    assertFileIdentity(job.data.file,job.identity)
     worker=new Worker(new URL('./worker.js',import.meta.url),{
       workerData:{...job.data,identity:job.identity},execArgv:[],env:{},
       resourceLimits:{maxOldGenerationSizeMb:512},
@@ -46,7 +51,7 @@ function pump(){
       }else{
         const e=Error(typeof m.error?.message==='string'?m.error.message.slice(0,800):'只读交接失败，未换窗')
         // Only the runtime's explicit semantic coverage failure is eligible for host fallback.
-        if(m.error?.code==='CTX_MOD_LEDGER_STALE')e.code='CTX_MOD_LEDGER_STALE'
+        if(['CTX_MOD_LEDGER_STALE','CTX_ARCHIVE_IDENTITY_CHANGED'].includes(m.error?.code))e.code=m.error.code
         reported=e // wait for normal exit and recheck file identity even on semantic errors
       }
     })
@@ -55,7 +60,7 @@ function pump(){
       if(job.signal?.aborted)return finish(abortError())
       if(failed)return finish(failed)
       if(code!==0||!received)return finish(Error('交接工作线程未完成，未换窗'))
-      try{if(fileIdentity(job.data.file)!==job.identity)throw Error('交接期间档案文件已更换，未换窗')}catch(e){return finish(e)}
+      try{assertFileIdentity(job.data.file,job.identity)}catch(e){return finish(e)}
       finish(reported)
     })
   }catch(e){finish(e)}

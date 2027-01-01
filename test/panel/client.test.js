@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {derivePreset,usesPresetPlane} from '../../src/panel/composition.js'
 
-async function load(execute,read) {
+async function load(execute,read,readLogs) {
   let def, reg, component, dictionaries, contribution
   const React={createElement:(type,props,...children)=>({type,props,children})}
   const box={window:{__ModuleLoader__:{load(d){def=d}}}}
@@ -15,7 +15,7 @@ async function load(execute,read) {
     if(key==='@deepseek-ai/dsh-client-ui-primitives/client')return {Input:'input',Button:'button'}
     throw Error('non-baseline browser dependency: '+key)
   })
-  await entry.apply({inject(_names,apply){apply(this)},effect:fn=>fn(),locale:{register(ns,d){dictionaries=d}},remote:{commands:{execute},ctxModPanel:{read},$mount:async x=>{contribution=x}},
+  await entry.apply({inject(_names,apply){apply(this)},effect:fn=>fn(),locale:{register(ns,d){dictionaries=d}},remote:{commands:{execute},ctxModPanel:{read,readLogs},$mount:async x=>{contribution=x}},
     slots:{inject:(name,fn)=>fn(),register:(cfg,fn)=>{reg=cfg;component=fn}}})
   return {reg,component,dictionaries,contribution}
 }
@@ -30,6 +30,10 @@ test('browser half mounts on the external bundle own configuration page',async()
   const parse=descriptor.parameters[0].codec.create().parse
   assert.equal(parse('session-A'),'session-A')
   for(const value of [{id:'session-A'},'',null,'bad\u0000id','x'.repeat(257)]) assert.throws(()=>parse(value))
+  const older=contribution.descriptors[1];assert.equal(older.method,'readLogs')
+  const cursor=older.parameters[1].codec.create().parse
+  assert.equal(cursor(42),42)
+  for(const value of [-1,0,0.5,'42',null,Infinity,Number.MAX_SAFE_INTEGER+1])assert.throws(()=>cursor(value))
 })
 
 test('panel reads through read-only Remote; writes use authenticated command envelope',async()=>{
@@ -61,6 +65,23 @@ test('denied, missing or rejected host operations do not show success',async()=>
   await assert.rejects(reg.inject().read('session-a'),/forbidden/)
 })
 
+test('older audit uses authenticated cursor read, rejects malformed or cross-cursor results',async()=>{
+  let observed
+  const event=id=>({auditId:id,phase:'start',trigger:'manual',timestamp:1,before:3,after:null})
+  let page={rows:[event(9),event(8)],hasMore:true,nextBeforeId:8,integrityNotice:null}
+  const {reg}=await load(undefined,undefined,async(id,beforeId,signal)=>{
+    observed={id,beforeId,signal};return {ok:true,value:JSON.stringify(page)}
+  })
+  const signal=new AbortController().signal
+  assert.equal((await reg.inject().readOlder('session-a',10,signal)).nextBeforeId,8)
+  assert.deepEqual(observed,{id:'session-a',beforeId:10,signal})
+  for(const bad of [
+    {...page,nextBeforeId:9},{...page,rows:[event(10)]},
+    {...page,rows:[event(8),event(9)]},{...page,rows:[event(8),event(8)]},
+    {...page,hasMore:false,nextBeforeId:8},{...page,integrityNotice:{phase:null}},
+  ]){page=bad;await assert.rejects(reg.inject().readOlder('session-a',10,signal),/Invalid audit page/)}
+})
+
 const ptc=()=>({id:'preset-ptc',name:'@deepseek-ai/dsh-agent-preset',config:{id:'ptc',order:2,plugins:[
   {id:'tool-bash',name:'@deepseek-ai/dsh-tool-bash',disabled:true},
   {id:'tool-extra',name:'custom/local',config:{permission:'read',scope:{paths:['x']}}},
@@ -87,4 +108,8 @@ test('unsafe custom or disabled source presets fail closed instead of exposing s
   assert.throws(()=>derivePreset([]))
   assert.equal(usesPresetPlane([],['@deepseek-ai/dsh-sdk-preset']),true)
   assert.equal(usesPresetPlane([],['@deepseek-ai/dsh-headless']),false)
+  const conditional={name:'@deepseek-ai/dsh-agent-preset',disabled:{__jsExpr:'x'}}
+  assert.equal(usesPresetPlane([conditional],[],()=>true),false)
+  assert.equal(usesPresetPlane([conditional],[],()=>false),true)
+
 })

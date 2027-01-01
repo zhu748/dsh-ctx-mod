@@ -98,7 +98,7 @@ export const validate = (input, context)=>{
     }
     if (status === 'in_progress') {
         const given = raw.next_step;
-        const earlier = tasksOf(context.entries).find((task)=>task.taskId === taskId)?.nextStep?.value;
+        const earlier = given===undefined?tasksOf(context.entries).find((task)=>task.taskId === taskId)?.nextStep?.value:undefined;
         const hasStep = typeof given === 'string' ? given.trim() !== '' : given === undefined && (earlier ?? '').trim() !== '';
         if (!hasStep && (given === undefined || typeof given === 'string')) {
             problems.push('status 是 in_progress，必须写 next_step：换窗口后要接着做的下一步。任务做完了就标 done。');

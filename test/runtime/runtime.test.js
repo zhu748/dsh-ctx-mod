@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,rmSync,statSync,readFileSync,writeFileSync,symlinkSync,readdirSync,mkdirSync} from 'node:fs'
+import {mkdtempSync,rmSync,statSync,readFileSync,writeFileSync,symlinkSync,readdirSync,mkdirSync,renameSync,copyFileSync} from 'node:fs'
 import {tmpdir,homedir} from 'node:os'
 import {DatabaseSync} from 'node:sqlite'
 import {join} from 'node:path'
@@ -205,7 +205,7 @@ test('v1 migration preserves existing ratio/ledger, backfills missing PTC and fi
  // Emulate v1 schema contents: old tables retained, v2-only projection removed.
  // SQLite user_version=1 and legacy global fallback are exactly the legacy contract.
  const db=new DatabaseSync(join(dir,'state.sqlite'))
- db.exec("DROP TABLE v2_state; DROP TABLE event_hash; DROP TABLE native_call; DROP TABLE ptc; DROP TABLE ptc_closed; DROP TABLE details; DROP TABLE host_summary; DROP TABLE replacement_sources; DROP TABLE audit_final; DROP TABLE session_fallback; DROP TABLE decision_revoked; DROP TABLE tombstone; DROP TABLE field_len; DROP TABLE field_mark; INSERT INTO fallback_policy VALUES(1,1); PRAGMA user_version=1;")
+ db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'; DROP TABLE v2_state; DROP TABLE event_hash; DROP TABLE native_call; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; DROP TABLE ptc; DROP TABLE ptc_closed; DROP TABLE details; DROP TABLE host_summary; DROP TABLE replacement_sources; DROP TABLE audit_final; DROP TABLE session_fallback; DROP TABLE decision_revoked; DROP TABLE tombstone; DROP TABLE field_len; DROP TABLE field_mark; DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; INSERT INTO fallback_policy VALUES(1,1); PRAGMA user_version=1;")
  db.close()
  ptcStart(s,'late','read',{path:'a.js'});const res=ptcSettle(s,'late','read',{path:'a.js'},'ORIGINAL_PTC')
  assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
@@ -256,7 +256,7 @@ test('host failed root closure marks unobserved PTC writes uncertain; fresh veri
 })
 test('legacy backfill rejects old message seq reused for non-message event',async t=>{
  const {r,dir}=setup(t),s=Session();s.user('PRIVATE ORIGINAL');await r.ledgerAppend(s,entry);r.close()
- const db=new DatabaseSync(join(dir,'state.sqlite'));db.exec('DROP TABLE v2_state;DROP TABLE event_hash;DROP TABLE native_call;PRAGMA user_version=1');db.close()
+ const db=new DatabaseSync(join(dir,'state.sqlite'));db.exec('DROP TABLE v2_state;DROP TABLE event_hash;DROP TABLE native_call;DROP TABLE native_occurrence;DROP TABLE ptc_occurrence;DROP TABLE field_sizes;DROP TABLE field_utf16;DROP TABLE field_index_cursor;PRAGMA user_version=1');db.close()
  const replacement=Session();replacement.add('step/start',{})
  await assert.rejects(r.sync(replacement),/旧档案|冲突/)
  const inspect=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
@@ -350,4 +350,153 @@ test('a newly fresh ledger blocks paid fallback preparation but not explicit eme
  await r.ledgerAppend(s,entry)
  await assert.rejects(r.handoff(s,{trigger:'pressure',emergency:true,requireStale:true}),e=>e.code!=='CTX_MOD_LEDGER_STALE'&&/不需要调用摘要模型/.test(e.message))
  assert.ok(await r.handoff(s,{trigger:'emergency',budget:1500,emergency:true}))
+})
+test('v3 Bloom candidate cannot hide exact NUL, Unicode, punctuation or short search; lone surrogate text round trips',async t=>{
+ const {r}=setup(t),s=Session()
+ const strings=['École café-ABC','prefix\0NUL_after_XYZ','test %_\\ apostrophe \' quoted','mixed 😃中𠮷字 é','lone X\uD800Y and \uDC00 end','lower İΣßＡ unicode']
+ for(const v of strings)s.tool('bash',{command:'echo '+v},v)
+ for(const [i,v] of strings.entries()){
+   const id=2*i+1
+   const exact=await r.history(s,{action:'read',id,field:'text',limit:8192})
+   assert.equal(exact.slice(exact.indexOf('\n')+1),v)
+   const raw=await r.history(s,{action:'read',id,field:'raw',limit:8192})
+   assert.equal(JSON.parse(raw.slice(raw.indexOf('\n')+1))[0].text,v)
+   for(let lo=0;lo<v.length;lo++){
+     const q=v.slice(lo,lo+Math.min(4,v.length-lo))
+     if(!q||q.includes('\0')||!q.isWellFormed())continue
+     assert.match(await r.history(s,{action:'search',query:q,tool:'bash',allWindows:true,limit:100}),new RegExp('#'+id+' '),'substring '+JSON.stringify(q)+' was lost')
+   }
+ }
+})
+test('v2 compact index backfills only after source proof, retains precise pages and old settings',async t=>{
+ const {r,dir}=setup(t),s=Session()
+ const body='😃'.repeat(6000)+'OLD_V2_EXACT'
+ const id=s.tool('bash',{command:'echo old-v2'},body)
+ r.setSettings({thresholdRatio:.61});await r.ledgerAppend(s,entry);r.close()
+ const db=new DatabaseSync(join(dir,'state.sqlite'))
+ // Existing v2 length rows and field marks are retained. This emulates a v2
+ // archive lacking the additive metadata/index, not a new source history.
+ db.exec("UPDATE history SET raw=json_array(json_object('type','text','text',body)) WHERE raw='!ctx-raw-single-text-v3'");db.exec('DROP TABLE field_sizes; DROP TABLE field_utf16; DROP TABLE field_index_cursor; DROP TABLE native_occurrence; DROP TABLE ptc_occurrence; PRAGMA user_version=2;')
+ db.prepare('INSERT OR REPLACE INTO field_len VALUES(?,?,?,?,?)').run(s.id,id,'text',body.length,0);db.close()
+ assert.equal(r.getSettings().thresholdRatio,.61)
+ assert.match(await r.ledgerRead(s,{query:'#L1'}),/解析/)
+ assert.match(await r.history(s,{action:'search',query:'OLD_V2_EXACT'}),new RegExp('#'+id+' .*offset=12000'))
+ assert.match(await r.history(s,{action:'read',id,offset:12000,field:'text'}),/OLD_V2_EXACT/)
+ const check=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+ assert.equal(check.prepare('PRAGMA user_version').get().user_version,3)
+ assert.equal(check.prepare('SELECT cursor FROM field_index_cursor WHERE sid=?').get(s.id).cursor,s.seq)
+ }finally{check.close()}
+})
+test('audit pages use immutable id cursor, not timestamps or offset; same-ms writes do not duplicate',async t=>{
+ const {r}=setup(t),s=Session();s.user('任务');await r.sync(s)
+ for(let i=0;i<5;i++)r.audit(s,{attempt:'a'+i,phase:'no-change',before:i,after:i})
+ const a=await r.logsPage(s,{limit:2});assert.equal(a.hasMore,true);assert.equal(a.rows.length,2)
+ r.audit(s,{attempt:'new',phase:'no-change'})
+ const b=await r.logsPage(s,{limit:2,beforeId:a.nextBeforeId});assert.equal(b.hasMore,true)
+ const c=await r.logsPage(s,{limit:2,beforeId:b.nextBeforeId});assert.equal(c.hasMore,false)
+ assert.deepEqual([...a.rows,...b.rows,...c.rows].map(x=>x.attempt),['a4','a3','a2','a1','a0'])
+ assert.equal(c.integrityNotice,null)
+})
+test('canceled PTC settlement wait cannot commit a ledger entry or poison next legitimate entry',async t=>{
+ const {r}=setup(t),s=Session();s.add('step/start',{});s.user('执行后确认')
+ const args={path:'/unmounted/a.js'}
+ ptcStart(s,'pending','read',args)
+ const controller=new AbortController()
+ const attempt=r.ledgerAppend(s,entry,{signal:controller.signal})
+ setTimeout(()=>controller.abort(),25)
+ await assert.rejects(attempt,e=>e.name==='AbortError')
+ ptcSettle(s,'pending','read',args,'confirmed')
+ assert.match(await r.ledgerRead(s,{query:'#L1'}),/没有/)
+ assert.match(await r.ledgerAppend(s,entry),/#L1/)
+ assert.match(await r.handoff(s,{budget:1500}),/解析/)
+})
+test('single text raw is deduplicated only when exactly reconstructible, structured block metadata stays exact',async t=>{
+ const {r,dir}=setup(t),s=Session()
+ const text='JSON \"quotes\" and emoji 😃\n'.repeat(300)
+ const id=s.tool('bash',{command:'x'},text)
+ const complex={type:'text',text:'annotation preserved',annotations:{source:'value'}}
+ const id2=s.add('assistant/message',{message:{content:[complex]}})
+ await r.sync(s)
+ const db=new DatabaseSync(join(dir,'state.sqlite'),{readOnly:true});try{
+ assert.equal(db.prepare('SELECT raw FROM history WHERE sid=? AND seq=?').get(s.id,id).raw,'!ctx-raw-single-text-v3')
+ assert.equal(db.prepare('SELECT raw FROM history WHERE sid=? AND seq=?').get(s.id,id2).raw,JSON.stringify([complex]))
+ }finally{db.close()}
+ let joined='',off=0
+ for(;;){const out=await r.history(s,{action:'read',id,field:'raw',offset:off,limit:2500}),at=out.indexOf('\n');joined+=out.slice(at+1);const next=out.slice(0,at).match(/下一页 offset=(\d+)/);if(!next)break;off=+next[1]}
+ assert.equal(joined,JSON.stringify([{type:'text',text}]))
+})
+test('paid fallback cooldown endures restart, changes only on real ledger/policy/route progress',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('任务');await r.sync(s)
+ r.setSettings({summaryFallback:true},s)
+ const signature={provider:'mock',model:'small',ratio:.8}
+ const first=await r.backoffState(s,{signature});assert.equal(first.previous,null)
+ r.audit(s,{attempt:'fallback-1',phase:'failure',retryBackoff:{key:first.key,count:1,until:Date.now()+10000}})
+ r.close();const restarted=createRuntime(dir)
+ try{
+  s.add('step/start',{})
+  const same=await restarted.backoffState(s,{signature});assert.equal(same.key,first.key);assert.equal(same.previous.count,1)
+  assert.notEqual((await restarted.backoffState(s,{signature:{...signature,model:'large'}})).key,first.key)
+  restarted.setSettings({summaryFallback:false},s);restarted.setSettings({summaryFallback:true},s)
+  const renewed=await restarted.backoffState(s,{signature});assert.notEqual(renewed.key,first.key);assert.equal(renewed.previous,null)
+  const {witness}=await restarted.handoff(s,{emergency:true,budget:1500,returnWitness:true})
+  restarted.setSettings({summaryFallback:false},s);restarted.setSettings({summaryFallback:true},s)
+  await assert.rejects(restarted.validateWitness(s,witness),/改变/)
+  await restarted.ledgerAppend(s,entry)
+  assert.equal((await restarted.backoffState(s,{signature})).previous,null)
+ }finally{restarted.close()}
+})
+test('paid fallback dispatch reservation survives interruption before terminal audit',async t=>{
+ const {r,dir}=setup(t),s=Session();s.user('任务');await r.sync(s)
+ r.setSettings({summaryFallback:true},s)
+ const signature={model:'mock',capacity:1024},initial=await r.backoffState(s,{signature})
+ r.audit(s,{attempt:'interrupted-fallback',phase:'fallback',retryBackoff:{key:initial.key,count:1,until:Date.now()+120000}})
+ assert.throws(()=>r.audit(s,{attempt:'duplicate',phase:'fallback',retryBackoff:{key:initial.key,count:2,until:Date.now()+120000}}),/冷却/)
+ r.close();const reopened=createRuntime(dir)
+ try{const same=await reopened.backoffState(s,{signature});assert.equal(same.previous.count,1);assert.ok(same.previous.until>Date.now())}finally{reopened.close()}
+})
+test('detached SQLite connection cannot expose data deleted in replacement archive',async t=>{
+ if(process.platform==='win32')return // Windows may lock open database files against rename.
+ const {r,dir}=setup(t),s=Session()
+ s.user('PRIVATE_DELETED_HISTORY');await r.sync(s)
+ r.audit(s,{attempt:'private',phase:'no-change',reason:'PRIVATE_DELETED_AUDIT'})
+ await r.ledgerAppend(s,entry)
+ const old=join(dir,'state.sqlite'),detached=join(dir,'detached.sqlite')
+ renameSync(old,detached);copyFileSync(detached,old)
+ const replacement=createRuntime(dir)
+ try{await replacement.removeSessions([s.id]);await assert.rejects(replacement.sync(s),/永久删除/)}finally{replacement.close()}
+ const drift=e=>e.code==='CTX_ARCHIVE_IDENTITY_CHANGED'
+ await assert.rejects(r.history(s,{action:'read',id:0}),drift)
+ await assert.rejects(r.logsPage(s),drift)
+ await assert.rejects(r.ledgerRead(s,{query:'#L1'}),drift)
+ await assert.rejects(r.handoff(s,{emergency:true,budget:1500}),drift)
+ assert.throws(()=>r.getSettings(),drift)
+})
+test('settled native and PTC ids may be reused by later host steps, exact result args/IDs remain distinct',async t=>{
+ const {r}=setup(t),s=Session();s.user('read two files')
+ function root(args,text){
+   s.add('step/start',{})
+   s.add('tool/call',{callId:'reuse-root',name:'run_code',arguments:JSON.stringify({code:args.path})})
+   ptcStart(s,'reuse-child','read',args,'reuse-root')
+   const nested=ptcSettle(s,'reuse-child','read',args,text,'reuse-root')
+   const result=s.add('tool/result',{message:{toolCallId:'reuse-root',source:{kind:'tool'},content:[{type:'text',text:'root '+text}]}})
+   return {nested,result}
+ }
+ const a=root({path:'/unmounted/a.js'},'FIRST')
+ await r.sync(s);r.close()
+ const b=root({path:'/unmounted/b.js'},'SECOND')
+ for(const [row,path,text] of [[a,'a.js','FIRST'],[b,'b.js','SECOND']]){
+   assert.match(await r.history(s,{action:'read',id:row.nested,field:'input'}),new RegExp(path))
+   assert.match(await r.history(s,{action:'read',id:row.nested}),new RegExp(text))
+   assert.match(await r.history(s,{action:'read',id:row.result,field:'input'}),new RegExp(path))
+ }
+ await r.ledgerAppend(s,entry);assert.match(await r.handoff(s,{budget:1500}),/解析/)
+ s.add('tool/call',{callId:'native-id',name:'read',arguments:'{"path":"first"}'})
+ const first=s.add('tool/result',{message:{toolCallId:'native-id',content:[{type:'text',text:'A'}]}})
+ s.add('step/start',{});s.add('tool/call',{callId:'native-id',name:'read',arguments:'{"path":"second"}'})
+ const second=s.add('tool/result',{message:{toolCallId:'native-id',content:[{type:'text',text:'B'}]}})
+ assert.match(await r.history(s,{action:'read',id:first,field:'input'}),/first/)
+ assert.match(await r.history(s,{action:'read',id:second,field:'input'}),/second/)
+ s.add('tool/call',{callId:'open',name:'bash',arguments:'{}'})
+ s.add('tool/call',{callId:'open',name:'bash',arguments:'{}'})
+ await assert.rejects(r.sync(s),/未结算调用中复用/)
 })

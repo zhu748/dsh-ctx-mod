@@ -17,6 +17,7 @@ export function registerTools(ctx,runtime,contextTool,noted,prepare) {
         exec.signal?.throwIfAborted();
         const opts=prepare&&!(name==='ctx_context'&&(args.action??'status')==='status')?await prepare(exec.agent,exec.signal):{};
         const result=await run(exec.agent,args,exec.signal,opts);
+        exec.signal?.throwIfAborted();
         return typeof result==='string'? result : JSON.stringify(result);
       }
     }));
