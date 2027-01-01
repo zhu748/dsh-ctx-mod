@@ -66,6 +66,8 @@ dsh --profile web --dump-config
 
 见[历史图片与升级](docs/IMAGE-RECALL.zh.md)以及[旧存储边界](docs/STORAGE-v04.zh.md)。备份应包括宿主附件存储，不只 SQLite。
 
+本轮 40% 默认值及独立复审的具体缺陷、验收方式和原版边界见 [40% 复审报告](docs/AUDIT-40.zh.md)。
+
 ## 使用：确认阈值与观察压缩
 
 在启用插件的会话中输入：
