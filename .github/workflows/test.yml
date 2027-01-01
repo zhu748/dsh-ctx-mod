@@ -96,6 +96,10 @@ jobs:
           git archive a74d85a61226153a628b8f3dfaf9aa7b381cb37c | tar -xC "$RUNNER_TEMP/review-old-ctx"
           review_old=$(cd "$RUNNER_TEMP/review-old-ctx" && npm pack --json --pack-destination "$RUNNER_TEMP/review-old-pack" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
           echo "DSH_TEST_REVIEW_OLD_TARBALL=$RUNNER_TEMP/review-old-pack/$review_old" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/defaults-old-ctx" "$RUNNER_TEMP/defaults-old-pack"
+          git archive 5d110d8f158284e35b1881dd3570791ea5854d68 | tar -xC "$RUNNER_TEMP/defaults-old-ctx"
+          defaults_old=$(cd "$RUNNER_TEMP/defaults-old-ctx" && npm pack --json --pack-destination "$RUNNER_TEMP/defaults-old-pack" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8"))[0].filename')
+          echo "DSH_TEST_DEFAULTS_OLD_TARBALL=$RUNNER_TEMP/defaults-old-pack/$defaults_old" >> "$GITHUB_ENV"
           for version in 0.2.0 0.3.0; do
             mkdir "$RUNNER_TEMP/ctx-$version" "$RUNNER_TEMP/pack-$version"
             case "$version" in
@@ -117,6 +121,10 @@ jobs:
         env:
           E2E_CODING_ONLY: '1'
       - run: node test/real-dsh/regressions.mjs
+      - name: Preserve explicit preferences while upgrading the old 80% default
+        env:
+          CASES: defaultThresholdUpgrade
+        run: node test/real-dsh/regressions.mjs
       - name: Official host worker crossing (8450+ events)
         env:
           CASES: worker
@@ -150,6 +158,8 @@ jobs:
           lab=$(sed -n 's/^Discardable evidence: //p' "$RUNNER_TEMP/web.txt" | tail -1)
           test -n "$lab"
           DSH_WEB_EVIDENCE_LAB="$lab" node test/panel/recovery-e2e.cjs
+      - name: Native Web checkpoint marker and exact handoff preview
+        run: node test/panel/handoff-e2e.cjs
       - name: Real Web upgrade from earlier v0.0.2 and cold backup rollback
         shell: bash
         run: |
