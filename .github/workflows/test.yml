@@ -121,6 +121,8 @@ jobs:
         env:
           E2E_CODING_ONLY: '1'
       - run: node test/real-dsh/regressions.mjs
+      - name: Repeated 40% handoff continuity and authoritative user decisions
+        run: node test/real-dsh/continuity-40.mjs
       - name: Preserve explicit preferences while upgrading the old 80% default
         env:
           CASES: defaultThresholdUpgrade
