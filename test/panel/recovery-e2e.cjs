@@ -24,7 +24,7 @@ const previousTgz=path.resolve(profile,spec.slice(5));assert.ok(fs.statSync(prev
 const tgz=process.env.DSH_WEB_UPGRADE_TARBALL?fs.realpathSync(process.env.DSH_WEB_UPGRADE_TARBALL):previousTgz
 assert.ok(fs.statSync(tgz).isFile());assert.match(tgz,/\.tgz$/)
 const upgrading=tgz!==previousTgz
-function readRatio(){const db=new (require('node:sqlite').DatabaseSync)(path.join(state,'state.sqlite'),{readOnly:true});try{return db.prepare('SELECT ratio FROM prefs WHERE singleton=1').get().ratio}finally{db.close()}}
+function readRatio(){const db=new (require('node:sqlite').DatabaseSync)(path.join(state,'state.sqlite'),{readOnly:true});try{db.exec('PRAGMA busy_timeout=5000');return db.prepare('SELECT ratio FROM prefs WHERE singleton=1').get().ratio}finally{db.close()}}
 
 const env={...process.env,HOME:safeDir('home'),DSH_HOME:home,DSH_CTX_MOD_HOME:state,DSH_AGENTS_HOME:path.join(lab,'agents'),
  DSH_TELEMETRY_DISABLED:'1',DEEPSEEK_API_KEY:'',E2E_PLAN:'{"phase":"smoke"}',
@@ -74,7 +74,7 @@ async function withWeb(fn){
  let upgradeVerified=false,backupRestoreVerified=false,backup,oldRatio,oldAudit
  const readAudit=()=>{
    const db=new (require('node:sqlite').DatabaseSync)(path.join(state,'state.sqlite'),{readOnly:true})
-   try{return db.prepare('SELECT id,sid,event FROM audit ORDER BY id').all()}finally{db.close()}
+   try{db.exec('PRAGMA busy_timeout=5000');return db.prepare('SELECT id,sid,event FROM audit ORDER BY id').all()}finally{db.close()}
  }
  if(upgrading){
    oldRatio=readRatio();oldAudit=readAudit();assert.ok(oldAudit.length>0)

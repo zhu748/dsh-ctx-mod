@@ -74,7 +74,7 @@ exports.verify=async({page,browser,button,lab,home,work,env,verifiedPackageFiles
     }
     const db=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
     let audit
-    try {audit=JSON.parse(db.prepare("SELECT event FROM audit WHERE json_extract(event,'$.hostCompactionId')=? AND json_extract(event,'$.phase')='success'").get(cp.data.source.compactionId).event)}
+    try {db.exec('PRAGMA busy_timeout=5000');audit=JSON.parse(db.prepare("SELECT event FROM audit WHERE json_extract(event,'$.hostCompactionId')=? AND json_extract(event,'$.phase')='success'").get(cp.data.source.compactionId).event)}
     finally {db.close()}
     assert.equal(audit.trigger,stage==='AUTO'?'pressure':'manual');assert.equal(audit.strategy,'template')
     assert.equal(audit.summarySeq,summary.seq);assert.ok(audit.after<audit.before)

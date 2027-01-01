@@ -123,8 +123,9 @@ let host,browser,page
   assert.match(await noChange.innerText(), /没有可安全替换.*保留当前上下文/)
   await panel.getByRole('row').filter({hasText:/manual.*start.*Before.*0/s}).first().waitFor()
   const db=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
-  const saved=db.prepare('SELECT event FROM audit ORDER BY id DESC LIMIT 2').all().map(row=>JSON.parse(row.event))
-  db.close()
+  let saved
+  try{db.exec('PRAGMA busy_timeout=5000');saved=db.prepare('SELECT event FROM audit ORDER BY id DESC LIMIT 2').all().map(row=>JSON.parse(row.event))}
+  finally{db.close()}
   assert.deepEqual(saved.map(e=>[e.trigger,e.phase,e.thresholdTokens,e.before]),[['manual','no-change',126000,0],['manual','start',126000,0]])
   assert.equal(saved[0].after,0);assert.equal(saved[0].surfaceChanged,false)
   // Native read-only panel should not write /ctx-mod json into the chat.
@@ -157,8 +158,8 @@ let host,browser,page
   assert.ok(exportedPage.rows.length>0&&exportedPage.rows.length<20)
   assert.ok(exportedPage.rows.every((e,i,a)=>Number.isSafeInteger(e.auditId)&&(!i||a[i-1].auditId>e.auditId)))
   const auditDb=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
-  assert.deepEqual(exportedPage.rows.map(e=>e.auditId),auditDb.prepare('SELECT id FROM audit ORDER BY id DESC LIMIT 20 OFFSET 20').all().map(e=>e.id))
-  auditDb.close()
+  try{auditDb.exec('PRAGMA busy_timeout=5000');assert.deepEqual(exportedPage.rows.map(e=>e.auditId),auditDb.prepare('SELECT id FROM audit ORDER BY id DESC LIMIT 20 OFFSET 20').all().map(e=>e.id))}
+  finally{auditDb.close()}
   await button('Latest events').click();await button('Older events').waitFor()
   // Capture the actual viewport, not the scrollable region's oversized box.
   await panel.getByRole('heading',{name:'Context compaction',exact:true}).scrollIntoViewIfNeeded()
@@ -259,7 +260,9 @@ let host,browser,page
   await panel.getByRole('row').filter({hasText:/manual.*(?:failure|no-change)/s}).first().waitFor()
   const counts=sid=>{
     const sql=new (require('node:sqlite').DatabaseSync)(path.join(env.DSH_CTX_MOD_HOME,'state.sqlite'),{readOnly:true})
-    try{return {history:sql.prepare('SELECT count(*) n FROM history WHERE sid=?').get(sid).n,
+    // The test opens an independent observer while the host deletes this
+    // Session. Wait briefly for the native SQLite writer's transaction.
+    try{sql.exec('PRAGMA busy_timeout=5000');return {history:sql.prepare('SELECT count(*) n FROM history WHERE sid=?').get(sid).n,
       audit:sql.prepare('SELECT count(*) n FROM audit WHERE sid=?').get(sid).n,
       tombstone:sql.prepare('SELECT count(*) n FROM tombstone WHERE sid=?').get(sid).n}}finally{sql.close()}
   }
