@@ -641,7 +641,11 @@ export default class CtxModEngine extends BasicCompactionEngine {
       if(argv[0]==='emergency'&&!(argv.length===2&&argv[1]==='confirm'))return {kind:'error',text:'保底换窗可能缺少最新进展，需要重新按历史索引核查。只有确定要执行时输入 /ctx-mod emergency confirm；不会额外调用模型。'};
       const compactCas=argv.length===4&&argv[0]==='compact'&&argv[1]==='if'&&argv[2]==='fallback'&&['on','off'].includes(argv[3]);
       if((argv.length===1&&['compact','switch'].includes(argv[0]))||compactCas||(argv.length===2&&argv[0]==='emergency'&&argv[1]==='confirm')){
-        const emergency=argv[0]==='emergency',r=await this.compactNow(inv.agent,inv.signal,inv.commandId,emergency,compactCas?argv[3]==='on':undefined,argv[0]==='switch');
+        // DSH Web folds a sourceCommandId into a clickable summary only for
+        // the built-in /compact name. For /ctx-mod, keep the ordinary command
+        // result linked by sourceEventSeq below AND emit a standalone native
+        // checkpoint marker; otherwise a successful manual handoff disappears.
+        const emergency=argv[0]==='emergency',r=await this.compactNow(inv.agent,inv.signal,undefined,emergency,compactCas?argv[3]==='on':undefined,argv[0]==='switch');
         return {kind:'success',text:r?(emergency?'已完成用户确认的保底换窗，先核对索引。':'已压缩 '+r.shadowedSeqs.length+' 个上下文节点。'):'当前没有可安全压缩的历史。',
           ...(r?{sourceEventSeq:r.summarySeq}:{})};
       }

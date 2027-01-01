@@ -8,9 +8,13 @@
 
 模型摘要回退默认关闭且是**当前会话**的选择。由 v0.1.x 升级时旧版的全局授权不自动沿用，需为新版本的具体会话重新明确授权。开启前需要独立确认可能产生的模型调用与费用；关闭可直接操作，保存后回读；另一个会话不会被该开关启用。手动压缩需二次确认；若该会话已授权回退，面板提示可能产生模型调用。提交同时携带确认时的 fallback on/off 状态；另一个窗口改变配置时拒绝过期授权并回读。即使该配置在操作过程中改变，原先确认 OFF 的手动请求也不会被升级为可调用摘要模型的请求。
 
+## 聊天里的交接预览
+
+面板并非交接阅读器。在聊天中，自动检查点可能在该轮「已完成」下面的活动里；点「上下文已压缩」在**右侧栏**打开真实宿主 `compaction/summary` 的 Markdown。原生 `/compact` 会把按钮合在 `compact` 命令行。插件面板「立即压缩」和 `/ctx-mod` 的手动换窗走宿主事务，但使用独立标记，命令结果仍通过 `sourceEventSeq` 指向同一条摘要。正文与下一次模型请求中宿主检查点的摘要块一致；宿主另外加上的前言、包裹标签不在侧栏。早期自定义命令只有一般命令行，不追溯改写。单纯工具结果裁剪及未成功的尝试没有摘要可点。
+
 ## 审计日志和按会话维护
 
-每页最多 20 条**审计事件**（不是 20 次完整压缩），按持久化 ID 倒序读取，而不是以容易漂移的时间/行号排序；使用「更早的记录」「上一页」「最新记录」查看完整历史。读取较早页期间有新压缩写入时，不会按 offset 错位；同时仍可看到更新的宿主状态。当前页显示触发原因、终态、压缩前后估算、执行时模型和阈值、原因；展开原始元数据可按 attempt 对照开始、宿主事务、终态，包括投影信息。完整性问题单独说明，日志不会把未校验的旧成功伪装为已核实成功。
+每页最多 20 条**审计事件**（不是 20 次完整压缩），按持久化 ID 倒序读取，而不是以容易漂移的时间/行号排序；使用「更早的记录」「上一页」「最新记录」查看完整历史。读取较早页期间有新压缩写入时，不会按 offset 错位；同时仍可看到更新的宿主状态。当前页显示触发原因、终态、压缩前后估算、执行时模型和阈值、原因；展开原始元数据可按 attempt 对照开始、宿主事务、终态，包括投影信息。完整性问题单独说明，日志不会把未校验的旧成功或旧恢复结论伪装为已核实。旧 after、预计 after、持久化结论、原因只保留为历史元数据；实际 SQLite 事件没有被改写。
 
 「下载当前页审计记录」需确认，仅生成本机浏览器下载 JSON，不发送任何数据到服务、聊天或第三方；它包括所显示的事件及完整性提示，不读额外聊天原文/任务账本。注意错误文本可能含路径或其他敏感信息，分享前请检查。完整会话的**原始**审计元数据可使用包内 `scripts/export-audit.mjs` 本机只读导出；原始记录不是当前归档完整性证明，应以实时面板校验状态为准。
 
@@ -22,6 +26,7 @@
 - `test/panel/remote-host.cjs`：真实官方 Typert Gateway、RemoteAccess 与合成 Peer，验证 owner 可读两个接口、非 owner 默认被拒且即使人工构造临时授权也拒绝、非法游标/会话 ID 拒绝及不会自动激活冷会话。独立临时 Context，不改任何真实账户权限。
 - `test/panel/react-race.cjs`：真实 React 19 + 可控模拟 RPC，复现延迟写期间切换模型，写完成后确实刷新最新值；失败后立即回读审计；异常日志结构不崩溃且禁用旧控件；回退按钮确认、会话隔离。
 - `test/panel/web-e2e.cjs`：真实的官方 DSH Web、真实 Chromium，脚本化本地模型。检测非法比例、保存 40%→63% 并读回 80,000→126,000、空会话手动压缩 no-change 0→0 与宿主 SQLite 审计一致，以及界面回退开关；故意创建无账本的非空会话，手动压缩失败后，面板自动回读 failure；第二独立真实浏览器编辑旧 63% 时第一个浏览器改为 64%，旧客户端的 CAS 写入被宿主拒绝并回读 64%；检查专用读 RPC 不生成 `/ctx-mod json` 聊天节点。v0.3 新增真实原生模型选择器跨客户端 large → small → large、过期手动回退许可拒绝（无摘要调用）、20 条以上稳定分页与浏览器本地 JSON 下载对照 SQLite、原生确认删除独立会话且另一会话仍在。这个验收不是实际外部模型推理测试。v0.2 历史证据见 [web-evidence-v0.2.json](web-evidence-v0.2.json)。
+- `test/panel/handoff-e2e.cjs`：在真实 Web 里进行 PTC 读取、记账，跨过 40% 阈值自动换窗，随后在不同任务步骤分别点设置面板「立即压缩」和输入原生 `/compact`。三次分别点击原生标记，在实际右侧栏核对可读正文，把 Markdown 输入逐字与对应的宿主摘要、检查点内容块对照，并与下一次本地模型的实际输入核对。任何额外摘要调用都会失败。
 - `test/panel/profile-e2e.cjs`：见[Profile 和恢复边界](PROFILE-SAFETY.zh.md)。
 
 ## 重跑（Linux / macOS 示例）
@@ -35,6 +40,9 @@ npm install --prefix "$DEPS" @deepseek-ai/dsh@0.4.1-alpha.2 playwright@1.62.1 re
 DSH_CLI_BIN="$DEPS/node_modules/@deepseek-ai/dsh/lib/bin.js" \
 PLAYWRIGHT_MODULE="$DEPS/node_modules/playwright" \
 node test/panel/web-e2e.cjs
+DSH_CLI_BIN="$DEPS/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+PLAYWRIGHT_MODULE="$DEPS/node_modules/playwright" \
+node test/panel/handoff-e2e.cjs
 REACT_DEPS="$DEPS/node_modules" node test/panel/react-race.cjs
 DSH_CLI_BIN="$DEPS/node_modules/@deepseek-ai/dsh/lib/bin.js" node test/panel/profile-e2e.cjs
 DSH_CLI_BIN="$DEPS/node_modules/@deepseek-ai/dsh/lib/bin.js" node test/panel/remote-host.cjs

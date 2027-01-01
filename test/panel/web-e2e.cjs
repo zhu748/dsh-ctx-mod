@@ -38,7 +38,15 @@ let host,browser,page
   const verifiedPackageFiles=verifyInstalledPayload(tgz,path.join(profile,'node_modules','dsh-ctx-mod'))
   const installed=JSON.parse(fs.readFileSync(path.join(profile,'package.json')))
   assert.ok(installed.dsh.profile.bundles.includes('dsh-ctx-mod'))
-  fs.writeFileSync(path.join(profile,'cordis.patch.yml'),`- id: agent-default-model
+  let fixturePatch=''
+  if(process.env.DSH_WEB_HANDOFF_TEST==='1'){
+    // DSH's nested file sandbox hides /tmp outside the selected workspace.
+    // Stage the unchanged published PTC worker, as in regressions.mjs.
+    const worker=path.join(work,'official-ptc-worker.mjs'),{createRequire}=require('node:module')
+    fs.copyFileSync(createRequire(bin).resolve('@deepseek-ai/dsh-ptc-runtime-node/process'),worker)
+    fixturePatch='- id: ptc-runtime\n  config:\n    launch:\n      kind: node-script\n      executable: '+JSON.stringify(process.execPath)+'\n      bootstrapPath: '+JSON.stringify(worker)+'\n'
+  }
+  fs.writeFileSync(path.join(profile,'cordis.patch.yml'),`${fixturePatch}- id: agent-default-model
   config:
     provider: ctx-e2e
     model: large
@@ -52,7 +60,7 @@ let host,browser,page
     compression: none
 - insert:
     - id: panel-local-fixture
-      name: ${JSON.stringify(pathToFileURL(path.join(checkout,'test/real-dsh/fixture.mjs')).href)}
+      name: ${JSON.stringify(pathToFileURL(path.join(checkout,process.env.DSH_WEB_HANDOFF_TEST==='1'?'test/panel/handoff-fixture.mjs':'test/real-dsh/fixture.mjs')).href)}
 `)
   const port=await listenPort()
   host=spawn(process.execPath,[bin,'web','--port',String(port),'--no-open'],{env,cwd:work,stdio:['ignore','pipe','pipe']})
@@ -69,8 +77,9 @@ let host,browser,page
   page.setDefaultTimeout(20000)
   const button=name=>page.getByRole('button',{name,exact:true}).first()
   await page.goto(url,{waitUntil:'domcontentloaded'})
-  const notice=button('Continue');await notice.waitFor({state:'visible',timeout:10000}).catch(()=>{})
-  if(await notice.isVisible())await notice.click()
+  // This is a new browser context: the notice can mount *after* the workspace
+  // button on a busy CI runner. Do not race its overlay with a background click.
+  const notice=button('Continue');await notice.waitFor({state:'visible',timeout:60000});await notice.click()
   await button('Choose workspace').click()
   // If a default workspace exists this opens a menu before the directory picker.
   const choose = page.getByRole('dialog',{name:'Select folder'})
@@ -89,6 +98,10 @@ let host,browser,page
     await button('CTX 编码').waitFor({timeout:1200}).catch(()=>{})
   }
   await button('CTX 编码').waitFor()
+  if(process.env.DSH_WEB_HANDOFF_TEST==='1'){
+    await require('./handoff-e2e.cjs').verify({page,browser,button,lab,home,work,env,verifiedPackageFiles,hostVersion:exec(process.execPath,[bin,'--version']).trim()})
+    return
+  }
   await button('Plugins').click();await button('dsh-ctx-mod').click()
   const panel=page.getByRole('region',{name:'Context compaction'})
   await panel.getByText('ctx-e2e / large',{exact:true}).waitFor()
